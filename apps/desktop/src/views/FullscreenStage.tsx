@@ -238,7 +238,12 @@ export function FullscreenStage() {
       >
         <button
           type="button"
-          className={`ll-btn sm${!snapshot.localVoice.muted ? " primary" : ""}`}
+          className={`ll-btn sm${!snapshot.localVoice.muted ? " primary" : ""}${
+            !snapshot.localVoice.muted &&
+            (audioLevels.selfSpeaking || audioLevels.selfRms > 0.004)
+              ? " ll-pickup-ring"
+              : ""
+          }`}
           onClick={() => void handleToggleMic()}
         >
           {snapshot.localVoice.muted ? (

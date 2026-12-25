@@ -957,21 +957,63 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
             let muted_for_cb = Arc::clone(&self.mic_muted);
             let rt_for_levels = Arc::clone(self);
             let last_emit_ms = Arc::new(AtomicU64::new(0));
+            let window_peak_bits = Arc::new(AtomicU32::new(0));
+            let smoothed_rms_bits = Arc::new(AtomicU32::new(0));
+            let self_speaking_until_ms = Arc::new(AtomicU64::new(0));
             match ll_audio::win_io::WinMicCapture::start(
                 device_id,
                 Arc::new(move |pcm| {
                     let _ = mic_tx.try_send(pcm.to_vec());
+                    let is_muted = muted_for_cb.load(Ordering::Acquire);
+                    if !is_muted {
+                        let frame_rms = Self::compute_pcm_i16_rms(pcm);
+                        // Keep the peak RMS across all 10ms frames inside each 66ms UI tick.
+                        let mut cur = window_peak_bits.load(Ordering::Relaxed);
+                        while frame_rms > f32::from_bits(cur) {
+                            match window_peak_bits.compare_exchange_weak(
+                                cur,
+                                frame_rms.to_bits(),
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                    }
+
                     let now = Self::now_ms();
                     let prev = last_emit_ms.load(Ordering::Relaxed);
                     if now.saturating_sub(prev) >= 66 {
                         last_emit_ms.store(now, Ordering::Relaxed);
-                        let is_muted = muted_for_cb.load(Ordering::Acquire);
-                        let rms = if is_muted {
-                            0.0
+                        let peak_rms = f32::from_bits(window_peak_bits.swap(0, Ordering::Relaxed));
+                        let (display_rms, self_speaking) = if is_muted {
+                            smoothed_rms_bits.store(0, Ordering::Relaxed);
+                            self_speaking_until_ms.store(0, Ordering::Relaxed);
+                            (0.0f32, false)
                         } else {
-                            Self::compute_pcm_i16_rms(pcm)
+                            // Fast attack + smooth decay so UI green pickup ring never flickers off.
+                            let prev_smooth = f32::from_bits(smoothed_rms_bits.load(Ordering::Relaxed));
+                            let next_smooth = if peak_rms >= prev_smooth {
+                                peak_rms
+                            } else {
+                                (prev_smooth * 0.72).max(peak_rms)
+                            };
+                            let next_smooth = if next_smooth < 0.0005 { 0.0 } else { next_smooth };
+                            smoothed_rms_bits.store(next_smooth.to_bits(), Ordering::Relaxed);
+
+                            // Threshold tuned for real desktop mics (~-48 dBFS, well above ~0.0008 noise floor).
+                            const SELF_SPEAK_THRESHOLD: f32 = 0.004;
+                            const SELF_SPEAK_HOLD_MS: u64 = 320;
+                            if peak_rms >= SELF_SPEAK_THRESHOLD {
+                                self_speaking_until_ms.store(
+                                    now.saturating_add(SELF_SPEAK_HOLD_MS),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            let speaking = now <= self_speaking_until_ms.load(Ordering::Relaxed);
+                            (next_smooth, speaking)
                         };
-                        let self_speaking = !is_muted && rms >= 0.02;
                         let peer_speaking: BTreeMap<String, bool> = rt_for_levels
                             .peer_speaking_until_ms
                             .lock()
@@ -985,7 +1027,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                         rt_for_levels.emit_custom_event(
                             EVENT_AUDIO_LEVELS,
                             json!({
-                                "selfRms": rms,
+                                "selfRms": display_rms,
                                 "selfSpeaking": self_speaking,
                                 "peerSpeaking": peer_speaking,
                             }),

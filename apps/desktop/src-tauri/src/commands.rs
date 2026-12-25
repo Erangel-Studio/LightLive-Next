@@ -638,6 +638,17 @@ pub async fn audio_set_muted_impl(
     }
     runtime.audio.set_muted(muted).await?;
     runtime.mic_muted.store(muted, Ordering::Release);
+    eprintln!("[LightLive] Mic muted={muted}");
+    if muted {
+        runtime.emit_custom_event(
+            crate::wiring::EVENT_AUDIO_LEVELS,
+            json!({
+                "selfRms": 0.0,
+                "selfSpeaking": false,
+                "peerSpeaking": {},
+            }),
+        );
+    }
     runtime.send_signaling("voice_state", json!({ "muted": muted }));
     runtime.refresh_wake_lock();
     Ok(runtime.ui_snapshot())

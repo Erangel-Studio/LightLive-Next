@@ -11,6 +11,7 @@ export function AudioDeviceModal() {
   const platform = useAppStore((s) => s.platform);
   const settings = useAppStore((s) => s.settings);
   const localVoice = useAppStore((s) => s.snapshot.localVoice);
+  const audioLevels = useAppStore((s) => s.audioLevels);
   const showToast = useAppStore((s) => s.showToast);
 
   const [devices, setDevices] = useState<AudioDeviceList | null>(null);
@@ -75,6 +76,10 @@ export function AudioDeviceModal() {
 
   const sendPct = Math.round(localVoice.sendShareGain * 100);
   const recvPct = Math.round(localVoice.recvShareGain * 100);
+  // Map RMS (0.001..0.15) to a responsive 0..100% visual meter bar.
+  const micLevelPct = localVoice.muted
+    ? 0
+    : Math.min(100, Math.round(Math.pow(Math.min(1, audioLevels.selfRms / 0.08), 0.6) * 100));
 
   return (
     <Dialog.Root open={open} onOpenChange={(v) => (!v ? closeModal() : undefined)}>
@@ -122,6 +127,21 @@ export function AudioDeviceModal() {
                   </option>
                 ))}
               </select>
+              <div className="ll-mic-level-box" aria-live="off">
+                <div className="ll-mic-level-track">
+                  <div
+                    className={`ll-mic-level-fill${audioLevels.selfSpeaking ? " is-speaking" : ""}`}
+                    style={{ width: `${micLevelPct}%` }}
+                  />
+                </div>
+                <span className="ll-mic-level-label tabular-nums">
+                  {localVoice.muted
+                    ? "当前已闭麦（开麦后可测拾音）"
+                    : audioLevels.selfSpeaking
+                      ? `正在拾音 · ${micLevelPct}%`
+                      : `已开麦待拾音 · ${micLevelPct}%`}
+                </span>
+              </div>
             </div>
 
             <div className="ll-field">

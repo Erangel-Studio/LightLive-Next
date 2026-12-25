@@ -390,18 +390,81 @@ textarea {
 
 @keyframes ll-pickup-pulse {
   0% {
-    box-shadow: 0 0 0 0 var(--ll-focus-halo);
+    box-shadow: 0 0 0 2px var(--ll-accent), 0 0 0 4px var(--ll-focus-halo);
   }
   70% {
-    box-shadow: 0 0 0 8px transparent;
+    box-shadow: 0 0 0 2px var(--ll-accent), 0 0 0 11px transparent;
   }
   100% {
-    box-shadow: 0 0 0 0 transparent;
+    box-shadow: 0 0 0 2px var(--ll-accent), 0 0 0 4px var(--ll-focus-halo);
   }
 }
 
 .ll-pickup-ring {
-  animation: ll-pickup-pulse 1.4s var(--ll-ease-out) infinite;
+  box-shadow: 0 0 0 2px var(--ll-accent), 0 0 0 5px var(--ll-focus-halo);
+  animation: ll-pickup-pulse 0.95s var(--ll-ease-out) infinite;
+}
+
+.ll-mic-meter {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  margin-left: 2px;
+}
+
+.ll-mic-meter-bar {
+  width: 3px;
+  border-radius: 2px;
+  background: var(--ll-accent-fg);
+  opacity: 0.32;
+  transition: opacity var(--ll-dur-fast) var(--ll-ease-out),
+    transform var(--ll-dur-fast) var(--ll-ease-out);
+}
+
+.ll-mic-meter-bar:nth-child(1) {
+  height: 5px;
+}
+
+.ll-mic-meter-bar:nth-child(2) {
+  height: 8px;
+}
+
+.ll-mic-meter-bar:nth-child(3) {
+  height: 12px;
+}
+
+.ll-mic-meter-bar.is-lit {
+  opacity: 1;
+  transform: scaleY(1.1);
+}
+
+.ll-mic-level-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.ll-mic-level-track {
+  width: 100%;
+  height: 8px;
+  border-radius: var(--ll-radius-pill);
+  background: var(--ll-bg-subtle);
+  border: 1px solid var(--ll-border-subtle);
+  overflow: hidden;
+}
+
+.ll-mic-level-fill {
+  height: 100%;
+  border-radius: var(--ll-radius-pill);
+  background: var(--ll-accent);
+  transition: width 60ms linear;
+}
+
+.ll-mic-level-label {
+  font-size: var(--ll-text-xs);
+  color: var(--ll-ink-muted);
 }
 
 @keyframes ll-subtle-pulse {
@@ -857,6 +920,7 @@ textarea {
 
 .ll-peer-card.is-speaking {
   border: 1.5px solid var(--ll-accent);
+  box-shadow: 0 0 0 3px var(--ll-focus-halo);
 }
 
 .ll-peer-name {
@@ -996,6 +1060,7 @@ textarea {
 
 .ll-compact-peer-row.is-speaking {
   border-color: var(--ll-accent);
+  box-shadow: 0 0 0 2px var(--ll-focus-halo);
 }
 
 /* Chat Panel */

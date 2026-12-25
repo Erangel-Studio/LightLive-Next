@@ -680,7 +680,11 @@ export function RoomWorkbench() {
                       peer={peer}
                       isSelf={isSelf}
                       isSpeaking={isSpeaking}
-                      selfPickupActive={isSelf && !snapshot.localVoice.muted && audioLevels.selfRms > 0.05}
+                      selfPickupActive={
+                        isSelf &&
+                        !snapshot.localVoice.muted &&
+                        (audioLevels.selfSpeaking || audioLevels.selfRms > 0.004)
+                      }
                     />
                   );
                 })}
@@ -850,7 +854,11 @@ export function RoomWorkbench() {
                       peer={peer}
                       isSelf={isSelf}
                       isSpeaking={isSpeaking}
-                      selfPickupActive={isSelf && !snapshot.localVoice.muted && audioLevels.selfRms > 0.05}
+                      selfPickupActive={
+                        isSelf &&
+                        !snapshot.localVoice.muted &&
+                        (audioLevels.selfSpeaking || audioLevels.selfRms > 0.004)
+                      }
                       compact
                     />
                   );
@@ -868,7 +876,10 @@ export function RoomWorkbench() {
           <button
             type="button"
             className={`ll-btn${!snapshot.localVoice.muted ? " primary" : ""}${
-              !snapshot.localVoice.muted && audioLevels.selfRms > 0.05 ? " ll-pickup-ring" : ""
+              !snapshot.localVoice.muted &&
+              (audioLevels.selfSpeaking || audioLevels.selfRms > 0.004)
+                ? " ll-pickup-ring"
+                : ""
             }`}
             onClick={() => void handleToggleMic()}
             aria-pressed={!snapshot.localVoice.muted}
@@ -879,6 +890,20 @@ export function RoomWorkbench() {
               <Mic size={16} strokeWidth={1.75} aria-hidden="true" />
             )}
             <span>{snapshot.localVoice.muted ? "已闭麦 (M)" : "已开麦 (M)"}</span>
+            {!snapshot.localVoice.muted && (
+              <span className="ll-mic-meter" aria-hidden="true">
+                {[0.004, 0.015, 0.04].map((threshold, idx) => (
+                  <span
+                    key={threshold}
+                    className={`ll-mic-meter-bar${
+                      audioLevels.selfRms >= threshold || (idx === 0 && audioLevels.selfSpeaking)
+                        ? " is-lit"
+                        : ""
+                    }`}
+                  />
+                ))}
+              </span>
+            )}
           </button>
 
           <button
