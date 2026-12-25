@@ -24,7 +24,9 @@ export type ActiveModalKind =
   | "source_picker"
   | "host_grant"
   | "file_transfer"
-  | "ping_probe";
+  | "ping_probe"
+  | "invite"
+  | "crash";
 
 export type SettingsTabKind = "appearance" | "help" | "permissions" | "update";
 export type SourcePickerMode = "start" | "switch" | "swap_commit";

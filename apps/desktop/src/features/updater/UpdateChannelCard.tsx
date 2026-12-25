@@ -68,7 +68,7 @@ export function UpdateChannelCard({
   status,
   latestVersion,
   notesMd,
-  downloadedBytes = 0,
+  downloadedBytes,
   totalBytes = 0,
   resumedFromBytes = 0,
   downloadPct,
@@ -91,7 +91,7 @@ export function UpdateChannelCard({
     downloadPct !== undefined
       ? Math.max(0, Math.min(100, Math.round(downloadPct)))
       : totalBytes > 0
-        ? Math.max(0, Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)))
+        ? Math.max(0, Math.min(100, Math.round(((downloadedBytes ?? 0) / totalBytes) * 100)))
         : 0;
 
   return (
@@ -444,7 +444,7 @@ export function UpdateChannelCard({
                 color: "var(--ll-ink-secondary)",
               }}
             >
-              {totalBytes > 0
+              {totalBytes > 0 && downloadedBytes !== undefined
                 ? `${formatMegabytes(downloadedBytes)} / ${formatMegabytes(totalBytes)} MB · ${computedPct}%`
                 : `${computedPct}%`}
             </span>

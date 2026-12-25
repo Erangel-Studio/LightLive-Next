@@ -47,11 +47,21 @@ export function HostGrantModal() {
 
   useEffect(() => {
     if (!open) return;
-    setTargetPeerId(remotePeers[0]?.peerId ?? "");
     setGrantKm(true);
     setGrantGamepad(false);
     setSubmitting(false);
+  }, [open, snapshot.imgBaseUrl]);
 
+  const remotePeerIds = remotePeers.map((p) => p.peerId).join("|");
+  useEffect(() => {
+    if (!open) { setTargetPeerId(""); return; }
+    setTargetPeerId((current) => remotePeers.some((p) => p.peerId === current) ? current : remotePeers[0]?.peerId ?? "");
+  }, [open, remotePeerIds]);
+
+  useEffect(() => {
+    if (!open) return;
+    setDisplays([]);
+    setSelectedDisplayId("");
     if (existingDisplayId || isTauriRuntime()) {
       setSelectedDisplayId(existingDisplayId ?? "");
       setDisplays([]);
@@ -69,7 +79,7 @@ export function HostGrantModal() {
     return () => {
       cancelled = true;
     };
-  }, [open, remotePeers, existingDisplayId]);
+  }, [open, existingDisplayId, snapshot.imgBaseUrl]);
 
   const grantedScope =
     (grantKm ? CONTROL_SCOPE_KM : 0) |
@@ -79,7 +89,7 @@ export function HostGrantModal() {
   const needsFullDisplay = (grantedScope & CONTROL_SCOPE_KM) !== 0 && !existingDisplayId;
 
   const handleConfirm = async () => {
-    if (!targetPeerId || grantedScope === 0 || !canNativeGrant || submitting) return;
+    if (!remotePeers.some((p) => p.peerId === targetPeerId) || grantedScope === 0 || !canNativeGrant || submitting) return;
     setSubmitting(true);
     try {
       if (needsFullDisplay && displayId) {

@@ -181,11 +181,11 @@ export function AudioDeviceModal() {
             {platform === "macos" && (
               <div className="ll-field">
                 <label className="ll-field-label" htmlFor="ll-mac-app-audio">
-                  macOS 单应用声音采集（暂未开放）
+                  macOS 单应用声音采集（开始或切换共享时选择）
                 </label>
                 <select
                   id="ll-mac-app-audio"
-                  disabled={isTauriRuntime() || !devices || deviceBusy} title="单应用共享声音尚未通过验收"
+                  disabled={isTauriRuntime() || !devices || deviceBusy} title="请在选屏窗口明确选择要采集声音的应用"
                   className="ll-select"
                   value={selectedMacApp}
                   onChange={(e) => void handleMacAppChange(e.target.value)}
