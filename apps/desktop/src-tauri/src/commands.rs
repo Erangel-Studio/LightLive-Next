@@ -303,14 +303,17 @@ async fn room_join_with_invite(runtime: &Arc<AppRuntime>, raw_key: String, nickn
     if runtime.ui_snapshot().phase != RoomPhase::Lobby {
         return Err(LlError::new(ErrorCode::InvalidState));
     }
-    runtime.invalidate_room_operation();
+    let mut expected = 0;
+    runtime.room_generation.send_modify(|g| { *g = g.wrapping_add(1); expected = *g; });
     let mut generation = runtime.room_generation.subscribe();
+    if *generation.borrow() != expected { return Err(LlError::new(ErrorCode::InvalidState)); }
     let result = tokio::select! {
         biased;
         _ = generation.changed() => Err(LlError::with_detail(ErrorCode::InvalidState, "join cancelled")),
-        result = join_room_locked(runtime, raw_key, nickname, invite_code) => result,
+        result = join_room_locked(runtime, raw_key, nickname, invite_code, expected) => result,
     };
     if result.is_err() {
+        runtime.invalidate_room_operation();
         runtime.shutdown_room_locked().await;
         runtime.emit_current_snapshot();
     }
@@ -322,6 +325,7 @@ async fn join_room_locked(
     raw_key: String,
     nickname: Option<String>,
     invite_code: Option<String>,
+    expected_generation: u64,
 ) -> Result<AppUiSnapshot, LlError> {
     let (Some(base_url), Some(real_media), Some(outbound_sig_rx)) = (
         runtime.effective_signaling_base_url(),
@@ -442,6 +446,7 @@ async fn join_room_locked(
     // A single generation-bound driver coordinates both automatic and manual reconnect.
     let rt_bg = Arc::clone(runtime);
     let mut generation = runtime.room_generation.subscribe();
+    if *generation.borrow() != expected_generation { return Err(LlError::new(ErrorCode::InvalidState)); }
     let mut live_handle = handle.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -468,6 +473,7 @@ async fn join_room_locked(
                     rt_bg.emit_current_snapshot();
                 }
                 SignalingEvent::Disconnected { .. } => {
+                    rt_bg.record_event("warn", "signaling.disconnected", None);
                     let _operation = tokio::select! {
                         biased;
                         _ = generation.changed() => break,
@@ -487,8 +493,7 @@ async fn join_room_locked(
                     rt_bg.media.shutdown_all().await;
                     rt_bg.refresh_wake_lock();
                     rt_bg.emit_current_snapshot();
-                    let mut receiver = None;
-                    for attempt in 0.. {
+                    for attempt in 0u32.. {
                         let delay = std::time::Duration::from_secs((1u64 << attempt.min(4)).min(15));
                         tokio::select! {
                             biased;
@@ -507,6 +512,7 @@ async fn join_room_locked(
                         };
                         match result {
                             Ok(new_handle) => {
+                                if *generation.borrow() != expected_generation { new_handle.close(); return; }
                                 live_handle = Arc::new(new_handle);
                                 if let Ok(mut sess) = rt_bg.session.write() {
                                     sess.self_peer_id = Some(live_handle.self_peer_id.clone());
@@ -518,13 +524,12 @@ async fn join_room_locked(
                                 if let Err(err) = rt_bg.start_live_audio_io() { rt_bg.emit_custom_event("ll://signaling_error", err); }
                                 rt_bg.refresh_wake_lock();
                                 rt_bg.emit_current_snapshot();
-                                receiver = Some(rx);
+                                sig_event_rx = rx;
                                 break;
                             }
                             Err(err) => rt_bg.emit_custom_event("ll://signaling_error", err),
                         }
                     }
-                    if let Some(rx) = receiver { sig_event_rx = rx; }
                 }
                 other => emit_join_event(&rt_bg, other),
             }
@@ -1193,10 +1198,11 @@ pub async fn share_start_impl(
     }
 
     if runtime.real_media.is_some() {
+        let generation = *runtime.room_generation.borrow();
         let authorized = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let snapshot = runtime.ui_snapshot();
-                if snapshot.phase != RoomPhase::Active { return false; }
+                if snapshot.phase != RoomPhase::Active || *runtime.room_generation.borrow() != generation { return false; }
                 if snapshot.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active) {
                     return snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id);
                 }
