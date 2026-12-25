@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { ipcClient, isTauriRuntime } from "../../ipc/client";
 import { extractErrorMessage, type NativeV3Status } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
@@ -23,7 +23,7 @@ export function NativeRoomTools() {
   const inRoom = snapshot.phase === "active" && isTauriRuntime();
   const roomSession = snapshot.imgBaseUrl;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setStatus(null); setError(null);
     if (!inRoom) return;
     let active = true;
