@@ -397,6 +397,7 @@ pub struct AppRuntime {
     pub win_speaker: Arc<Mutex<Option<ll_audio::win_io::WinSpeakerPlayback>>>,
     pub input: Arc<dyn InputInjectorPort>,
     pub updater: Arc<dyn UpdaterPort>,
+    pub update_op: AsyncMutex<()>,
     pub ctrl_input_seq: AtomicU32,
     pub r2_updater: Option<Arc<R2Updater>>,
     pub wake_lock: Arc<WakeLockGuard>,
@@ -571,6 +572,7 @@ impl AppRuntime {
             win_speaker: Arc::new(Mutex::new(None)),
             input: Arc::new(MockInputInjector::new(Self::current_platform())),
             updater,
+            update_op: AsyncMutex::new(()),
             ctrl_input_seq: AtomicU32::new(1),
             r2_updater,
             wake_lock: Arc::new(WakeLockGuard::new(enable_os_hooks)),
@@ -680,7 +682,14 @@ impl AppRuntime {
     pub fn emit_custom_event<S: Serialize + Clone>(&self, event: &str, payload: S) {
         if let Ok(guard) = self.app_handle.read() {
             if let Some(app) = guard.as_ref() {
-                let _ = app.emit(event, payload);
+                if event == EVENT_MEDIA_STATS || event == EVENT_AUDIO_LEVELS {
+                    if let Ok(mut value) = serde_json::to_value(payload) {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert("roomSessionId".into(), json!(self.ui_snapshot().img_base_url));
+                        }
+                        let _ = app.emit(event, value);
+                    }
+                } else { let _ = app.emit(event, payload); }
             }
         }
     }
@@ -737,6 +746,22 @@ impl AppRuntime {
             releases
         }).unwrap_or_default();
         let _ = execute_releases(self.input.as_ref(), &releases);
+    }
+
+    pub fn bind_updater_progress(self: &Arc<Self>) {
+        if let Some(updater) = &self.r2_updater {
+            let weak = Arc::downgrade(self);
+            updater.set_progress_callback(Some(Arc::new(move |progress| {
+                let Some(rt) = weak.upgrade() else { return };
+                if let Ok(mut session) = rt.session.write() {
+                    if session.updater.status == ll_proto::UpdaterStatusKind::Downloading {
+                        session.updater.download_pct = Some(progress.percent);
+                        session.updater.size_bytes = Some(progress.total_bytes);
+                    }
+                }
+                rt.emit_current_snapshot();
+            })));
+        }
     }
 
     pub fn bind_capture_events(self: &Arc<Self>) {

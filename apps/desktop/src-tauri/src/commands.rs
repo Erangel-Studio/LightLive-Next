@@ -892,9 +892,13 @@ pub async fn chat_send_image_impl(
 ) -> Result<String, LlError> {
     let payload = match (bytes, file_path) {
         (Some(b), _) => b,
-        (None, Some(path)) => tokio::fs::read(&path).await.map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("read image file: {e}"))
-        })?,
+        (None, Some(path)) => {
+            use tokio::io::AsyncReadExt;
+            let file = tokio::fs::File::open(&path).await.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("read image file: {e}")))?;
+            let mut payload = Vec::new();
+            file.take(10 * 1024 * 1024 + 1).read_to_end(&mut payload).await.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("read image file: {e}")))?;
+            payload
+        },
         (None, None) => return Err(LlError::new(ErrorCode::InvalidState)),
     };
 
@@ -2317,6 +2321,7 @@ pub async fn updater_check_impl(
     runtime: &AppRuntime,
     channel: Option<UpdateChannel>,
 ) -> Result<Option<UpdateManifest>, LlError> {
+    let _operation = runtime.update_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
     let ch = channel.unwrap_or_else(|| {
         runtime
             .settings
@@ -2328,8 +2333,14 @@ pub async fn updater_check_impl(
     if let Ok(mut sess) = runtime.session.write() {
         sess.updater.status = UpdaterStatusKind::Checking;
         sess.updater.error_code = None;
+        sess.updater.latest_version = None;
+        sess.updater.notes_md = None;
+        sess.updater.size_bytes = None;
     }
 
+    if let Ok(mut slot) = runtime.latest_manifest.write() { *slot = None; }
+    if let Ok(mut slot) = runtime.downloaded_installer_path.write() { *slot = None; }
+    runtime.emit_current_snapshot();
     match runtime.updater.check(ch).await {
         Ok(Some(manifest)) => {
             if let Ok(mut slot) = runtime.latest_manifest.write() {
@@ -2338,6 +2349,8 @@ pub async fn updater_check_impl(
             if let Ok(mut sess) = runtime.session.write() {
                 sess.updater.status = UpdaterStatusKind::Available;
                 sess.updater.latest_version = Some(manifest.version.clone());
+                sess.updater.notes_md = Some(manifest.notes_md.clone());
+                sess.updater.size_bytes = manifest.assets.get(ll_updater::current_platform_key()).map(|a| a.size_bytes);
                 sess.updater.download_pct = None;
                 sess.updater.error_code = None;
             }
@@ -2382,15 +2395,16 @@ pub async fn updater_download_impl(
     runtime: &AppRuntime,
     manifest: Option<UpdateManifest>,
 ) -> Result<String, LlError> {
-    let target = match manifest {
-        Some(m) => m,
-        None => runtime
-            .latest_manifest
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
-    };
+    let _operation = runtime.update_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    let target = runtime.latest_manifest.read().ok().and_then(|g| g.clone())
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    if manifest.as_ref().is_some_and(|m| m != &target) {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    let channel = runtime.settings.read().map(|settings| settings.updater.channel)
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    if channel != target.channel { return Err(LlError::new(ErrorCode::InvalidState)); }
+    if let Ok(mut slot) = runtime.downloaded_installer_path.write() { *slot = None; }
 
     if let Ok(mut sess) = runtime.session.write() {
         sess.updater.status = UpdaterStatusKind::Downloading;
@@ -2398,7 +2412,13 @@ pub async fn updater_download_impl(
         sess.updater.error_code = None;
     }
 
-    match runtime.updater.download(&target).await {
+    runtime.emit_current_snapshot();
+    let result = if let Some(r2) = &runtime.r2_updater {
+        r2.download_for_channel(channel, &target).await
+    } else {
+        runtime.updater.download(&target).await
+    };
+    match result {
         Ok(path) => {
             if let Ok(mut slot) = runtime.downloaded_installer_path.write() {
                 *slot = Some(path.clone());
@@ -2450,17 +2470,14 @@ pub async fn updater_cancel(
 pub async fn updater_install(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
-    installer_path: Option<String>,
+    confirmed_in_room: Option<bool>,
 ) -> Result<(), LlError> {
-    let path = match installer_path {
-        Some(p) if !p.trim().is_empty() => p,
-        _ => runtime
-            .downloaded_installer_path
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
-    };
+    let _operation = runtime.update_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    if runtime.ui_snapshot().phase != RoomPhase::Lobby && confirmed_in_room != Some(true) {
+        return Err(LlError::with_detail(ErrorCode::InvalidState, "通话中安装须先确认退出房间"));
+    }
+    let path = runtime.downloaded_installer_path.read().ok().and_then(|g| g.clone())
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
     runtime.shutdown_all().await;
     runtime.updater.install_and_restart(&path).await?;
     app.exit(0);
