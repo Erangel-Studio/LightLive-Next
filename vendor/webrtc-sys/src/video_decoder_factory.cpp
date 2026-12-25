@@ -70,9 +70,9 @@ bool IsInternalH264DecoderAvailable() {
 }
 }  // namespace
 
-VideoDecoderFactory::VideoDecoderFactory()
+VideoDecoderFactory::VideoDecoderFactory(uint64_t tap_source)
     : internal_h264_decoder_works_(IsInternalH264DecoderAvailable()),
-      tap_source_(take_next_decoder_tap_source()) {
+      tap_source_(tap_source) {
 #ifdef __APPLE__
   factories_.push_back(livekit_ffi::CreateObjCVideoDecoderFactory());
 #endif
