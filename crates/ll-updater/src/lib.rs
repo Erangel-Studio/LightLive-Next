@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use ll_crypto::verify_update_manifest;
 use ll_proto::{ErrorCode, LlError, UpdateAsset, UpdateChannel, UpdateManifest};
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
 use semver::Version;
@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{info, warn};
 
 pub mod crash_report;
+mod installer;
 pub mod resume;
 
 pub use crash_report::{
@@ -89,6 +90,7 @@ pub trait HttpTransport: Send + Sync {
             stream,
             resumed_from: 0,
             status_partial: false,
+            total: None,
         })
     }
 }
@@ -174,6 +176,8 @@ impl ReqwestHttpsTransport {
         });
         let client = Client::builder()
             .https_only(true)
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .read_timeout(std::time::Duration::from_secs(30))
             .redirect(policy)
             .user_agent("LightLive-Updater/1.0")
             .build()
@@ -234,15 +238,17 @@ impl HttpTransport for ReqwestHttpsTransport {
         ensure_https_url(resp.url().as_str())?;
 
         let status = resp.status();
-        let (resumed_from, status_partial) = if status == StatusCode::PARTIAL_CONTENT && start_byte > 0 {
-            (start_byte, true)
-        } else if status.is_success() {
-            (0, false)
+        let total = if status == StatusCode::PARTIAL_CONTENT {
+            let raw = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok());
+            let total = validate_content_range(raw, start_byte)?;
+            if resp.content_length().is_some_and(|len| len != total - start_byte) {
+                return Err(verify_error("Content-Length conflicts with Content-Range"));
+            }
+            Some(total)
+        } else if status == StatusCode::OK {
+            None
         } else {
-            return Err(LlError::with_detail(
-                ErrorCode::Internal,
-                format!("download HTTP {status}"),
-            ));
+            return Err(LlError::with_detail(ErrorCode::Internal, format!("download HTTP {status}")));
         };
 
         let stream = resp.bytes_stream().map(|res| {
@@ -251,8 +257,9 @@ impl HttpTransport for ReqwestHttpsTransport {
         });
         Ok(RangeDownloadStream {
             stream: Box::pin(stream),
-            resumed_from,
-            status_partial,
+            resumed_from: if total.is_some() { start_byte } else { 0 },
+            status_partial: total.is_some(),
+            total,
         })
     }
 }
@@ -310,6 +317,11 @@ pub struct R2Updater {
     progress_cb: RwLock<Option<ProgressCallback>>,
     cancel_flag: Arc<AtomicBool>,
     active_partial: RwLock<Option<(PathBuf, PathBuf)>>,
+    operation: tokio::sync::Mutex<()>,
+    start_cancel: tokio::sync::Mutex<()>,
+    cancelled: tokio::sync::watch::Sender<u64>,
+    selection: RwLock<Option<UpdateManifest>>,
+    verified: RwLock<Option<(PathBuf, UpdateManifest)>>,
 }
 
 impl R2Updater {
@@ -339,6 +351,11 @@ impl R2Updater {
             progress_cb: RwLock::new(None),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             active_partial: RwLock::new(None),
+            operation: tokio::sync::Mutex::new(()),
+            start_cancel: tokio::sync::Mutex::new(()),
+            cancelled: tokio::sync::watch::channel(0).0,
+            selection: RwLock::new(None),
+            verified: RwLock::new(None),
         }
     }
 
@@ -431,6 +448,9 @@ impl R2Updater {
         now_ms: u64,
         respect_skip_snooze: bool,
     ) -> Result<Option<UpdateManifest>, LlError> {
+        let _op = self.operation.try_lock().map_err(|_| busy())?;
+        *self.selection.write().map_err(|_| busy())? = None;
+        *self.verified.write().map_err(|_| busy())? = None;
         let url = self.resolve_manifest_url(channel)?;
 
         if respect_skip_snooze {
@@ -467,7 +487,7 @@ impl R2Updater {
             )
         })?;
 
-        if remote_ver <= current_ver {
+        if !remote_ver.cmp_precedence(&current_ver).is_gt() {
             return Ok(None);
         }
 
@@ -482,24 +502,19 @@ impl R2Updater {
             }
         }
 
+        *self.selection.write().map_err(|_| busy())? = Some(manifest.clone());
         Ok(Some(manifest))
     }
 
-    fn emit_progress(&self, downloaded: u64, total: u64, resumed_from: u64) {
+    fn emit_progress(&self, downloaded: u64, total: u64, resumed_from: u64, verified: bool) {
         let pct = downloaded
             .saturating_mul(100)
             .checked_div(total)
             .unwrap_or(0)
-            .min(100) as u8;
-        if let Ok(guard) = self.progress_cb.read() {
-            if let Some(cb) = guard.as_ref() {
-                cb(DownloadProgress {
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    percent: pct,
-                    resumed_from_bytes: resumed_from,
-                });
-            }
+            .min(if verified { 100 } else { 99 }) as u8;
+        let callback = self.progress_cb.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = callback {
+            cb(DownloadProgress { downloaded_bytes: downloaded, total_bytes: total, percent: pct, resumed_from_bytes: resumed_from });
         }
     }
 
@@ -517,22 +532,44 @@ impl R2Updater {
     /// Resumable installer download with disk-space preflight, HTTP `Range` support,
     /// channel-isolated paths, and SHA-256 + exact-size verification.
     pub async fn download_resumable(&self, manifest: &UpdateManifest) -> Result<String, LlError> {
-        // Re-verify manifest signature and asset URL before touching disk or network.
-        let asset = self.validate_manifest_and_asset(manifest, None)?;
+        let (_op, mut cancelled) = {
+            let _starting = self.start_cancel.try_lock().map_err(|_| busy())?;
+            let active = self.operation.try_lock().map_err(|_| busy())?;
+            self.cancel_flag.store(false, Ordering::SeqCst);
+            (active, self.cancelled.subscribe())
+        };
+        if self.selection.read().map_err(|_| busy())?.as_ref() != Some(manifest) {
+            return Err(verify_error("download requires the currently checked update manifest"));
+        }
+        *self.verified.write().map_err(|_| busy())? = None;
+        let downloaded = tokio::select! {
+            biased;
+            _ = cancelled.changed() => Err(LlError::with_detail(ErrorCode::InvalidState, "download cancelled by user")),
+            result = self.download_selected(manifest) => result,
+        };
+        if let Ok(path) = &downloaded {
+            *self.verified.write().map_err(|_| busy())? = Some((PathBuf::from(path), manifest.clone()));
+        }
+        downloaded
+    }
+
+    async fn download_selected(&self, manifest: &UpdateManifest) -> Result<String, LlError> {
+        // Recheck the signature immediately before touching disk or network.
+        let asset = self.validate_manifest_and_asset(manifest, Some(manifest.channel))?;
         let asset_url = ensure_https_url(&asset.url)?;
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
-
         let channel_dir = channel_download_dir(&self.config.download_dir, manifest.channel);
-        fs::create_dir_all(&channel_dir).await.map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("create download dir: {e}"))
-        })?;
+        installer::prepare_channel(&self.config.download_dir, manifest.channel)?;
 
         // Pre-download disk space preflight (`asset.size_bytes * 2 + 16 MiB`).
         check_disk_space_preflight(self.disk_probe.as_ref(), &channel_dir, asset.size_bytes)?;
 
         let (final_path, part_path, meta_path) =
             resolve_download_paths(&self.config.download_dir, manifest.channel, &asset.file_name);
+
+        for path in [&part_path, &meta_path, &final_path] {
+            installer::check_file_entry(path)?;
+        }
 
         if let Ok(mut guard) = self.active_partial.write() {
             *guard = Some((part_path.clone(), meta_path.clone()));
@@ -544,37 +581,36 @@ impl R2Updater {
             .inspect_resumable_part(&part_path, &meta_path, manifest, asset)
             .await;
 
-        let range_resp = self
-            .transport
-            .download_range_stream(&asset_url, resume_offset)
-            .await?;
+        let range_resp = match self.transport.download_range_stream(&asset_url, resume_offset).await {
+            Ok(response) => response,
+            Err(error) => {
+                if error.code == ErrorCode::UpdateVerifyFail {
+                    self.cleanup_partial_files(&part_path, &meta_path).await;
+                }
+                return Err(error);
+            }
+        };
+        if range_resp.status_partial && (resume_offset == 0 || range_resp.resumed_from != resume_offset
+            || range_resp.total != Some(asset.size_bytes)) {
+            self.cleanup_partial_files(&part_path, &meta_path).await;
+            return Err(verify_error("partial response does not match signed asset extent"));
+        }
 
-        let (mut file, mut hasher, mut written, resumed_from) = if range_resp.status_partial
-            && resume_offset > 0
-            && range_resp.resumed_from == resume_offset
-        {
+        let (mut file, mut hasher, mut written, resumed_from) = if range_resp.status_partial {
             // Server honored `Range: bytes={resume_offset}-` with `206 Partial Content`.
             // Pre-hash existing `.part` bytes into SHA-256 and open in append mode.
-            let pre_hasher = hash_existing_file(&part_path, resume_offset).await?;
-            let f = fs::OpenOptions::new()
-                .write(true)
-                .append(true)
-                .open(&part_path)
-                .await
-                .map_err(|e| {
-                    LlError::with_detail(ErrorCode::Internal, format!("open temp file for append: {e}"))
-                })?;
-            self.emit_progress(resume_offset, asset.size_bytes, resume_offset);
+            let mut f = installer::open_part(&part_path, true)?;
+            let pre_hasher = hash_part(&mut f, resume_offset).await?;
+            self.emit_progress(resume_offset, asset.size_bytes, resume_offset, false);
             (f, pre_hasher, resume_offset, resume_offset)
         } else {
             // Fresh download OR server ignored Range (200 OK): cleanly truncate and restart from 0.
-            let _ = fs::remove_file(&part_path).await;
-            let _ = fs::remove_file(&meta_path).await;
-            let f = fs::File::create(&part_path).await.map_err(|e| {
-                LlError::with_detail(ErrorCode::Internal, format!("create temp file: {e}"))
-            })?;
+            installer::remove_artifact(&self.config.download_dir, &part_path);
+            installer::remove_artifact(&self.config.download_dir, &meta_path);
+            let f = installer::open_part(&part_path, false)?;
             let meta_json = expected_meta.to_json_string()?;
-            fs::write(&meta_path, meta_json).await.map_err(|e| {
+            let mut meta = installer::open_part(&meta_path, false)?;
+            meta.write_all(meta_json.as_bytes()).await.map_err(|e| {
                 LlError::with_detail(ErrorCode::Internal, format!("write part metadata: {e}"))
             })?;
             (f, Sha256::new(), 0_u64, 0_u64)
@@ -628,7 +664,7 @@ impl R2Updater {
                 ));
             }
             hasher.update(&chunk);
-            self.emit_progress(written, asset.size_bytes, resumed_from);
+            self.emit_progress(written, asset.size_bytes, resumed_from, false);
         }
 
         if self.cancel_flag.load(Ordering::SeqCst) {
@@ -683,14 +719,18 @@ impl R2Updater {
             ));
         }
 
+        installer::checked_channel(&self.config.download_dir, manifest.channel)?;
+        installer::check_file_entry(&part_path)?;
+        installer::check_file_entry(&final_path)?;
         fs::rename(&part_path, &final_path).await.map_err(|e| {
             LlError::with_detail(ErrorCode::Internal, format!("rename installer: {e}"))
         })?;
-        let _ = fs::remove_file(&meta_path).await;
+        installer::remove_artifact(&self.config.download_dir, &meta_path);
         if let Ok(mut guard) = self.active_partial.write() {
             *guard = None;
         }
 
+        self.emit_progress(written, asset.size_bytes, resumed_from, true);
         info!(
             path = %final_path.display(),
             version = %manifest.version,
@@ -711,20 +751,20 @@ impl R2Updater {
         let part_meta_fs = match fs::metadata(part_path).await {
             Ok(m) => m,
             Err(_) => {
-                let _ = fs::remove_file(meta_path).await;
+                installer::remove_artifact(&self.config.download_dir, meta_path);
                 return 0;
             }
         };
         let existing_len = part_meta_fs.len();
         if existing_len == 0 || existing_len >= asset.size_bytes {
-            let _ = fs::remove_file(part_path).await;
-            let _ = fs::remove_file(meta_path).await;
+            installer::remove_artifact(&self.config.download_dir, part_path);
+            installer::remove_artifact(&self.config.download_dir, meta_path);
             return 0;
         }
 
-        let Ok(raw_meta) = fs::read_to_string(meta_path).await else {
-            let _ = fs::remove_file(part_path).await;
-            let _ = fs::remove_file(meta_path).await;
+        let Some(raw_meta) = installer::read_metadata(meta_path) else {
+            installer::remove_artifact(&self.config.download_dir, part_path);
+            installer::remove_artifact(&self.config.download_dir, meta_path);
             return 0;
         };
 
@@ -732,26 +772,23 @@ impl R2Updater {
             Some(meta) if meta.matches(manifest, asset) => existing_len,
             _ => {
                 // Mismatched channel/version/sha256/sizeBytes -> purge cleanly so channels never cross-contaminate.
-                let _ = fs::remove_file(part_path).await;
-                let _ = fs::remove_file(meta_path).await;
+                installer::remove_artifact(&self.config.download_dir, part_path);
+                installer::remove_artifact(&self.config.download_dir, meta_path);
                 0
             }
         }
     }
 
     async fn cleanup_partial_files(&self, part_path: &Path, meta_path: &Path) {
-        let _ = fs::remove_file(part_path).await;
-        let _ = fs::remove_file(meta_path).await;
+        installer::remove_artifact(&self.config.download_dir, part_path);
+        installer::remove_artifact(&self.config.download_dir, meta_path);
         if let Ok(mut guard) = self.active_partial.write() {
             *guard = None;
         }
     }
 }
 
-async fn hash_existing_file(path: &Path, expected_len: u64) -> Result<Sha256, LlError> {
-    let mut file = fs::File::open(path).await.map_err(|e| {
-        LlError::with_detail(ErrorCode::Internal, format!("open existing part for hash: {e}"))
-    })?;
+async fn hash_part(file: &mut fs::File, expected_len: u64) -> Result<Sha256, LlError> {
     let mut hasher = Sha256::new();
     let mut buf = [0_u8; 64 * 1024];
     let mut total_read = 0_u64;
@@ -762,8 +799,9 @@ async fn hash_existing_file(path: &Path, expected_len: u64) -> Result<Sha256, Ll
         if n == 0 {
             break;
         }
+        total_read = total_read.checked_add(n as u64)
+            .filter(|n| *n <= expected_len).ok_or_else(|| verify_error("partial file grew during resume"))?;
         hasher.update(&buf[..n]);
-        total_read = total_read.saturating_add(n as u64);
     }
     if total_read != expected_len {
         return Err(LlError::with_detail(
@@ -785,18 +823,62 @@ impl UpdaterPort for R2Updater {
     }
 
     async fn cancel_download(&self) -> Result<(), LlError> {
+        let _cancelling = self.start_cancel.lock().await;
         self.cancel_flag.store(true, Ordering::SeqCst);
+        self.cancelled.send_modify(|n| *n = n.wrapping_add(1));
+        // Wait for the stream and its handles to be dropped before deleting on Windows.
+        let _op = self.operation.lock().await;
+        *self.verified.write().map_err(|_| busy())? = None;
         let paths = self.active_partial.write().ok().and_then(|mut g| g.take());
         if let Some((part_path, meta_path)) = paths {
-            let _ = fs::remove_file(&part_path).await;
-            let _ = fs::remove_file(&meta_path).await;
+            installer::remove_artifact(&self.config.download_dir, &part_path);
+            installer::remove_artifact(&self.config.download_dir, &meta_path);
         }
         Ok(())
     }
 
     async fn install_and_restart(&self, installer_path: &str) -> Result<(), LlError> {
-        launch_platform_installer(Path::new(installer_path))
+        let _op = self.operation.try_lock().map_err(|_| busy())?;
+        let receipt = self.verified.read().map_err(|_| busy())?.clone()
+            .ok_or_else(|| verify_error("no verified installer is ready"))?;
+        if Path::new(installer_path) != receipt.0.as_path() {
+            return Err(verify_error("installer must match the verified download"));
+        }
+        let asset = self.validate_manifest_and_asset(&receipt.1, Some(receipt.1.channel))?;
+        let root = self.config.download_dir.clone();
+        let asset = asset.clone();
+        tokio::task::spawn_blocking(move || {
+            // Derive paths from trusted instance configuration + signed asset, not the IPC argument.
+            let stage = installer::stage_verified(&root, receipt.1.channel, &receipt.0, &asset)?;
+            launch_platform_installer(stage.path())?;
+            stage.keep_for_installer();
+            Ok::<(), LlError>(())
+        }).await.map_err(|_| LlError::with_detail(ErrorCode::Internal, "installer handoff interrupted"))??;
+        *self.verified.write().map_err(|_| busy())? = None;
+        Ok(())
     }
+}
+
+/// The updater always requests an open-ended range. Accept only the complete
+/// remainder of a known-size resource, starting exactly where bytes on disk end.
+fn validate_content_range(raw: Option<&str>, requested: u64) -> Result<u64, LlError> {
+    let bad = || verify_error("invalid Content-Range for installer resume");
+    let (interval, total) = raw.and_then(|h| h.strip_prefix("bytes ")).and_then(|h| h.split_once('/')).ok_or_else(bad)?;
+    let (start, end) = interval.split_once('-').ok_or_else(bad)?;
+    let parse = |s: &str| if s.bytes().all(|c| c.is_ascii_digit()) { s.parse::<u64>().ok() } else { None };
+    let (start, end, total) = (parse(start).ok_or_else(bad)?, parse(end).ok_or_else(bad)?, parse(total).ok_or_else(bad)?);
+    if requested == 0 || start != requested || end < start || end.checked_add(1) != Some(total) {
+        return Err(bad());
+    }
+    Ok(total)
+}
+
+fn busy() -> LlError {
+    LlError::with_detail(ErrorCode::InvalidState, "another updater operation is in progress")
+}
+
+fn verify_error(reason: &str) -> LlError {
+    LlError::with_detail(ErrorCode::UpdateVerifyFail, reason)
 }
 
 fn validate_safe_filename(name: &str) -> Result<(), LlError> {
@@ -804,7 +886,15 @@ fn validate_safe_filename(name: &str) -> Result<(), LlError> {
         || name.contains('/')
         || name.contains('\\')
         || name.contains("..")
-        || name.contains('\0')
+        || name.starts_with('.')
+        || name.ends_with([' ', '.'])
+        || name.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c))
+        || matches!(name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase().as_str(),
+            "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|p| {
+            let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+            stem.strip_prefix(p).is_some_and(|tail| matches!(tail, "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"))
+        })
     {
         return Err(LlError::with_detail(
             ErrorCode::UpdateVerifyFail,
@@ -844,7 +934,7 @@ pub fn build_installer_command(installer_path: &Path) -> Result<(String, Vec<Str
                 "macOS installer must be a .pkg package",
             ));
         }
-        Ok(("open".to_owned(), vec![path_str.to_owned()]))
+        Ok(("/usr/bin/open".to_owned(), vec![path_str.to_owned()]))
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -858,7 +948,7 @@ pub fn build_installer_command(installer_path: &Path) -> Result<(String, Vec<Str
 }
 
 /// Launches the verified platform installer (Windows NSIS `.exe` / macOS `.pkg`).
-pub fn launch_platform_installer(installer_path: &Path) -> Result<(), LlError> {
+fn launch_platform_installer(installer_path: &Path) -> Result<(), LlError> {
     if !installer_path.exists() {
         return Err(LlError::with_detail(
             ErrorCode::InvalidState,
@@ -1209,18 +1299,15 @@ mod tests {
             seen_clone.lock().unwrap().push(p.percent);
         })));
 
+        assert_eq!(updater.check(manifest.channel).await.unwrap(), Some(manifest.clone()));
         let final_path = updater.download(&manifest).await.unwrap();
         let final_pb = PathBuf::from(&final_path);
         assert!(final_pb.exists());
         assert_eq!(std::fs::read(&final_pb).unwrap(), full_payload);
         assert_eq!(*seen_pcts.lock().unwrap().last().unwrap(), 100);
 
-        // No leftover .part file
-        let part_pb = dir.join(format!(
-            "{}.part",
-            manifest.assets[current_platform_key()].file_name
-        ));
-        assert!(!part_pb.exists());
+        let (_, part, meta) = resolve_download_paths(&dir, manifest.channel, &manifest.assets[current_platform_key()].file_name);
+        assert!(!part.exists() && !meta.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1258,12 +1345,13 @@ mod tests {
             handle.store(true, Ordering::SeqCst);
         })));
 
+        assert_eq!(updater.check(manifest.channel).await.unwrap(), Some(manifest.clone()));
         let err = updater.download(&manifest).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidState);
 
         let asset = &manifest.assets[current_platform_key()];
-        assert!(!dir.join(format!("{}.part", asset.file_name)).exists());
-        assert!(!dir.join(&asset.file_name).exists());
+        let (final_path, part, meta) = resolve_download_paths(&dir, manifest.channel, &asset.file_name);
+        assert!(!final_path.exists() && !part.exists() && !meta.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1298,14 +1386,111 @@ mod tests {
             )),
         );
 
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        updater.set_progress_callback(Some(Arc::new(move |p| seen.lock().unwrap().push(p.percent))));
+        assert_eq!(updater.check(manifest.channel).await.unwrap(), Some(manifest.clone()));
         let err = updater.download(&manifest).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::UpdateVerifyFail);
 
+        assert!(!progress.lock().unwrap().contains(&100));
+
         let asset = &manifest.assets[current_platform_key()];
-        assert!(!dir.join(format!("{}.part", asset.file_name)).exists());
-        assert!(!dir.join(&asset.file_name).exists());
+        let (final_path, part, meta) = resolve_download_paths(&dir, manifest.channel, &asset.file_name);
+        assert!(!final_path.exists() && !part.exists() && !meta.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_complete_matching_response_can_resume() {
+        assert_eq!(validate_content_range(Some("bytes 4-9/10"), 4).unwrap(), 10);
+        for value in [None, Some("bytes 3-9/10"), Some("bytes 4-7/10"), Some("bytes 4-9/*"),
+            Some("bytes */10"), Some("bytes 4-11/10"), Some("bytes 30-9/10"), Some("bytes +4-9/10")] {
+            assert!(validate_content_range(value, 4).is_err());
+        }
+        assert!(validate_content_range(Some("bytes 0-9/10"), 0).is_err());
+    }
+
+    #[test]
+    fn installer_names_are_portable_single_file_components() {
+        for name in ["C:release.exe", "C:\\release.exe", "release.exe:fork", "con.exe", "NUL",
+            "AUX.pkg", "release.pkg.", "image.pkg ", ".hidden", "sub/file.pkg", "LPT1.exe"] {
+            assert!(validate_safe_filename(name).is_err(), "{name}");
+        }
+        assert!(validate_safe_filename("LightLive-1.3.0-beta.1.pkg").is_ok());
+    }
+
+    #[tokio::test]
+    async fn download_requires_last_successful_check_and_install_revalidates_its_artifact() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let payload = b"fixture-data";
+        let mk = |v| make_signed_manifest(&sk, v, "https://updates.example.test/app", payload, None);
+        let available = mk("2.0.0");
+        let equal = mk("1.0.0+build2");
+        let dir = temp_test_dir("receipt");
+        let mut cfg = R2UpdaterConfig::new(Some("https://updates.example.test".into()), "1.0.0", dir.clone());
+        cfg.verifying_key = sk.verifying_key().to_bytes();
+        let transport = Arc::new(MockTransport::new(serde_json::to_string(&available).unwrap(), vec![payload.to_vec()]));
+        let updater = R2Updater::with_transport(cfg, transport.clone());
+        assert_eq!(updater.download(&available).await.unwrap_err().code, ErrorCode::UpdateVerifyFail);
+        assert!(updater.check(UpdateChannel::Stable).await.unwrap().is_some());
+        // Even a legitimately signed but nonselected release is not consent to download it.
+        assert_eq!(updater.download(&mk("3.0.0")).await.unwrap_err().code, ErrorCode::UpdateVerifyFail);
+        let path = PathBuf::from(updater.download(&available).await.unwrap());
+        let asset = &available.assets[current_platform_key()];
+        let stage = installer::stage_verified(&dir, UpdateChannel::Stable, &path, asset).unwrap();
+        assert_ne!(stage.path(), path);
+        assert_eq!(std::fs::read(stage.path()).unwrap(), payload);
+        let stage_dir = stage.path().parent().unwrap().to_owned();
+        drop(stage);
+        assert!(!stage_dir.exists());
+        let other = dir.join("other.pkg");
+        std::fs::write(&other, payload).unwrap();
+        assert_eq!(updater.install_and_restart(other.to_str().unwrap()).await.unwrap_err().code, ErrorCode::UpdateVerifyFail);
+        // Same length, different contents; no operating-system handoff is possible.
+        std::fs::write(&path, vec![0; payload.len()]).unwrap();
+        assert_eq!(updater.install_and_restart(path.to_str().unwrap()).await.unwrap_err().code, ErrorCode::UpdateVerifyFail);
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            assert_eq!(updater.install_and_restart(path.to_str().unwrap()).await.unwrap_err().code, ErrorCode::UpdateVerifyFail);
+        }
+        *transport.manifest_body.lock().unwrap() = Some(serde_json::to_string(&equal).unwrap());
+        assert!(updater.check(UpdateChannel::Stable).await.unwrap().is_none());
+        assert_eq!(updater.download(&equal).await.unwrap_err().code, ErrorCode::UpdateVerifyFail);
+        assert_eq!(updater.download(&available).await.unwrap_err().code, ErrorCode::UpdateVerifyFail);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_download_can_be_cancelled_without_clobbering_a_second_operation() {
+        struct WaitingTransport(String, tokio::sync::Notify);
+        #[async_trait]
+        impl HttpTransport for WaitingTransport {
+            async fn fetch_text(&self, _: &Url) -> Result<String, LlError> { Ok(self.0.clone()) }
+            async fn download_stream(&self, _: &Url) -> Result<ByteStream, LlError> {
+                self.1.notify_one();
+                Ok(Box::pin(futures_util::stream::pending()))
+            }
+        }
+        let sk = SigningKey::generate(&mut OsRng);
+        let manifest = make_signed_manifest(&sk, "2.0.0", "https://updates.example.test/app", b"fixture", None);
+        let dir = temp_test_dir("stalled");
+        let mut cfg = R2UpdaterConfig::new(Some("https://updates.example.test".into()), "1.0.0", dir.clone());
+        cfg.verifying_key = sk.verifying_key().to_bytes();
+        let transport = Arc::new(WaitingTransport(serde_json::to_string(&manifest).unwrap(), Default::default()));
+        let updater = Arc::new(R2Updater::with_transport(cfg, transport.clone()));
+        updater.check(UpdateChannel::Stable).await.unwrap();
+        let task = tokio::spawn({ let u = updater.clone(); let m = manifest.clone(); async move { u.download(&m).await } });
+        tokio::time::timeout(std::time::Duration::from_secs(3), transport.1.notified()).await.unwrap();
+        assert_eq!(updater.download(&manifest).await.unwrap_err().code, ErrorCode::InvalidState);
+        tokio::time::timeout(std::time::Duration::from_secs(3), updater.cancel_download()).await.unwrap().unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err().code, ErrorCode::InvalidState);
+        let (final_path, part, meta) = resolve_download_paths(&dir, manifest.channel, &manifest.assets[current_platform_key()].file_name);
+        assert!(!final_path.exists() && !part.exists() && !meta.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1314,7 +1499,7 @@ mod tests {
         {
             let (prog, args) =
                 build_installer_command(Path::new("/tmp/LightLive-1.0.0-macOS-arm64.pkg")).unwrap();
-            assert_eq!(prog, "open");
+            assert_eq!(prog, "/usr/bin/open");
             assert_eq!(args, vec!["/tmp/LightLive-1.0.0-macOS-arm64.pkg"]);
             assert_eq!(
                 build_installer_command(Path::new("/tmp/bad.sh"))
@@ -1389,6 +1574,7 @@ mod tests {
     }
 
     struct RangeMockTransport {
+        manifest: String,
         payload: Vec<u8>,
         chunk_size: usize,
         fail_first_attempt_after_chunks: Mutex<Option<usize>>,
@@ -1398,12 +1584,14 @@ mod tests {
 
     impl RangeMockTransport {
         fn new(
+            manifest: &UpdateManifest,
             payload: Vec<u8>,
             chunk_size: usize,
             fail_first_attempt_after_chunks: Option<usize>,
             honor_range: bool,
         ) -> Self {
             Self {
+                manifest: serde_json::to_string(manifest).unwrap(),
                 payload,
                 chunk_size,
                 fail_first_attempt_after_chunks: Mutex::new(fail_first_attempt_after_chunks),
@@ -1416,7 +1604,7 @@ mod tests {
     #[async_trait]
     impl HttpTransport for RangeMockTransport {
         async fn fetch_text(&self, _url: &Url) -> Result<String, LlError> {
-            Err(LlError::with_detail(ErrorCode::Internal, "unused"))
+            Ok(self.manifest.clone())
         }
 
         async fn download_stream(&self, url: &Url) -> Result<ByteStream, LlError> {
@@ -1456,6 +1644,7 @@ mod tests {
                 stream: Box::pin(futures_util::stream::iter(items)),
                 resumed_from: if status_partial { start_byte } else { 0 },
                 status_partial,
+                total: status_partial.then_some(self.payload.len() as u64),
             })
         }
     }
@@ -1495,7 +1684,7 @@ mod tests {
         );
         cfg.verifying_key = vk;
 
-        let transport = Arc::new(RangeMockTransport::new(
+        let transport = Arc::new(RangeMockTransport::new(&manifest,
             payload.clone(),
             2_000,
             Some(2), // fail after 2 chunks (4_000 bytes written)
@@ -1506,6 +1695,7 @@ mod tests {
             R2Updater::with_transport_and_disk_probe(cfg, transport.clone(), disk_probe);
 
         // Attempt 1 fails with transient network error; `.part` + `.part.meta.json` MUST remain.
+        assert_eq!(updater.check(manifest.channel).await.unwrap(), Some(manifest.clone()));
         let err = updater.download_resumable(&manifest).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal);
 
@@ -1559,7 +1749,7 @@ mod tests {
         );
         cfg.verifying_key = vk;
 
-        let transport = Arc::new(RangeMockTransport::new(
+        let transport = Arc::new(RangeMockTransport::new(&manifest,
             payload.clone(),
             2_000,
             Some(1), // interrupt after 2_000 bytes
@@ -1569,6 +1759,7 @@ mod tests {
         let updater =
             R2Updater::with_transport_and_disk_probe(cfg, transport.clone(), disk_probe);
 
+        assert_eq!(updater.check(manifest.channel).await.unwrap(), Some(manifest.clone()));
         assert!(updater.download_resumable(&manifest).await.is_err());
         let saved = updater.download_resumable(&manifest).await.unwrap();
         assert_eq!(std::fs::read(&saved).unwrap(), payload);
@@ -1598,12 +1789,13 @@ mod tests {
         );
         cfg.verifying_key = vk;
 
-        let transport = Arc::new(RangeMockTransport::new(payload, 1024, None, true));
+        let transport = Arc::new(RangeMockTransport::new(&manifest, payload, 1024, None, true));
         // Only 1 MiB free (< 16 MiB headroom)
         let low_disk = Arc::new(MockDiskSpaceProbe::new(1024 * 1024));
         let updater =
             R2Updater::with_transport_and_disk_probe(cfg, transport.clone(), low_disk);
 
+        assert_eq!(updater.check(manifest.channel).await.unwrap(), Some(manifest.clone()));
         let err = updater.download_resumable(&manifest).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidState);
         assert!(err
@@ -1661,7 +1853,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::UpdateVerifyFail);
 
         // 2. download_for_channel(Beta, &stable_manifest) MUST reject cross-channel manifest.
-        let transport_beta = Arc::new(RangeMockTransport::new(beta_payload.clone(), 8, None, true));
+        let transport_beta = Arc::new(RangeMockTransport::new(&beta_manifest, beta_payload.clone(), 8, None, true));
         let updater_dl = R2Updater::with_transport_and_disk_probe(
             cfg,
             transport_beta.clone(),
@@ -1688,6 +1880,7 @@ mod tests {
         };
         std::fs::write(&beta_meta, wrong_meta.to_json_string().unwrap()).unwrap();
 
+        assert_eq!(updater_dl.check(UpdateChannel::Beta).await.unwrap(), Some(beta_manifest.clone()));
         let saved_beta = updater_dl
             .download_for_channel(UpdateChannel::Beta, &beta_manifest)
             .await
@@ -1722,13 +1915,14 @@ mod tests {
         );
         cfg.verifying_key = vk;
 
-        let transport = Arc::new(RangeMockTransport::new(payload, 2_000, Some(1), true));
+        let transport = Arc::new(RangeMockTransport::new(&manifest, payload, 2_000, Some(1), true));
         let updater = R2Updater::with_transport_and_disk_probe(
             cfg,
             transport,
             Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024)),
         );
 
+        assert_eq!(updater.check(manifest.channel).await.unwrap(), Some(manifest.clone()));
         assert!(updater.download_resumable(&manifest).await.is_err());
         let asset = &manifest.assets[current_platform_key()];
         let (_, part_path, meta_path) =

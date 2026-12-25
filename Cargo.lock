@@ -1076,6 +1076,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "libc",
  "ll-crypto",
  "ll-proto",
  "rand 0.8.8",
@@ -1085,6 +1086,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
