@@ -105,7 +105,8 @@ fn persist_current_window_bounds(window: &tauri::WebviewWindow, runtime: &AppRun
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -263,6 +264,11 @@ pub fn run() {
             commands::invite_revoke,
             commands::room_approval_config,
         ]);
+
+    #[cfg(debug_assertions)]
+    {
+        builder = builder.plugin(tauri_plugin_pilot::init());
+    }
 
     builder
         .run(tauri::generate_context!())
