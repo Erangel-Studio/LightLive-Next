@@ -2215,8 +2215,7 @@ pub async fn ctrl_resume(
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
         let prev_epoch = coord.control.control_epoch;
-        let (_, releases) = sess.guard.resume(true, AppRuntime::now_ms())?;
-        crate::remote_safety::release_locked(runtime.input.as_ref(), &releases)?;
+        sess.guard.resume(true, AppRuntime::now_ms())?;
         if !runtime.has_live_signaling() {
             coord.state_epoch = coord.state_epoch.saturating_add(1);
             coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
