@@ -57,6 +57,22 @@ pub const DEFAULT_UPDATE_PUBKEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQY
 /// Production Cloudflare R2 public base URL hosting `/<channel>/latest.json` and installers.
 pub const DEFAULT_R2_PUBLIC_BASE_URL: &str = "https://pub-b3c2469a773a464f8973139d76cfa2cb.r2.dev";
 
+// A manifest is signed metadata, not an installer or an unbounded document.
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MANIFEST_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn collect_manifest(mut stream: ByteStream) -> Result<String, LlError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > MAX_MANIFEST_BYTES - body.len() {
+            return Err(verify_error("manifest exceeds size limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| verify_error("manifest is not UTF-8"))
+}
+
 /// Progress event emitted during streaming installer download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadProgress {
@@ -192,7 +208,7 @@ impl ReqwestHttpsTransport {
 impl HttpTransport for ReqwestHttpsTransport {
     async fn fetch_text(&self, url: &Url) -> Result<String, LlError> {
         ensure_https_url(url.as_str())?;
-        let resp = self.client.get(url.clone()).send().await.map_err(|e| {
+        let resp = self.client.get(url.clone()).timeout(MANIFEST_TOTAL_TIMEOUT).send().await.map_err(|e| {
             let msg = e.to_string();
             if msg.contains("downgrade") || msg.contains("https") || e.is_redirect() {
                 LlError::with_detail(ErrorCode::UpdateVerifyFail, msg)
@@ -207,9 +223,15 @@ impl HttpTransport for ReqwestHttpsTransport {
                 format!("manifest HTTP {}", resp.status()),
             ));
         }
-        resp.text().await.map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("manifest read failed: {e}"))
-        })
+        if resp.content_length().is_some_and(|len| len > MAX_MANIFEST_BYTES as u64) {
+            return Err(verify_error("manifest exceeds size limit"));
+        }
+        let stream = resp.bytes_stream().map(|chunk| {
+            chunk.map(|bytes| bytes.to_vec()).map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("manifest read failed: {e}"))
+            })
+        });
+        collect_manifest(Box::pin(stream)).await
     }
 
     async fn download_stream(&self, url: &Url) -> Result<ByteStream, LlError> {
@@ -464,7 +486,12 @@ impl R2Updater {
             }
         }
 
-        let body = self.transport.fetch_text(&url).await?;
+        let body = tokio::time::timeout(MANIFEST_TOTAL_TIMEOUT, self.transport.fetch_text(&url))
+            .await
+            .map_err(|_| LlError::with_detail(ErrorCode::Internal, "manifest fetch timed out"))??;
+        if body.len() > MAX_MANIFEST_BYTES {
+            return Err(verify_error("manifest exceeds size limit"));
+        }
         let manifest: UpdateManifest = serde_json::from_str(&body).map_err(|e| {
             LlError::with_detail(
                 ErrorCode::UpdateVerifyFail,
@@ -1012,6 +1039,17 @@ fn launch_platform_installer(installer_path: &Path) -> Result<(), LlError> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn manifest_stream_rejects_oversize_and_invalid_utf8() {
+        let exact = vec![b'a'; MAX_MANIFEST_BYTES];
+        let chunks: ByteStream = Box::pin(futures_util::stream::iter([Ok(exact.clone())]));
+        assert_eq!(collect_manifest(chunks).await.unwrap().len(), MAX_MANIFEST_BYTES);
+        let chunks: ByteStream = Box::pin(futures_util::stream::iter([Ok(exact), Ok(vec![b'a'])]));
+        assert!(collect_manifest(chunks).await.is_err());
+        let chunks: ByteStream = Box::pin(futures_util::stream::iter([Ok(vec![0xff])]));
+        assert!(collect_manifest(chunks).await.is_err());
+    }
+
     use super::*;
     use ed25519_dalek::SigningKey;
     use ll_crypto::{sha256_hex, sign_update_manifest};
