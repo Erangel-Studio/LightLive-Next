@@ -404,6 +404,7 @@ pub async fn room_join_live_impl(
         while let Some(ev) = sig_event_rx.recv().await {
             match ev {
                 SignalingEvent::StateSync { snapshot, reason } => {
+                    let snapshot = *snapshot;
                     if let Ok(mut sess) = rt_bg.session.write() {
                         if sess.phase == RoomPhase::Reconnecting {
                             sess.on_network_reconnected(snapshot);

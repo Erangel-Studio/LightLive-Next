@@ -51,7 +51,7 @@ pub struct SignalingConnectParams {
 #[derive(Debug, Clone)]
 pub enum SignalingEvent {
     StateSync {
-        snapshot: RoomCoordSnapshot,
+        snapshot: Box<RoomCoordSnapshot>,
         reason: String,
     },
     ServerError(LlError),
@@ -606,7 +606,7 @@ pub async fn connect_and_drive_signaling(
                                             )
                                             .await;
                                             let _ = event_tx.send(SignalingEvent::StateSync {
-                                                snapshot,
+                                                snapshot: Box::new(snapshot),
                                                 reason,
                                             });
                                         }
