@@ -690,7 +690,7 @@ impl AppRuntime {
                 if event == EVENT_MEDIA_STATS || event == EVENT_AUDIO_LEVELS {
                     if let Ok(mut value) = serde_json::to_value(payload) {
                         if let Some(obj) = value.as_object_mut() {
-                            obj.insert("roomSessionId".into(), json!(self.ui_snapshot().img_base_url));
+                            obj.entry("roomSessionId".to_owned()).or_insert_with(|| json!(self.ui_snapshot().img_base_url));
                         }
                         let _ = app.emit(event, value);
                     }
@@ -747,13 +747,19 @@ impl AppRuntime {
 
     pub fn emergency_remote_stop(&self) {
         let snapshot = self.ui_snapshot();
-        if snapshot.coord.as_ref().is_none_or(|c| c.control.host_peer_id != snapshot.self_peer_id) { return; }
+        let host = snapshot.coord.as_ref().is_some_and(|c| c.control.host_peer_id.is_some() && c.control.host_peer_id == snapshot.self_peer_id);
+        let guard_active = self.session.read().map(|s| s.guard.status != ll_room::GuardStatus::Idle).unwrap_or(false);
+        if !host && !guard_active { return; }
         let epoch = snapshot.coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
         if let Err(err) = crate::remote_safety::emergency_stop(&self.session, self.input.as_ref()) {
             self.emit_custom_event("ll://signaling_error", err);
         }
+        self.notify_remote_revoked(epoch,"emergency_hotkey");
+    }
+
+    fn notify_remote_revoked(&self, epoch: u32, reason: &str) {
         let _ = self.send_signaling_checked("ctrl_revoke", json!({
-            "controlEpoch": epoch, "reason":"emergency_hotkey", "nextLevel":"L2"
+            "controlEpoch": epoch, "reason":reason, "nextLevel":"L2"
         }));
         if let Ok(handle) = self.app_handle.read() {
             if let Some(app) = handle.as_ref() { crate::remote_pill::hide_mini_pill(app); }
@@ -768,8 +774,9 @@ impl AppRuntime {
             loop {
                 tick.tick().await;
                 let Some(rt) = weak.upgrade() else { break; };
+                let epoch = rt.ui_snapshot().coord.map(|c| c.control.control_epoch).unwrap_or(0);
                 match crate::remote_safety::watchdog_tick(&rt.session, rt.input.as_ref(), Self::now_ms()) {
-                    Ok(true) => rt.emergency_remote_stop(),
+                    Ok(true) => rt.notify_remote_revoked(epoch, "heartbeat_timeout"),
                     Ok(false) => {},
                     Err(err) => { rt.emit_custom_event("ll://signaling_error", err); rt.emergency_remote_stop(); }
                 }
@@ -778,29 +785,35 @@ impl AppRuntime {
     }
 
     pub async fn stop_local_share(&self) {
+        let result = self.session.write().map(|mut sess| {
+            sess.local_share.hide_local_mirror = false;
+            crate::remote_safety::revoke_locked(&mut sess,self.input.as_ref(),ll_room::RevokeReason::StopShare)
+        });
+        if let Ok(Err(err)) = result { self.emit_custom_event("ll://signaling_error",err); }
         if let Some(engine) = &self.real_media { engine.set_share_audio_active(false); }
         if let Ok(mut slot) = self.share_audio_pid.lock() { *slot = None; }
         let _ = self.capture.stop_capture().await;
         let _ = self.audio.stop_share_audio().await;
         if let Some(engine) = &self.real_media { let _ = engine.stop_screen_video().await; }
-        let releases = self.session.write().map(|mut sess| {
-            let (_, releases) = sess.guard.revoke(ll_room::RevokeReason::StopShare);
-            sess.local_share.hide_local_mirror = false;
-            releases
-        }).unwrap_or_default();
-        let _ = execute_releases(self.input.as_ref(), &releases);
+
     }
 
     pub fn bind_share_audio(self: &Arc<Self>) {
         if let (Some(pipeline), Some(engine)) = (&self.native_audio, &self.real_media) {
             let weak = Arc::downgrade(self);
-            let (tx, mut rx) = mpsc::channel::<Vec<i16>>(8);
+            let (tx, mut rx) = mpsc::channel::<(u64,Vec<i16>)>(8);
+            let callback_rt = weak.clone();
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            pipeline.backend().set_share_pcm_callback(Some(Arc::new(move |pcm| { let _ = tx.try_send(pcm.to_vec()); })));
+            pipeline.backend().set_share_pcm_callback(Some(Arc::new(move |pcm| {
+                if let Some(rt) = callback_rt.upgrade() {
+                    let _ = tx.try_send((*rt.room_generation.borrow(),pcm.to_vec()));
+                }
+            })));
             let media = engine.clone();
             tauri::async_runtime::spawn(async move {
-                while let Some(pcm) = rx.recv().await {
+                while let Some((generation,pcm)) = rx.recv().await {
                     let Some(rt) = weak.upgrade() else { break; };
+                    if *rt.room_generation.borrow() != generation { continue; }
                     let snapshot = rt.ui_snapshot();
                     if snapshot.phase != RoomPhase::Active { continue; }
                     let gain = snapshot.local_voice.send_share_gain;
@@ -831,10 +844,15 @@ impl AppRuntime {
                     }
                     ll_audio::AudioBackendEvent::DevicesChanged(devices) => { rt.emit_custom_event("ll://audio_devices", devices); }
                     ll_audio::AudioBackendEvent::DeviceRecovered { is_output, new_device_id } => {
-                        let result = if is_output { rt.restart_live_audio_output(new_device_id.as_deref()) }
-                            else if !rt.mic_muted.load(Ordering::Acquire) { rt.restart_live_audio_input(new_device_id.as_deref()) }
-                            else { Ok(()) };
-                        if let Err(err) = result { rt.emit_custom_event("ll://signaling_error", err); }
+                        tauri::async_runtime::spawn(async move {
+                            let _op = rt.room_op.lock().await;
+                            if rt.ui_snapshot().phase != RoomPhase::Active { return; }
+                            let result = if is_output { rt.restart_live_audio_output(new_device_id.as_deref()) }
+                                else if !rt.mic_muted.load(Ordering::Acquire) { rt.restart_live_audio_input(new_device_id.as_deref()) }
+                                else { Ok(()) };
+                            if let Err(err) = result { rt.emit_custom_event("ll://signaling_error", err); }
+                        });
+
                     }
                 }
             })));
@@ -1120,10 +1138,14 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 if !in_room {
                     continue;
                 }
+                let identity = rt.ui_snapshot().img_base_url;
+                let generation = *rt.room_generation.borrow();
                 if let Some(stats) = rt.media.collect_stats().await {
+                    if *rt.room_generation.borrow()!=generation || rt.ui_snapshot().img_base_url != identity { continue; }
                     rt.emit_custom_event(
                         EVENT_MEDIA_STATS,
                         json!({
+                            "roomSessionId": identity,
                             "connectionType": stats.connection_type,
                             "rttMs": stats.rtt_ms,
                             "lossPct": stats.loss_pct,
