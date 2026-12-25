@@ -30,6 +30,8 @@ pub struct RangeDownloadStream {
     pub resumed_from: u64,
     /// `true` when the server responded with `206 Partial Content`.
     pub status_partial: bool,
+    /// Full resource length from a validated HTTP Content-Range, absent for 200.
+    pub total: Option<u64>,
 }
 
 /// Result of checking available free disk space prior to downloading an update asset.
@@ -55,10 +57,26 @@ impl DiskSpaceProbe for SystemDiskSpaceProbe {
         {
             unix_available_disk_bytes(dir)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+            let target = dir.ancestors().find(|p| p.is_dir()).ok_or_else(||
+                LlError::with_detail(ErrorCode::Internal, "no existing download directory"))?;
+            let mut wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+            if wide.contains(&0) { return Err(LlError::with_detail(ErrorCode::Internal, "invalid disk path")); }
+            wide.push(0);
+            let mut available = 0;
+            // SAFETY: NUL-terminated UTF-16 and writable u64 out-parameter live for the call;
+            // both unused outputs are optional under the Win32 contract.
+            let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
+            if ok == 0 { Err(LlError::with_detail(ErrorCode::Internal, format!("disk probe: {}", std::io::Error::last_os_error()))) }
+            else { Ok(available) }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = dir;
-            Ok(u64::MAX)
+            Err(LlError::with_detail(ErrorCode::Internal, "unsupported disk space probe"))
         }
     }
 }
