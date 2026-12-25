@@ -724,6 +724,10 @@ impl AppRuntime {
         }
     }
 
+    pub fn send_signaling_checked(&self, msg_type: &str, payload: serde_json::Value) -> Result<(), LlError> {
+        if self.send_signaling(msg_type, payload) { Ok(()) } else { Err(LlError::new(ErrorCode::SignalingTimeout)) }
+    }
+
     pub fn invalidate_room_operation(&self) {
         self.room_generation.send_modify(|g| *g = g.wrapping_add(1));
     }

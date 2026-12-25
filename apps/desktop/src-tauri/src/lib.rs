@@ -280,6 +280,7 @@ pub fn run() {
             commands::invite_create,
             commands::invite_revoke,
             commands::room_approval_config,
+            commands::room_entry_decide,
         ]);
 
     #[cfg(all(debug_assertions, feature = "pilot"))]

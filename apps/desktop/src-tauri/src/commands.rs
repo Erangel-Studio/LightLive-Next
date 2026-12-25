@@ -962,7 +962,8 @@ pub async fn chat_send_image(
     bytes: Option<Vec<u8>>,
     mime: String,
 ) -> Result<String, LlError> {
-    let msg_id = chat_send_image_impl(&runtime, file_path, bytes, mime).await?;
+    if file_path.is_some() && bytes.is_none() { return Err(LlError::new(ErrorCode::InvalidState)); }
+    let msg_id = chat_send_image_impl(&runtime, None, bytes, mime).await?;
     emit_snapshot(&app, &runtime.ui_snapshot());
     Ok(msg_id)
 }
@@ -2569,6 +2570,7 @@ pub fn tools_set_file_transfer_enabled(
     peer_id: String,
     enabled: bool,
 ) -> Result<bool, LlError> {
+    if runtime.real_media.is_some() && enabled { return Err(LlError::with_detail(ErrorCode::InvalidState, "文件互传尚未通过真实验收")); }
     let mut ft = runtime
         .file_transfer
         .lock()
@@ -2606,8 +2608,7 @@ pub fn crash_clear_reports(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), Ll
 
 #[tauri::command]
 pub fn invite_list(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
-    let _ = runtime.send_signaling("invite_list", json!({}));
-    Ok(())
+    runtime.send_signaling_checked("invite_list", json!({}))
 }
 
 #[tauri::command]
@@ -2617,30 +2618,24 @@ pub fn invite_create(
     max_uses: u32,
     require_approval: bool,
 ) -> Result<(), LlError> {
-    let _ = runtime.send_signaling(
-        "invite_create",
-        json!({
-            "ttlSec": ttl_sec,
-            "maxUses": max_uses,
-            "requireApproval": require_approval,
-        }),
-    );
-    Ok(())
+    runtime.send_signaling_checked("invite_create",
+        json!({"ttlSec": ttl_sec, "maxUses": max_uses, "requireApproval": require_approval}))
 }
 
 #[tauri::command]
 pub fn invite_revoke(runtime: State<'_, Arc<AppRuntime>>, code: String) -> Result<(), LlError> {
-    let _ = runtime.send_signaling("invite_revoke", json!({ "code": code }));
-    Ok(())
+    runtime.send_signaling_checked("invite_revoke", json!({ "code": code }))
 }
 
 #[tauri::command]
-pub fn room_approval_config(
-    runtime: State<'_, Arc<AppRuntime>>,
-    enabled: bool,
-) -> Result<(), LlError> {
-    let _ = runtime.send_signaling("room_approval_config", json!({ "enabled": enabled }));
-    Ok(())
+pub fn room_approval_config(runtime: State<'_, Arc<AppRuntime>>, enabled: bool) -> Result<(), LlError> {
+    runtime.send_signaling_checked("room_approval_config", json!({ "enabled": enabled }))
+}
+
+#[tauri::command]
+pub fn room_entry_decide(runtime: State<'_, Arc<AppRuntime>>, request_id: String, decision: String) -> Result<(), LlError> {
+    if !matches!(decision.as_str(), "approve" | "deny") { return Err(LlError::new(ErrorCode::InvalidState)); }
+    runtime.send_signaling_checked("entry_decide", json!({"requestId": request_id, "decision": decision}))
 }
 
 #[cfg(test)]
@@ -2660,6 +2655,36 @@ mod tests {
             false,
         );
         (rt, dir)
+    }
+
+    #[tokio::test]
+    async fn join_operation_rejects_duplicate_and_cancel_cleans_room() {
+        let (rt, dir) = test_runtime("join-generation");
+        let rt = Arc::new(rt);
+        let lock = rt.room_op.lock().await;
+        assert_eq!(room_join_live_impl(&rt, "TEAM-ABC".into(), None).await.unwrap_err().code, ErrorCode::InvalidState);
+        drop(lock);
+        room_join_live_impl(&rt, "TEAM-ABC".into(), None).await.unwrap();
+        assert_eq!(room_join_live_impl(&rt, "TEAM-NEW".into(), None).await.unwrap_err().code, ErrorCode::InvalidState);
+        let before = *rt.room_generation.borrow();
+        let snap = room_cancel_join_impl(&rt).await;
+        assert_eq!(snap.phase, RoomPhase::Lobby);
+        assert_ne!(*rt.room_generation.borrow(), before);
+        assert!(rt.raw_room_key.read().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_failure_preserves_previous_memory_value() {
+        let (rt, dir) = test_runtime("settings-failure");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&rt.settings_path).unwrap(); // file rename onto directory fails
+        let before = rt.settings.read().unwrap().clone();
+        assert!(settings_update_impl(&rt, PartialLocalSettings {
+            self_nickname: Some("new nick".into()), ..Default::default()
+        }).is_err());
+        assert_eq!(rt.settings.read().unwrap().self_nickname, before.self_nickname);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
