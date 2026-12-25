@@ -36,6 +36,7 @@
 #include "api/audio/audio_device.h"
 #include "api/audio_options.h"
 #include "livekit/adm_proxy.h"
+#include "livekit/encoded_decoder_tap.h"
 #include "livekit/audio_track.h"
 #include "livekit/peer_connection.h"
 #include "livekit/rtc_error.h"
@@ -170,7 +171,8 @@ PeerConnectionFactory::PeerConnectionFactory(
     bool zero_playout_delay,
     bool enable_warp)
     : rtc_runtime_(rtc_runtime),
-      env_(CreateEnvironment(zero_playout_delay, enable_warp)) {
+      env_(CreateEnvironment(zero_playout_delay, enable_warp)),
+      tap_source_(take_next_decoder_tap_source()) {
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.network_thread = rtc_runtime_->network_thread();
   dependencies.worker_thread = rtc_runtime_->worker_thread();
@@ -205,7 +207,7 @@ PeerConnectionFactory::PeerConnectionFactory(
   video_encoder_factory_ = video_encoder_factory.get();
   dependencies.video_encoder_factory = std::move(video_encoder_factory);
   dependencies.video_decoder_factory =
-      std::move(std::make_unique<livekit_ffi::VideoDecoderFactory>());
+      std::move(std::make_unique<livekit_ffi::VideoDecoderFactory>(tap_source_));
   dependencies.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
   dependencies.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
   dependencies.audio_processing_builder = std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
@@ -233,7 +235,7 @@ std::shared_ptr<PeerConnection> PeerConnectionFactory::create_peer_connection(
     RtcConfiguration config,
     rust::Box<PeerConnectionObserverWrapper> observer) const {
   std::shared_ptr<PeerConnection> pc = std::make_shared<PeerConnection>(
-      rtc_runtime_, peer_factory_, std::move(observer));
+      rtc_runtime_, peer_factory_, std::move(observer), tap_source_);
 
   if (!pc->Initialize(to_native_rtc_configuration(config))) {
     throw BridgeException(serialize_error(to_error(webrtc::RTCError(

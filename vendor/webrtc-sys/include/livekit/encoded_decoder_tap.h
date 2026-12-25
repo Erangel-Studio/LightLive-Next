@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "api/video_codecs/sdp_video_format.h"
+#include "api/rtp_sender_interface.h"
 #include "api/video_codecs/video_decoder.h"
 #include "rust/cxx.h"
 
@@ -30,6 +31,8 @@ void set_next_decoder_tap_source(uint64_t source);
 uint64_t take_next_decoder_tap_source();
 void request_decoder_keyframe(uint64_t source);
 void forget_decoder_source(uint64_t source);
+void register_tap_video_sender(uint64_t source, webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender);
+bool generate_tap_sender_keyframe(uint64_t source);
 void clear_encoded_video_tap();
 
 bool is_encoded_video_tap_enabled();

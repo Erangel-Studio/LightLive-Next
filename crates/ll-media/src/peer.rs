@@ -5,7 +5,7 @@
 //! - 1 Hz `MediaStatsSummary` extraction
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -169,6 +169,8 @@ pub struct PeerSessionParams {
     pub share_audio_source: NativeAudioSource,
     pub share_owner: Arc<RwLock<Option<PeerId>>>,
     pub remote_share_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
+    pub tap_source: u64,
+    pub local_peer_id: PeerId,
     pub remote_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     pub chat_session: Arc<Mutex<ChatDcSession>>,
     pub bitrate_controller: Arc<Mutex<MultiViewerBitrateController>>,
@@ -185,6 +187,7 @@ pub struct PeerSession {
     pub media_epoch: MediaEpoch,
     pc: PeerConnection,
     _factory: PeerConnectionFactory,
+    tap_source: u64,
     closed: Arc<AtomicBool>,
     dc_chat: DataChannel,
     dc_ctrl_reliable: DataChannel,
@@ -212,6 +215,8 @@ impl PeerSession {
             share_audio_source,
             share_owner,
             remote_share_audio_cb,
+            tap_source,
+            local_peer_id,
             remote_audio_cb,
             chat_session,
             bitrate_controller,
@@ -227,9 +232,10 @@ impl PeerSession {
 
         // Attach local Opus voice track upfront so initial SDP negotiates bidirectional audio.
         let local_voice = factory.create_audio_track("voice", audio_source);
-        if let Err(err) = pc.add_track(MediaStreamTrack::Audio(local_voice), &["voice-stream"]) {
-            warn!(peer = %peer_id, error = %err, "add local voice track failed");
-        }
+        pc.add_track(MediaStreamTrack::Audio(local_voice), &["voice-stream"])
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("add voice track failed: {e}"))
+            })?;
 
         let share_track = factory.create_audio_track("share-audio", share_audio_source);
         pc.add_track(
@@ -244,13 +250,18 @@ impl PeerSession {
         let track_peer = peer_id.clone();
         let track_cb = remote_audio_cb;
         let track_closed = Arc::clone(&closed);
+        let owner_for_tracks = Arc::clone(&share_owner);
         let rt_handle = tokio::runtime::Handle::try_current().ok();
         pc.on_track(Some(Box::new(move |ev: TrackEvent| {
             if let MediaStreamTrack::Audio(remote_track) = ev.track {
                 let track_id = MediaStreamTrack::Audio(remote_track.clone()).id();
-                let is_share = track_id == "share-audio";
-                // Ignore unknown track labels rather than route unsanctioned audio as voice.
-                if !is_share && track_id != "voice" {
+                let stream_ids: Vec<_> = ev.streams.iter().map(|stream| stream.id()).collect();
+                let is_share = track_id == "share-audio"
+                    || stream_ids.iter().any(|id| id == "share-audio-stream");
+                let is_voice =
+                    track_id == "voice" || stream_ids.iter().any(|id| id == "voice-stream");
+                // Require a recognized, unambiguous media lane; never route share as voice.
+                if is_share == is_voice {
                     return;
                 }
                 let Some(handle) = rt_handle.clone() else {
@@ -262,7 +273,7 @@ impl PeerSession {
                 } else {
                     Arc::clone(&track_cb)
                 };
-                let owner_for_task = Arc::clone(&share_owner);
+                let owner_for_task = Arc::clone(&owner_for_tracks);
                 let closed_for_task = Arc::clone(&track_closed);
                 handle.spawn(async move {
                     let mut stream = NativeAudioStream::new(remote_track, 48_000, 1);
@@ -373,6 +384,9 @@ impl PeerSession {
             &peer_id,
             bitrate_controller,
             share_epoch,
+            share_owner,
+            local_peer_id,
+            tap_source,
             source_resolution,
             Arc::clone(&video_sender),
             Arc::clone(&viewer_max_preset),
@@ -388,6 +402,7 @@ impl PeerSession {
             media_epoch,
             pc,
             _factory: factory.clone(),
+            tap_source,
             closed,
             dc_chat,
             dc_ctrl_reliable,
@@ -482,6 +497,9 @@ impl PeerSession {
         peer_id: &str,
         bitrate_controller: Arc<Mutex<MultiViewerBitrateController>>,
         share_epoch: Arc<AtomicU32>,
+        share_owner: Arc<RwLock<Option<PeerId>>>,
+        local_peer_id: PeerId,
+        tap_source: u64,
         source_resolution: Arc<Mutex<Option<VideoResolution>>>,
         video_sender: Arc<Mutex<Option<RtpSender>>>,
         viewer_max_preset: Arc<Mutex<Option<QualityPresetId>>>,
@@ -490,9 +508,33 @@ impl PeerSession {
     ) {
         Self::wire_open_event(dc, peer_id, DC_LABEL_CTRL_RELIABLE, tx.clone());
         let peer = peer_id.to_owned();
+        let last_keyframe_request_ms = AtomicU64::new(0);
         dc.on_message(Some(Box::new(move |buf| {
-            if buf.binary {
+            if buf.binary || buf.data.len() > 4096 {
                 return;
+            }
+            // Immediate authenticated peer-to-peer keyframe message (works even before the
+            // receiver has decoded its first frame). Decoder-triggered RTCP remains a fallback.
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(buf.data) {
+                if value.get("t").and_then(|v| v.as_str()) == Some("videoKeyframeRequest") {
+                    let epoch = share_epoch.load(Ordering::Acquire);
+                    let owner = share_owner.read().ok();
+                    let allowed = owner.as_ref().and_then(|g| g.as_ref()) == Some(&local_peer_id)
+                        && epoch != 0
+                        && value.get("shareEpoch").and_then(|v| v.as_u64())
+                            == Some(u64::from(epoch));
+                    let now = now_unix_ms();
+                    if allowed
+                        && now.saturating_sub(last_keyframe_request_ms.load(Ordering::Acquire))
+                            >= 500
+                    {
+                        last_keyframe_request_ms.store(now, Ordering::Release);
+                        let _ = webrtc_sys::encoded_decoder_tap::ffi::generate_tap_sender_keyframe(
+                            tap_source,
+                        );
+                    }
+                    return;
+                }
             }
             if let Ok(msg) = serde_json::from_slice::<CtrlReliableMsg>(buf.data) {
                 if let CtrlReliableMsg::ViewerQualityPref {
@@ -1008,6 +1050,25 @@ impl PeerSession {
             ErrorCode::InvalidState,
             "data channel backpressure timeout",
         ))
+    }
+
+    pub fn request_remote_keyframe(&self, epoch: u32) -> Result<(), LlError> {
+        if self.dc_ctrl_reliable.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "keyframe request channel not ready",
+            ));
+        }
+        let json = serde_json::json!({"t":"videoKeyframeRequest","shareEpoch":epoch}).to_string();
+        self.dc_ctrl_reliable
+            .send(json.as_bytes(), false)
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("request keyframe: {e}"))
+            })
+    }
+
+    pub fn generate_local_keyframe(&self) -> bool {
+        webrtc_sys::encoded_decoder_tap::ffi::generate_tap_sender_keyframe(self.tap_source)
     }
 
     pub fn send_ctrl_reliable(&self, msg: &CtrlReliableMsg) -> Result<(), LlError> {

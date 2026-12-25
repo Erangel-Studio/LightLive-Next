@@ -11,7 +11,7 @@
 
 use ll_proto::{DisplayBounds, DisplayCoordSpace, Platform};
 use tauri::{
-    AppHandle, LogicalPosition, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindow,
+    AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalSize, Runtime, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 
@@ -136,6 +136,8 @@ pub fn ensure_mini_pill_window<R: Runtime>(
         .always_on_top(spec.always_on_top)
         .decorations(spec.decorations)
         .focused(spec.focus)
+        .focusable(false)
+        .visible_on_all_workspaces(true)
         .resizable(spec.resizable)
         .skip_taskbar(spec.skip_taskbar)
         .visible(false)
@@ -152,7 +154,8 @@ pub fn extract_pill_display_bounds<R: Runtime>(
     }
     let pos = window.outer_position().ok()?;
     let size = window.outer_size().ok()?;
-    let scale = window.scale_factor().unwrap_or(1.0);
+    let scale = window.scale_factor().ok()?;
+    if !(scale.is_finite() && scale > 0.0) { return None; }
     Some(window_rect_to_display_bounds(
         pos.x,
         pos.y,
@@ -172,30 +175,78 @@ pub fn show_mini_pill_on_display<R: Runtime>(
     let spec = MiniPillSpec::default();
     let window = ensure_mini_pill_window(app, &spec)?;
 
-    let pill_w = match locked_display.coord_space {
-        DisplayCoordSpace::WinVirtualPx => {
-            let scale = window.scale_factor().unwrap_or(1.0);
-            (spec.width * scale).round() as i32
-        }
-        DisplayCoordSpace::MacGlobalPt => spec.width.round() as i32,
+    if locked_display.width <= 0 || locked_display.height <= 0 {
+        window.hide()?;
+        return Ok(None);
+    }
+    let monitors = window.available_monitors()?;
+    // The global physical point to CG logical point conversion is not affine
+    // across mixed-scale macOS monitors. Fail closed rather than shield a wrong
+    // rect. This restriction can be removed after native NSScreen validation.
+    if locked_display.coord_space == DisplayCoordSpace::MacGlobalPt
+        && monitors.iter().any(|m| (m.scale_factor() - monitors.first().map_or(1.0, |f| f.scale_factor())).abs() > 0.001)
+    {
+        window.hide()?;
+        return Ok(None);
+    }
+    let target = monitors.iter().find(|monitor| {
+        let p = monitor.position();
+        let size = monitor.size();
+        let rect = window_rect_to_display_bounds(p.x, p.y, size.width, size.height,
+            monitor.scale_factor(), current_platform());
+        rect.coord_space == locked_display.coord_space &&
+            rect.contains(locked_display.x, locked_display.y) &&
+            rect.contains(locked_display.x.saturating_add(locked_display.width - 1),
+                locked_display.y.saturating_add(locked_display.height - 1))
+    });
+    let Some(target) = target else {
+        window.hide()?;
+        return Ok(None);
     };
-    let origin_x = locked_display
-        .x
-        .saturating_add(((locked_display.width - pill_w) / 2).max(0));
-    let origin_y = locked_display.y;
-
+    let scale = target.scale_factor();
+    if !(scale.is_finite() && scale > 0.0) {
+        window.hide()?;
+        return Ok(None);
+    }
+    let origin = pill_origin_for_display(locked_display, scale);
+    let Some((origin_x, origin_y, pill_w, pill_h)) = origin else {
+        window.hide()?;
+        return Ok(None);
+    };
     match locked_display.coord_space {
         DisplayCoordSpace::WinVirtualPx => {
-            let _ = window.set_position(PhysicalPosition::new(origin_x, origin_y));
+            window.set_position(PhysicalPosition::new(origin_x, origin_y))?;
+            window.set_size(PhysicalSize::new(pill_w as u32, pill_h as u32))?;
         }
         DisplayCoordSpace::MacGlobalPt => {
-            let _ = window.set_position(LogicalPosition::new(origin_x as f64, origin_y as f64));
+            window.set_position(LogicalPosition::new(origin_x as f64, origin_y as f64))?;
+            window.set_size(tauri::LogicalSize::new(pill_w as f64, pill_h as f64))?;
         }
     }
 
-    let _ = window.set_always_on_top(true);
+    window.set_always_on_top(true)?;
     window.show()?;
-    Ok(extract_pill_display_bounds(&window))
+    let actual = extract_pill_display_bounds(&window);
+    let valid = actual.is_some_and(|r| r.coord_space == locked_display.coord_space &&
+        r.width > 0 && r.height > 0 &&
+        locked_display.contains(r.x, r.y) &&
+        locked_display.contains(r.x.saturating_add(r.width - 1), r.y.saturating_add(r.height - 1)));
+    if !valid {
+        window.hide()?;
+        return Ok(None);
+    }
+    Ok(actual)
+}
+
+/// Pure sizing in the target monitor's coordinate space. Never use the
+/// previously occupied monitor's DPI for Windows placement.
+fn pill_origin_for_display(display: DisplayBounds, scale: f64) -> Option<(i32, i32, i32, i32)> {
+    if !scale.is_finite() || scale <= 0.0 { return None; }
+    let factor = if display.coord_space == DisplayCoordSpace::WinVirtualPx { scale } else { 1.0 };
+    let w = (MINI_PILL_WIDTH_PX * factor).round() as i32;
+    let h = (MINI_PILL_HEIGHT_PX * factor).round() as i32;
+    if w <= 0 || h <= 0 || display.width < w || display.height < h { return None; }
+    Some((display.x.checked_add((display.width - w) / 2)?, display.y, w, h))
 }
 
 /// Hides the 34px mini pill window (caller should also clear `RemoteGuard::update_pill_rect(None)`).
@@ -217,7 +268,7 @@ pub fn handle_mini_pill_window_event<R: Runtime>(
         return;
     }
     match event {
-        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
             on_pill_rect(extract_pill_display_bounds(window));
         }
         WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
@@ -243,6 +294,15 @@ mod tests {
         assert!(spec.skip_taskbar);
         assert_eq!(EMERGENCY_HOTKEY_WINDOWS, "Ctrl+Alt+Shift+F10");
         assert_eq!(EMERGENCY_HOTKEY_MACOS, "Control+Option+Shift+F10");
+    }
+
+    #[test]
+    fn pill_uses_target_monitor_dpi_and_negative_desktop_origin() {
+        let display = DisplayBounds { x: -2560, y: -200, width: 2560, height: 1440,
+            coord_space: DisplayCoordSpace::WinVirtualPx };
+        assert_eq!(pill_origin_for_display(display, 1.5), Some((-1550, -200, 540, 51)));
+        assert_eq!(pill_origin_for_display(display, f64::NAN), None);
+        assert!(pill_origin_for_display(DisplayBounds {width: 100, ..display}, 1.5).is_none());
     }
 
     #[test]

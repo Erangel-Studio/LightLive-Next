@@ -48,3 +48,6 @@ strip = "symbols"
 
 [patch.crates-io]
 webrtc-sys = { path = "../../../vendor/webrtc-sys" }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tauri-plugin-global-shortcut = "=2.4.1"

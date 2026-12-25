@@ -10,6 +10,7 @@
 pub mod commands;
 pub mod protocols;
 pub mod remote_pill;
+pub mod remote_safety;
 pub mod settings;
 pub mod wiring;
 mod v3;
@@ -107,8 +108,11 @@ fn persist_current_window_bounds(window: &tauri::WebviewWindow, runtime: &AppRun
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
-    let mut builder = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default();
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    #[allow(unused_mut)]
+    let mut builder = builder.plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -148,7 +152,23 @@ pub fn run() {
             runtime.set_app_handle(app.handle().clone());
             runtime.start_inbound_media_pump();
             runtime.bind_capture_events();
+            runtime.bind_share_audio();
             runtime.bind_updater_progress();
+            #[cfg(any(target_os = "macos",target_os = "windows"))]
+            {
+                let weak = Arc::downgrade(&runtime);
+                let registered = remote_safety::register_emergency_shortcut(app.handle(), move || {
+                    if let Some(rt) = weak.upgrade() { rt.emergency_remote_stop(); }
+                });
+                if let Ok(mut session) = runtime.session.write() {
+                    session.guard.set_hotkey_registered(registered.is_ok());
+                }
+            }
+            runtime.start_remote_watchdog();
+            runtime.start_power_monitor();
+            let pill = remote_pill::ensure_mini_pill_window(app.handle(), &remote_pill::MiniPillSpec::default());
+            runtime.pill_ready.store(pill.is_ok(), std::sync::atomic::Ordering::Release);
+
             runtime.start_stats_emitter();
             v3::start(&runtime);
 
@@ -178,9 +198,7 @@ pub fn run() {
                     app.try_state::<Arc<AppRuntime>>(),
                 ) {
                     remote_pill::handle_mini_pill_window_event(&wv, event, |bounds| {
-                        if let Ok(mut sess) = runtime.session.write() {
-                            sess.guard.update_pill_rect(bounds);
-                        }
+                        runtime.on_control_pill_rect(bounds);
                     });
                 }
                 return;
@@ -189,6 +207,9 @@ pub fn run() {
                 return;
             }
             match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(runtime)=app.try_state::<Arc<AppRuntime>>() { runtime.controller_blur(); }
+                }
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if let Some(wv) = app.get_webview_window("main") {
                         if let Ok(actual) = wv.is_fullscreen() {

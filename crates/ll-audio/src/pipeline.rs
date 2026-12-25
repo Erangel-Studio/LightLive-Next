@@ -11,7 +11,9 @@ use ll_proto::ports::AudioDeviceList;
 use ll_proto::{AudioPipelinePort, ErrorCode, LlError, PeerId};
 
 use crate::backend::{ApmProcessingStatus, AudioBackendEvent, AudioEventCallback, AudioOsBackend};
-use crate::mixer::{AudioFrame10ms, AudioLevelsSnapshot, AudioMixer, ChannelLayout, MixerGainState};
+use crate::mixer::{
+    AudioFrame10ms, AudioLevelsSnapshot, AudioMixer, ChannelLayout, MixerGainState,
+};
 
 #[cfg(target_os = "macos")]
 pub type NativeAudioBackend = crate::mac_audio::MacAudioBackend;
@@ -120,10 +122,7 @@ impl<B: AudioOsBackend> AudioPipeline<B> {
     }
 
     pub fn is_muted(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .muted
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).muted
     }
 
     pub fn active_input_device(&self) -> Option<String> {
@@ -150,10 +149,9 @@ impl<B: AudioOsBackend> AudioPipeline<B> {
     }
 
     pub fn is_share_audio_active(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .share_audio_active
+        // The native stream can asynchronously stop before notification reaches
+        // the cached UI state. Query the actual backend, not a stale flag.
+        self.backend.is_share_audio_active()
     }
 
     pub fn last_known_devices(&self) -> Option<AudioDeviceList> {
@@ -336,10 +334,14 @@ impl<B: AudioOsBackend> AudioPipelinePort for AudioPipeline<B> {
     async fn start_share_audio(&self, mac_app_pid: Option<u32>) -> Result<(), LlError> {
         self.backend.start_share_audio(mac_app_pid)?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.share_audio_active = true;
-        // Per-room gains (send_share_gain, recv_share_gain, peer_volumes, peer_muted)
-        // are intentionally preserved across stop_share_audio -> start_share_audio.
-        Ok(())
+        guard.share_audio_active = self.backend.is_share_audio_active();
+        // Per-room gains are preserved. A source may already have stopped
+        // during startup, so do not mark a dead stream as active.
+        if guard.share_audio_active {
+            Ok(())
+        } else {
+            Err(LlError::new(ErrorCode::AudioShareSourceLost))
+        }
     }
 
     async fn stop_share_audio(&self) -> Result<(), LlError> {
@@ -534,7 +536,9 @@ mod tests {
             Some("bt-airpods")
         );
 
-        pipeline.backend().simulate_hotplug_remove_output("bt-airpods");
+        pipeline
+            .backend()
+            .simulate_hotplug_remove_output("bt-airpods");
 
         // Pipeline must have automatically recovered to default output spk-builtin.
         assert_eq!(
@@ -593,4 +597,3 @@ mod tests {
         assert!(block_on(pipeline.set_recv_share_gain(f32::NEG_INFINITY)).is_err());
     }
 }
-
