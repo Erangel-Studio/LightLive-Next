@@ -163,6 +163,7 @@ pub fn run() {
                 }
             }
             runtime.start_remote_watchdog();
+            runtime.start_power_monitor();
             runtime.start_stats_emitter();
 
             if let Some(window) = app.get_webview_window("main") {

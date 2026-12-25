@@ -480,8 +480,12 @@ async fn join_room_locked(
                 }
                 SignalingEvent::Disconnected { .. } => {
                     rt_bg.record_event("warn", "signaling.disconnected", None);
-                    let releases = rt_bg.session.write().map(|mut sess| sess.on_network_reconnecting()).unwrap_or_default();
-                    let _ = ll_input::execute_releases(rt_bg.input.as_ref(), &releases);
+                    {
+                        if let Ok(mut sess) = rt_bg.session.write() {
+                            let releases = sess.on_network_reconnecting();
+                            let _ = crate::remote_safety::release_locked(rt_bg.input.as_ref(), &releases);
+                        }
+                    }
                     rt_bg.mic_muted.store(true, Ordering::Release);
                     rt_bg.emit_current_snapshot();
                     let _operation = tokio::select! {
@@ -1295,8 +1299,10 @@ pub async fn share_switch_source_impl(
         let old_pid = *runtime.share_audio_pid.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
         let preset = coord.share.preset_id;
         // Revoke any held inputs before moving to another source.
-        let releases = runtime.session.write().map(|mut sess| sess.guard.revoke(RevokeReason::SourceChanged).1).unwrap_or_default();
-        let _ = ll_input::execute_releases(runtime.input.as_ref(), &releases);
+        {
+            let mut session = runtime.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            crate::remote_safety::revoke_locked(&mut session,runtime.input.as_ref(),RevokeReason::SourceChanged)?;
+        }
         let new_source = configure_share_pipeline(runtime, source_kind, &source_id, preset, with_audio, mac_app_pid).await;
         let result = match new_source {
             Ok((w,h)) => {
@@ -1327,7 +1333,7 @@ pub async fn share_switch_source_impl(
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
         // Switching source MUST revoke any active remote control first.
-        let _ = sess.guard.revoke(RevokeReason::SourceChanged);
+        crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::SourceChanged)?;
         if let Some(mut coord) = sess.coord.clone() {
             if coord.control.status != ControlCoordStatus::None {
                 coord.control.status = ControlCoordStatus::None;
@@ -1438,7 +1444,7 @@ pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlEr
             .session
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        let _ = sess.guard.revoke(RevokeReason::StopShare);
+        crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::StopShare)?;
         if !runtime.has_live_signaling() {
             if let Some(mut coord) = sess.coord.clone() {
                 coord.state_epoch = coord.state_epoch.saturating_add(1);
@@ -2172,7 +2178,8 @@ pub async fn ctrl_pause(
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
         let prev_epoch = coord.control.control_epoch;
-        let _ = sess.guard.pause(true);
+        let (_, releases) = sess.guard.pause(true)?;
+        crate::remote_safety::release_locked(runtime.input.as_ref(), &releases)?;
         if !runtime.has_live_signaling() {
             coord.state_epoch = coord.state_epoch.saturating_add(1);
             coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
@@ -2208,7 +2215,8 @@ pub async fn ctrl_resume(
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
         let prev_epoch = coord.control.control_epoch;
-        let _ = sess.guard.resume(true, AppRuntime::now_ms());
+        let (_, releases) = sess.guard.resume(true, AppRuntime::now_ms())?;
+        crate::remote_safety::release_locked(runtime.input.as_ref(), &releases)?;
         if !runtime.has_live_signaling() {
             coord.state_epoch = coord.state_epoch.saturating_add(1);
             coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
@@ -2239,7 +2247,7 @@ pub async fn ctrl_revoke_only(
             .as_ref()
             .map(|c| c.control.control_epoch)
             .unwrap_or(0);
-        let _ = sess.guard.revoke(RevokeReason::UserRevokeOnly);
+        crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::UserRevokeOnly)?;
         if !runtime.has_live_signaling() {
             if let Some(mut coord) = sess.coord.clone() {
                 coord.state_epoch = coord.state_epoch.saturating_add(1);
