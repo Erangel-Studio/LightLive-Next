@@ -1,7 +1,7 @@
 //! Windows native WASAPI audio backend (`#[cfg(target_os = "windows")]`):
 //! - WASAPI Process Loopback activation parameters excluding own PID tree
 //!   (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK` +
-//!    `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`) for hardware-level echo prevention
+//!   `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`) for hardware-level echo prevention
 //! - Endpoint registry, atomic output-device switch rollback (`LL_E_AUDIO_OUT_SWITCH_FAIL`),
 //!   and `IMMNotificationClient` hot-plug recovery hooks
 //! - Zero external heavy crate dependencies; compiles cleanly under `#[cfg(target_os = "windows")]`
