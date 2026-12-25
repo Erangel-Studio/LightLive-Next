@@ -54,6 +54,10 @@ jobs:
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> apps/desktop/src-tauri/target
 
       - name: Clippy & Test workspace crates
         run: |
@@ -118,12 +122,19 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo registry & target
+      - name: Cache Cargo registry & target (Windows)
+        if: matrix.platform_key == 'windows-x64'
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> apps/desktop/src-tauri/target
+          shared-key: build-desktop-windows
+          workspaces: "apps/desktop/src-tauri -> D:\\t"
+
+      - name: Cache Cargo registry & target (macOS)
+        if: matrix.platform_key == 'macos-aarch64'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-desktop-macos
+          workspaces: "apps/desktop/src-tauri -> apps/desktop/src-tauri/target"
 
       - name: Resolve release version
         id: ver

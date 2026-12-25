@@ -42,5 +42,8 @@ pilot = ["dep:tauri-plugin-pilot"]
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.release]
+strip = "symbols"
+
 [patch.crates-io]
 webrtc-sys = { path = "../../../vendor/webrtc-sys" }
