@@ -1,18 +1,41 @@
 name: Deploy Signaling Worker
 
 on:
-  workflow_call:
   workflow_dispatch:
+    inputs:
+      client_compatibility_confirmed:
+        description: 'Confirm the compatible desktop client is available and the TURN migration rollout is approved'
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: production-signaling
+  cancel-in-progress: false
 
 jobs:
   test-and-deploy:
     name: Test & Deploy Cloudflare Signaling Worker
+    if: github.ref == 'refs/heads/main' && inputs.client_compatibility_confirmed
     runs-on: ubuntu-latest
+    environment: production
     steps:
       - uses: actions/checkout@v4
+      - name: Require successful CI for this exact main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          count="$(gh run list --workflow wave0-ci.yml --commit "$GITHUB_SHA" --branch main --event push --json conclusion,status,headSha --limit 20 --jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length')"
+          if [[ "$count" == "0" ]]; then
+            echo "::error::This exact main commit has not passed the cross-platform CI."
+            exit 1
+          fi
 
       - uses: pnpm/action-setup@v4
 
@@ -42,6 +65,12 @@ jobs:
             exit 1
           fi
 
+          # A queued or manually retried run cannot deploy an old main SHA.
+          current_main="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$current_main" != "$GITHUB_SHA" ]; then
+            echo "::error::main advanced; start a fresh approved production promotion."
+            exit 1
+          fi
           pnpm exec wrangler deploy
 
           if [ -n "${CF_TURN_TOKEN_ID}" ]; then

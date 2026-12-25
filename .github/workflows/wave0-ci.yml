@@ -58,7 +58,9 @@ jobs:
         run: pnpm --filter desktop build
 
       - name: Clippy and test Tauri shell (separate manifest)
+        shell: bash
         run: |
+          set -euo pipefail
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --nocapture
 
@@ -86,35 +88,3 @@ jobs:
           name: playwright-ui-failure
           path: apps/desktop/test-results
           if-no-files-found: ignore
-
-  signaling-changes:
-    name: Detect production signaling changes
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    outputs:
-      deploy: ${{ steps.paths.outputs.deploy }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - id: paths
-        env:
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}"; then
-            echo "deploy=true" >> "$GITHUB_OUTPUT"
-          elif git diff --quiet "$BEFORE" "$AFTER" -- workers/signaling .github/workflows/deploy-signaling.yml; then
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "deploy=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  deploy-signaling:
-    name: Deploy production signaling after CI
-    needs: [rust-workspace, frontend-worker, signaling-changes]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.signaling-changes.outputs.deploy == 'true'
-    uses: ./.github/workflows/deploy-signaling.yml
-    secrets: inherit
