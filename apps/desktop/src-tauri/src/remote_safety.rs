@@ -109,6 +109,14 @@ pub fn handle_native_reliable_locked(
         release_locked(input,&releases)?;
         return Err(LlError::with_detail(ErrorCode::InvalidState,"native relative input is not verified"));
     }
+    if !session.guard.pressed.is_empty()
+        && matches!(msg, CtrlReliableMsg::MouseBtn { control_epoch, down: true, .. }
+            | CtrlReliableMsg::Wheel { control_epoch, .. } if *control_epoch == session.guard.control_epoch)
+    {
+        let releases = session.on_emergency_hotkey();
+        release_locked(input,&releases)?;
+        return Err(LlError::with_detail(ErrorCode::InvalidState,"native pointer reposition during held input is not verified"));
+    }
     if let Some(action) = session.guard.handle_reliable(peer,msg,now_ms) {
         // Release at the current position; never move while releasing a held
         // native button (which would itself generate a drag).
@@ -381,6 +389,56 @@ mod tests {
         assert!(reconcile_authoritative_control(&mut session, &input, &amended).unwrap());
         assert_eq!(session.guard.status, ll_room::GuardStatus::Idle);
         assert!(session.guard.control_epoch > 9);
+    }
+
+    #[test]
+    fn native_gate_requires_explicit_focus_and_revokes_when_pill_is_lost() {
+        let (mut session, coord, consent) = grant_fixture();
+        let input = MockInputInjector::default();
+        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
+        session.coord = Some(coord);
+        let session = RwLock::new(session);
+        let peer = "controller".to_owned();
+        let down = CtrlReliableMsg::Key {
+            control_epoch:9,seq:1,code:"KeyA".into(),down:true,repeat:false,smart_cross_os_map:false,
+        };
+        handle_native_reliable_locked(&session,&input,&peer,&down,101).unwrap();
+        assert!(!input.has_any_held_input());
+        handle_native_reliable_locked(&session,&input,&peer,&CtrlReliableMsg::FocusState{
+            control_epoch:9, focused:true, relative_mouse:false
+        },102).unwrap();
+        handle_native_reliable_locked(&session,&input,&peer,&down,103).unwrap();
+        assert!(input.has_any_held_input());
+        session.write().unwrap().guard.update_pill_rect(None);
+        assert!(handle_native_reliable_locked(&session,&input,&peer,&down,104).is_err());
+        assert!(!input.has_any_held_input());
+        assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Idle);
+    }
+
+    #[test]
+    fn native_gate_rejects_unverified_relative_mode_and_held_pointer_movement() {
+        for relative in [true,false] {
+            let (mut session, coord, consent) = grant_fixture();
+            let input = MockInputInjector::default();
+            activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
+            session.coord=Some(coord);
+            let session=RwLock::new(session);
+            let peer="controller".to_owned();
+            let focus=CtrlReliableMsg::FocusState{control_epoch:9,focused:true,relative_mouse:false};
+            handle_native_reliable_locked(&session,&input,&peer,&focus,101).unwrap();
+            let click=CtrlReliableMsg::MouseBtn{control_epoch:9,seq:1,down:true,
+                button:ll_proto::MouseButton::Left,x_norm:0.5,y_norm:0.5};
+            handle_native_reliable_locked(&session,&input,&peer,&click,102).unwrap();
+            assert!(input.has_any_held_input());
+            let payload=if relative {ll_proto::CtrlRealtimePayload::RelDelta{dx:1,dy:1}} else {
+                ll_proto::CtrlRealtimePayload::AbsMove{x_u16:20000,y_u16:20000}
+            };
+            assert!(handle_native_realtime_locked(&session,&input,&peer,&CtrlRealtimePacket{
+                flags:0,control_epoch:9,seq:1,payload
+            },103).is_err());
+            assert!(!input.has_any_held_input());
+            assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Idle);
+        }
     }
 
     #[test]
