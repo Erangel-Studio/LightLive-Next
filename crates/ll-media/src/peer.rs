@@ -232,9 +232,10 @@ impl PeerSession {
 
         // Attach local Opus voice track upfront so initial SDP negotiates bidirectional audio.
         let local_voice = factory.create_audio_track("voice", audio_source);
-        if let Err(err) = pc.add_track(MediaStreamTrack::Audio(local_voice), &["voice-stream"]) {
-            warn!(peer = %peer_id, error = %err, "add local voice track failed");
-        }
+        pc.add_track(MediaStreamTrack::Audio(local_voice), &["voice-stream"])
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("add voice track failed: {e}"))
+            })?;
 
         let share_track = factory.create_audio_track("share-audio", share_audio_source);
         pc.add_track(

@@ -61,6 +61,7 @@ pub struct MediaEngine {
     audio_source: NativeAudioSource,
     share_audio_source: NativeAudioSource,
     share_audio_active: AtomicBool,
+    local_share_allowed: AtomicBool,
     share_owner: Arc<RwLock<Option<PeerId>>>,
     remote_share_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     remote_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
@@ -117,6 +118,7 @@ impl MediaEngine {
             audio_source,
             share_audio_source,
             share_audio_active: AtomicBool::new(false),
+            local_share_allowed: AtomicBool::new(false),
             share_owner: Arc::new(RwLock::new(None)),
             remote_share_audio_cb: Arc::new(RwLock::new(None)),
             remote_audio_cb: Arc::new(RwLock::new(None)),
@@ -227,8 +229,21 @@ impl MediaEngine {
         self.video_tap
             .set_share_owner(epoch, owner.map(String::as_str));
         if !self.owner_is_local(g.as_ref()) {
+            self.local_share_allowed.store(false, Ordering::Release);
             self.set_share_audio_active(false);
         }
+    }
+
+    /// An independent local consent/transition gate; only desktop may explicitly open
+    /// after a matched coordinator grant. Owner changes never reopen it.
+    pub fn set_local_share_allowed(&self, allowed: bool) {
+        let Ok(owner) = self.share_owner.write() else {
+            return;
+        };
+        self.local_share_allowed.store(
+            allowed && self.owner_is_local(owner.as_ref()),
+            Ordering::Release,
+        );
     }
 
     fn owner_is_local(&self, owner: Option<&PeerId>) -> bool {
@@ -243,10 +258,9 @@ impl MediaEngine {
 
     #[cfg(test)]
     fn may_send_share(&self) -> bool {
-        self.share_owner
-            .read()
-            .ok()
-            .is_some_and(|owner| self.owner_is_local(owner.as_ref()))
+        self.share_owner.read().ok().is_some_and(|owner| {
+            self.local_share_allowed.load(Ordering::Acquire) && self.owner_is_local(owner.as_ref())
+        })
     }
 
     pub fn share_epoch(&self) -> ShareEpoch {
@@ -448,6 +462,7 @@ impl MediaEngine {
         };
         if pcm_i16.len() != 480
             || !self.share_audio_active.load(Ordering::Acquire)
+            || !self.local_share_allowed.load(Ordering::Acquire)
             || !self.owner_is_local(owner.as_ref())
         {
             return false;
@@ -493,7 +508,8 @@ impl MediaEngine {
         let Ok(owner) = self.share_owner.read() else {
             return false;
         };
-        if !self.owner_is_local(owner.as_ref()) {
+        if !self.local_share_allowed.load(Ordering::Acquire) || !self.owner_is_local(owner.as_ref())
+        {
             return false;
         }
         let source = self
@@ -551,6 +567,7 @@ impl MediaEngine {
 
     /// Stops screen video capture and detaches the video sender from connected peers.
     pub async fn stop_screen_video(&self) -> Result<(), LlError> {
+        self.set_local_share_allowed(false);
         self.set_share_audio_active(false);
         if let Ok(mut rt) = self.runtime.write() {
             rt.video_source = None;
@@ -1445,9 +1462,17 @@ mod tests {
         assert!(!engine.push_share_audio_frame(&[10i16; 480]).await);
         assert!(!engine.push_bgra_video_frame(640, 360, &vec![128; 640 * 360 * 4], 1));
         engine.set_share_owner(2, Some(&"self".to_owned()));
+        assert!(
+            !engine.may_send_share(),
+            "coordinator grant alone must not open local sender"
+        );
+        engine.set_local_share_allowed(true);
         // Actual media source may not yet have a subscriber; the ownership gate alone is
         // observable as may_send_share once the authoritative snapshot changes.
         assert!(engine.may_send_share());
+        engine.set_local_share_allowed(false);
+        assert!(!engine.may_send_share());
+        engine.set_local_share_allowed(true);
         engine.set_share_owner(3, Some(&"new-owner".to_owned()));
         assert!(!engine.push_share_audio_frame(&[10i16; 480]).await);
         assert!(!engine.push_bgra_video_frame(640, 360, &vec![128; 640 * 360 * 4], 2));
@@ -1537,6 +1562,7 @@ mod tests {
         let a_rx = engine_a.take_outbound_signals().unwrap();
         let b_rx = engine_b.take_outbound_signals().unwrap();
         engine_a.set_share_owner(1, Some(&"peer_a".to_owned()));
+        engine_a.set_local_share_allowed(true);
         engine_b.set_share_owner(1, Some(&"peer_a".to_owned()));
         engine_a.set_share_audio_active(true);
         engine_b
@@ -1594,6 +1620,7 @@ mod tests {
 
         engine_b.set_share_owner(11, Some(&"peer_a".to_owned()));
         engine_a.set_share_owner(11, Some(&"peer_a".to_owned()));
+        engine_a.set_local_share_allowed(true);
 
         let captured = Arc::new(StdMutex::new(Vec::<VideoFramePacket>::new()));
         let cap_cb = Arc::clone(&captured);
@@ -1865,6 +1892,7 @@ mod tests {
         }));
 
         engine_a.set_share_owner(3, Some(&"peer_a".to_owned()));
+        engine_a.set_local_share_allowed(true);
         let _src = engine_a
             .start_screen_video(1280, 720, QualityPresetId::High1440p60)
             .await

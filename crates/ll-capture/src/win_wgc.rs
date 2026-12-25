@@ -1,5 +1,5 @@
-//! Windows screen & window capture backend exposing `WinVirtualPx` display enumeration
-//! and a Windows Graphics Capture (WGC) session hook with zero heavy crate overhead.
+//! Windows Graphics Capture (WinRT + D3D11) display/window source backend.
+//! Geometry is in WinVirtualPx; captures only the exact selected source.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,11 +12,12 @@ use ll_proto::{
     DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, QualityPresetId, ShareSourceKind,
 };
 use tokio::task::JoinHandle;
+#[path = "win_graphics.rs"]
+mod graphics;
 use tracing::warn;
 
 use crate::backend::{
-    fit_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
-    CapturedRawFrame, FrameCallback, RawFrameFormat,
+    CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, FrameCallback,
 };
 
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -24,43 +25,11 @@ const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
-const SRCCOPY: u32 = 0x00CC_0020;
-const CAPTUREBLT: u32 = 0x4000_0000;
-const HALFTONE: i32 = 4;
-const DIB_RGB_COLORS: u32 = 0;
-const BI_RGB: u32 = 0;
-const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
-
 type Bool = i32;
 type Hmonitor = *mut c_void;
 type Hdc = *mut c_void;
 type Hwnd = *mut c_void;
-type Hbitmap = *mut c_void;
-type Hgdiobj = *mut c_void;
 type Lparam = isize;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct BitmapInfoHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels_per_meter: i32,
-    bi_y_pels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct BitmapInfo {
-    bmi_header: BitmapInfoHeader,
-    bmi_colors: [u32; 1],
-}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -100,9 +69,6 @@ extern "system" {
     fn GetWindowRect(h_wnd: Hwnd, lp_rect: *mut Rect) -> Bool;
     fn GetWindowTextLengthW(h_wnd: Hwnd) -> i32;
     fn GetWindowTextW(h_wnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
-    fn GetDC(h_wnd: Hwnd) -> Hdc;
-    fn ReleaseDC(h_wnd: Hwnd, h_dc: Hdc) -> i32;
-    fn PrintWindow(h_wnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> Bool;
 }
 
 #[link(name = "Shcore")]
@@ -118,188 +84,6 @@ fn monitor_scale(hmonitor: Hmonitor) -> u16 {
         100
     } else {
         ((x.saturating_mul(100).saturating_add(48) / 96).clamp(50, 400)) as u16
-    }
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
-    fn DeleteDC(hdc: Hdc) -> Bool;
-    fn CreateCompatibleBitmap(hdc: Hdc, cx: i32, cy: i32) -> Hbitmap;
-    fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
-    fn DeleteObject(ho: Hgdiobj) -> Bool;
-    fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
-    fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, lppt: *mut c_void) -> Bool;
-    fn StretchBlt(
-        hdc_dest: Hdc,
-        x_dest: i32,
-        y_dest: i32,
-        w_dest: i32,
-        h_dest: i32,
-        hdc_src: Hdc,
-        x_src: i32,
-        y_src: i32,
-        w_src: i32,
-        h_src: i32,
-        rop: u32,
-    ) -> Bool;
-    fn GetDIBits(
-        hdc: Hdc,
-        hbm: Hbitmap,
-        start: u32,
-        c_lines: u32,
-        lpv_bits: *mut c_void,
-        lpbmi: *mut BitmapInfo,
-        usage: u32,
-    ) -> i32;
-}
-
-/// Captures a real Windows display or window region into a top-down 32-bit BGRA buffer
-/// scaled cleanly to `(dst_w, dst_h)` using Win32 GDI.
-fn capture_gdi_bgra(source: &CaptureSourceInfo, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
-    if dst_w < 2 || dst_h < 2 {
-        return None;
-    }
-
-    // Refresh live window bounds if capturing a window (it may have moved or resized).
-    let (src_x, src_y, src_w, src_h, window_hwnd) = match source.kind {
-        ShareSourceKind::Display => (
-            source.bounds.x,
-            source.bounds.y,
-            source.bounds.width.max(2),
-            source.bounds.height.max(2),
-            None,
-        ),
-        ShareSourceKind::Window => {
-            let hwnd = source
-                .id
-                .strip_prefix("window:")
-                .and_then(|s| s.parse::<usize>().ok())
-                .map(|raw| raw as Hwnd)?;
-            let mut rect = Rect::default();
-            if unsafe { GetWindowRect(hwnd, std::ptr::addr_of_mut!(rect)) } == 0 {
-                return None;
-            }
-            let b = rect_to_win_bounds(rect);
-            if b.width < 2 || b.height < 2 {
-                return None;
-            }
-            (b.x, b.y, b.width, b.height, Some(hwnd))
-        }
-    };
-
-    unsafe {
-        let screen_dc = GetDC(std::ptr::null_mut());
-        if screen_dc.is_null() {
-            return None;
-        }
-        let dst_dc = CreateCompatibleDC(screen_dc);
-        if dst_dc.is_null() {
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-            return None;
-        }
-        let dst_bmp = CreateCompatibleBitmap(screen_dc, dst_w as i32, dst_h as i32);
-        if dst_bmp.is_null() {
-            DeleteDC(dst_dc);
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-            return None;
-        }
-        let old_dst = SelectObject(dst_dc, dst_bmp);
-        SetStretchBltMode(dst_dc, HALFTONE);
-        SetBrushOrgEx(dst_dc, 0, 0, std::ptr::null_mut());
-
-        let mut blt_ok = false;
-        if let Some(hwnd) = window_hwnd {
-            // Try direct PrintWindow (captures occluded/DWM windows cleanly).
-            let win_dc = CreateCompatibleDC(screen_dc);
-            if !win_dc.is_null() {
-                let win_bmp = CreateCompatibleBitmap(screen_dc, src_w, src_h);
-                if !win_bmp.is_null() {
-                    let old_win = SelectObject(win_dc, win_bmp);
-                    if PrintWindow(hwnd, win_dc, PW_RENDERFULLCONTENT) != 0 {
-                        blt_ok = StretchBlt(
-                            dst_dc,
-                            0,
-                            0,
-                            dst_w as i32,
-                            dst_h as i32,
-                            win_dc,
-                            0,
-                            0,
-                            src_w,
-                            src_h,
-                            SRCCOPY,
-                        ) != 0;
-                    }
-                    SelectObject(win_dc, old_win);
-                    DeleteObject(win_bmp);
-                }
-                DeleteDC(win_dc);
-            }
-        }
-
-        // Never capture the desktop rectangle as a fallback for window capture: it
-        // would leak any unrelated window overlaying the chosen application.
-        if !blt_ok && window_hwnd.is_none() {
-            blt_ok = StretchBlt(
-                dst_dc,
-                0,
-                0,
-                dst_w as i32,
-                dst_h as i32,
-                screen_dc,
-                src_x,
-                src_y,
-                src_w,
-                src_h,
-                SRCCOPY | CAPTUREBLT,
-            ) != 0;
-        }
-
-        let mut out = if blt_ok {
-            let mut buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-            let mut bmi = BitmapInfo {
-                bmi_header: BitmapInfoHeader {
-                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: dst_w as i32,
-                    bi_height: -(dst_h as i32), // Negative height = top-down DIB
-                    bi_planes: 1,
-                    bi_bit_count: 32,
-                    bi_compression: BI_RGB,
-                    ..BitmapInfoHeader::default()
-                },
-                bmi_colors: [0],
-            };
-            let lines = GetDIBits(
-                dst_dc,
-                dst_bmp,
-                0,
-                dst_h,
-                buf.as_mut_ptr() as *mut c_void,
-                std::ptr::addr_of_mut!(bmi),
-                DIB_RGB_COLORS,
-            );
-            if lines > 0 {
-                Some(buf)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Ensure opaque alpha byte (0xFF) for downstream converters.
-        if let Some(ref mut pixels) = out {
-            for px in pixels.as_chunks_mut::<4>().0 {
-                px[3] = 0xFF;
-            }
-        }
-
-        SelectObject(dst_dc, old_dst);
-        DeleteObject(dst_bmp);
-        DeleteDC(dst_dc);
-        ReleaseDC(std::ptr::null_mut(), screen_dc);
-        out
     }
 }
 
@@ -360,6 +144,41 @@ unsafe extern "system" fn enum_monitor_cb(
     1
 }
 
+fn monitor_for_id(id: &str) -> Option<usize> {
+    struct Search<'a> {
+        id: &'a str,
+        found: Option<usize>,
+    }
+    unsafe extern "system" fn find(mon: Hmonitor, _: Hdc, _: *mut Rect, lparam: Lparam) -> Bool {
+        let search = &mut *(lparam as *mut Search<'_>);
+        let mut info = MonitorInfoExW {
+            cb_size: std::mem::size_of::<MonitorInfoExW>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            dw_flags: 0,
+            sz_device: [0; 32],
+        };
+        if GetMonitorInfoW(mon, &mut info) != 0 {
+            let name = decode_utf16_nul(&info.sz_device);
+            if format!("display:{}", name.trim_start_matches("\\\\.\\")) == search.id {
+                search.found = Some(mon as usize);
+                return 0;
+            }
+        }
+        1
+    }
+    let mut search = Search { id, found: None };
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            find,
+            &mut search as *mut _ as Lparam,
+        );
+    }
+    search.found
+}
+
 unsafe extern "system" fn enum_window_cb(hwnd: Hwnd, lparam: Lparam) -> Bool {
     if lparam == 0 {
         return 0;
@@ -407,6 +226,13 @@ pub type WgcFrameTap =
 struct ActiveWinCapture {
     stop_flag: Arc<AtomicBool>,
     handle: JoinHandle<()>,
+}
+
+impl Drop for ActiveWinCapture {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.handle.abort(); // if blocking loop is already running, it observes stop_flag.
+    }
 }
 
 /// Native Windows capture backend with `WinVirtualPx` monitor/window enumeration
@@ -544,102 +370,111 @@ impl CaptureOsBackend for WinWgcBackend {
             ));
         };
 
-        let tap = self.frame_tap.lock().ok().and_then(|g| g.clone());
-        let first_source = source.clone();
-        let first_tap = tap.clone();
-        let first = tokio::task::spawn_blocking(move || {
-            if let Some(frame) = first_tap.as_ref().and_then(|t| t(&first_source, preset, 0)) {
-                return Some(frame);
-            }
-            let (w, h) = fit_dimensions_to_preset(
-                first_source.bounds.width.max(2) as u32,
-                first_source.bounds.height.max(2) as u32,
-                preset,
-            );
-            capture_gdi_bgra(&first_source, w, h).map(|buf| CapturedRawFrame {
-                width: w,
-                height: h,
-                timestamp_us: 0,
-                format: RawFrameFormat::Bgra,
-                i420_or_bgra: buf,
-            })
-        })
-        .await
-        .map_err(|_| LlError::with_detail(ErrorCode::Internal, "Windows capture worker stopped"))?;
-        if first.is_none() {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                "Windows capture source did not provide a frame",
-            ));
+        let target_source = source.clone();
+        let handle_id = match source.kind {
+            ShareSourceKind::Display => monitor_for_id(source_id),
+            ShareSourceKind::Window => source_id
+                .strip_prefix("window:")
+                .and_then(|s| s.parse::<usize>().ok()),
         }
-        self.stop_active_sync();
-
+        .ok_or_else(|| {
+            LlError::with_detail(
+                ErrorCode::InvalidState,
+                "Windows capture source disappeared",
+            )
+        })?;
+        let is_window = matches!(source.kind, ShareSourceKind::Window);
+        let tap = self.frame_tap.lock().ok().and_then(|g| g.clone());
         let stop_flag = Arc::new(AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop_flag);
-        let target_source = source.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), LlError>>();
+        let mut ready = Some(ready_tx);
         let fps = u64::from(preset.spec().fps.max(1));
         let frame_interval = Duration::from_micros(1_000_000 / fps);
-
         let handle = tokio::task::spawn_blocking(move || {
+            // All WinRT/COM/D3D state lives on this dedicated MTA thread. A frame tap
+            // may only be explicitly supplied by a caller (e.g. synthetic tests).
+            let mut capture = if tap.is_some() {
+                None
+            } else {
+                match graphics::WgcCapture::start(is_window, handle_id as *mut c_void) {
+                    Ok(capture) => Some(capture),
+                    Err(err) => {
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(Err(err));
+                        }
+                        return;
+                    }
+                }
+            };
             let started = Instant::now();
-            let mut failed = 0u32;
             let mut next = Instant::now();
-            while !loop_stop.load(Ordering::SeqCst) {
+            while !loop_stop.load(Ordering::Acquire) {
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
                 next = Instant::now() + frame_interval;
-                if loop_stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                if !Self::is_source_alive(&target_source) {
-                    warn!(source_id = %target_source.id, "Windows capture source closed");
-                    on_event(CaptureEvent::SourceClosed {
-                        source_id: target_source.id.clone(),
-                    });
-                    break;
-                }
-
-                let timestamp_us = started.elapsed().as_micros() as u64;
-                if let Some(frame) = tap
-                    .as_ref()
-                    .and_then(|frame_tap| frame_tap(&target_source, preset, timestamp_us))
-                {
-                    failed = 0;
-                    on_frame(frame);
-                    continue;
-                }
-
-                let src_w = u32::try_from(target_source.bounds.width.max(2)).unwrap_or(2);
-                let src_h = u32::try_from(target_source.bounds.height.max(2)).unwrap_or(2);
-                let (w, h) = fit_dimensions_to_preset(src_w, src_h, preset);
-                let Some(bgra) = capture_gdi_bgra(&target_source, w, h) else {
-                    failed += 1;
-                    if failed >= 3 {
-                        on_event(CaptureEvent::SourceClosed {
-                            source_id: target_source.id.clone(),
-                        });
-                        break;
-                    }
-                    continue;
-                };
-                failed = 0;
                 if loop_stop.load(Ordering::Acquire) {
                     break;
                 }
-                on_frame(CapturedRawFrame {
-                    width: w,
-                    height: h,
-                    timestamp_us,
-                    format: RawFrameFormat::Bgra,
-                    i420_or_bgra: bgra,
-                });
+                let timestamp_us = started.elapsed().as_micros() as u64 + 1;
+                let result = if let Some(tap) = tap.as_ref() {
+                    Ok(tap(&target_source, preset, timestamp_us))
+                } else {
+                    capture
+                        .as_mut()
+                        .expect("WGC native stream")
+                        .next_frame(preset, timestamp_us)
+                };
+                match result {
+                    Ok(Some(frame)) => {
+                        if let Some(tx) = ready.take() {
+                            if tx.send(Ok(())).is_err() {
+                                break;
+                            }
+                        }
+                        if !loop_stop.load(Ordering::Acquire) {
+                            on_frame(frame);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(error=%err,"Windows Graphics Capture stopped");
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(Err(err));
+                        } else {
+                            on_event(CaptureEvent::SourceClosed {
+                                source_id: target_source.id.clone(),
+                            });
+                        }
+                        break;
+                    }
+                }
+                if !Self::is_source_alive(&target_source) {
+                    if let Some(tx) = ready.take() {
+                        let _ = tx.send(Err(LlError::new(ErrorCode::InvalidState)));
+                    } else {
+                        on_event(CaptureEvent::SourceClosed {
+                            source_id: target_source.id.clone(),
+                        });
+                    }
+                    break;
+                }
             }
         });
-
-        let mut guard = self
+        // Do not tear down the old stream until the selected new source delivered an actual
+        // frame. Dropping the provisional handle cancels the thread even if the caller cancels.
+        let provisional = ActiveWinCapture { stop_flag, handle };
+        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .map_err(|_| LlError::with_detail(ErrorCode::InvalidState, "WGC first frame timeout"))?
+            .map_err(|_| {
+                LlError::with_detail(ErrorCode::InvalidState, "WGC initialization cancelled")
+            })??;
+        let previous = self
             .active
             .lock()
-            .map_err(|_| LlError::with_detail(ErrorCode::Internal, "win capture lock poisoned"))?;
-        *guard = Some(ActiveWinCapture { stop_flag, handle });
+            .map_err(|_| LlError::new(ErrorCode::Internal))?
+            .replace(provisional);
+        drop(previous);
 
         Ok(source)
     }

@@ -1,0 +1,317 @@
+//! Windows Graphics Capture (WinRT) -> D3D11 staging read-back.
+//! Only the selected GraphicsCaptureItem is captured; no desktop-region fallback.
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use windows::core::{factory, Interface};
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::System::WinRT::{
+    Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+    Graphics::Capture::IGraphicsCaptureItemInterop,
+    RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
+};
+
+use crate::backend::{fit_dimensions_to_preset, CapturedRawFrame, RawFrameFormat};
+use ll_proto::{ErrorCode, LlError, QualityPresetId};
+
+fn error(where_: &str, e: windows::core::Error) -> LlError {
+    LlError::with_detail(
+        ErrorCode::InvalidState,
+        format!("Windows Graphics Capture {where_}: {e}"),
+    )
+}
+
+struct Apartment;
+impl Apartment {
+    fn new() -> Result<Self, LlError> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| error("initialize WinRT", e))?;
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { RoUninitialize() };
+    }
+}
+
+pub(super) struct WgcCapture {
+    item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    closed_token: EventRegistrationToken,
+    closed: Arc<AtomicBool>,
+    native_device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    device: IDirect3DDevice,
+    size: SizeInt32,
+    staging: Option<(
+        u32,
+        u32,
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        ID3D11Texture2D,
+    )>,
+    _apartment: Apartment,
+}
+
+impl WgcCapture {
+    pub(super) fn start(window: bool, handle: *mut c_void) -> Result<Self, LlError> {
+        let apartment = Apartment::new()?;
+        if !GraphicsCaptureSession::IsSupported().map_err(|e| error("check support", e))? {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "Windows Graphics Capture is not supported on this OS",
+            ));
+        }
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| error("create factory", e))?;
+        let item: GraphicsCaptureItem = if window {
+            unsafe { interop.CreateForWindow(HWND(handle)) }
+        } else {
+            unsafe { interop.CreateForMonitor(HMONITOR(handle)) }
+        }
+        .map_err(|e| error("select source", e))?;
+        let size = item.Size().map_err(|e| error("source dimensions", e))?;
+        if size.Width <= 1 || size.Height <= 1 || size.Width > 8192 || size.Height > 8192 {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "capture source has unsupported dimensions",
+            ));
+        }
+        let mut native_device = None;
+        let mut context = None;
+        let create = |driver,
+                      dev: &mut Option<ID3D11Device>,
+                      ctx: &mut Option<ID3D11DeviceContext>| unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(dev),
+                None,
+                Some(ctx),
+            )
+        };
+        if create(D3D_DRIVER_TYPE_HARDWARE, &mut native_device, &mut context).is_err() {
+            create(D3D_DRIVER_TYPE_WARP, &mut native_device, &mut context)
+                .map_err(|e| error("D3D11 device", e))?;
+        }
+        let native_device = native_device.ok_or_else(|| LlError::new(ErrorCode::Internal))?;
+        let context = context.ok_or_else(|| LlError::new(ErrorCode::Internal))?;
+        let dxgi: IDXGIDevice = native_device.cast().map_err(|e| error("DXGI device", e))?;
+        let device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .and_then(|i| i.cast())
+            .map_err(|e| error("WinRT D3D device", e))?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )
+        .map_err(|e| error("frame pool", e))?;
+        let session = pool
+            .CreateCaptureSession(&item)
+            .map_err(|e| error("session", e))?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_cb = Arc::clone(&closed);
+        let closed_token = item
+            .Closed(&TypedEventHandler::new(move |_, _| {
+                closed_cb.store(true, Ordering::Release);
+                Ok(())
+            }))
+            .map_err(|e| error("source closure callback", e))?;
+        // Never disable Windows' default capture border or user permission mechanisms.
+        let ret = Self {
+            item,
+            pool,
+            session,
+            closed_token,
+            closed,
+            native_device,
+            context,
+            device,
+            size,
+            staging: None,
+            _apartment: apartment,
+        };
+        ret.session.StartCapture().map_err(|e| error("start", e))?;
+        Ok(ret)
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn next_frame(
+        &mut self,
+        preset: QualityPresetId,
+        timestamp_us: u64,
+    ) -> Result<Option<CapturedRawFrame>, LlError> {
+        if self.is_closed() {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "capture source closed",
+            ));
+        }
+        // TryGetNextFrame returns a null WinRT reference until a frame is available.
+        // windows-core maps null reference to E_POINTER. Only that specific case is idle.
+        let frame = match self.pool.TryGetNextFrame() {
+            Ok(f) => f,
+            Err(e) if e.code().0 == 0x80004003u32 as i32 => return Ok(None),
+            Err(e) => return Err(error("get frame", e)),
+        };
+        let size = frame
+            .ContentSize()
+            .map_err(|e| error("frame dimensions", e))?;
+        if size.Width <= 1 || size.Height <= 1 {
+            let _ = frame.Close();
+            return Ok(None);
+        }
+        if size.Width > 8192 || size.Height > 8192 {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "capture frame exceeds safe dimensions",
+            ));
+        }
+        if size != self.size {
+            // Recreate to avoid stale texture contents beyond the visible resized source.
+            frame.Close().map_err(|e| error("close resized frame", e))?;
+            self.pool
+                .Recreate(
+                    &self.device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    size,
+                )
+                .map_err(|e| error("resize frame pool", e))?;
+            self.size = size;
+            self.staging = None;
+            return Ok(None);
+        }
+        let surface = frame.Surface().map_err(|e| error("frame surface", e))?;
+        let accessor: IDirect3DDxgiInterfaceAccess =
+            surface.cast().map_err(|e| error("DXGI surface", e))?;
+        let texture: ID3D11Texture2D =
+            unsafe { accessor.GetInterface() }.map_err(|e| error("texture", e))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let (sw, sh) = (size.Width as u32, size.Height as u32);
+        if desc.Width < sw || desc.Height < sh || desc.Width > 8192 || desc.Height > 8192 {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "frame texture does not match captured source",
+            ));
+        }
+        if !self.staging.as_ref().is_some_and(|(w, h, fmt, _)| {
+            *w == desc.Width && *h == desc.Height && *fmt == desc.Format
+        }) {
+            let staged = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..desc
+            };
+            let mut staging = None;
+            unsafe {
+                self.native_device
+                    .CreateTexture2D(&staged, None, Some(&mut staging))
+            }
+            .map_err(|e| error("staging texture", e))?;
+            self.staging = Some((
+                desc.Width,
+                desc.Height,
+                desc.Format,
+                staging.ok_or_else(|| LlError::new(ErrorCode::Internal))?,
+            ));
+        }
+        let staging = &self.staging.as_ref().expect("created staging").3;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context.CopyResource(staging, &texture);
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| error("map texture", e))?;
+        }
+        let out = if mapped.pData.is_null() || mapped.RowPitch < sw * 4 {
+            Err(LlError::new(ErrorCode::Internal))
+        } else {
+            let pitch = mapped.RowPitch as usize;
+            let source = unsafe {
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * sh as usize)
+            };
+            let (w, h) = fit_dimensions_to_preset(sw, sh, preset);
+            let pixels = resize_bgra(source, pitch, sw, sh, w, h);
+            Ok(Some(CapturedRawFrame {
+                width: w,
+                height: h,
+                timestamp_us,
+                format: RawFrameFormat::Bgra,
+                i420_or_bgra: pixels,
+            }))
+        };
+        unsafe {
+            self.context.Unmap(staging, 0);
+        }
+        let _ = frame.Close();
+        out
+    }
+}
+impl Drop for WgcCapture {
+    fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.closed_token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+fn resize_bgra(src: &[u8], stride: usize, sw: u32, sh: u32, w: u32, h: u32) -> Vec<u8> {
+    let (sw, sh, w, h) = (sw as usize, sh as usize, w as usize, h as usize);
+    let mut dst = vec![0u8; w * h * 4];
+    // Preserve exact pixels for equal dimensions and use nearest-neighbor downsampling
+    // for the selected preset without copying row padding into the encoded payload.
+    for y in 0..h {
+        let sy = y * sh / h;
+        let dst_row = &mut dst[y * w * 4..(y + 1) * w * 4];
+        if sw == w {
+            dst_row.copy_from_slice(&src[sy * stride..sy * stride + w * 4]);
+        } else {
+            for x in 0..w {
+                let s = sy * stride + (x * sw / w) * 4;
+                dst_row[x * 4..x * 4 + 4].copy_from_slice(&src[s..s + 4]);
+            }
+        }
+        for px in dst_row.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn padded_source_rows_do_not_escape_to_video() {
+        let input = [
+            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99,
+        ];
+        assert_eq!(
+            resize_bgra(&input, 12, 2, 2, 2, 2),
+            vec![1, 2, 3, 255, 5, 6, 7, 255, 9, 10, 11, 255, 13, 14, 15, 255]
+        );
+        assert_eq!(resize_bgra(&input, 12, 2, 2, 1, 1), vec![1, 2, 3, 255]);
+    }
+}
