@@ -801,20 +801,44 @@ pub async fn audio_set_devices(
     mac_app_pid: Option<u32>,
 ) -> Result<(), LlError> {
     let _operation=runtime.room_op.try_lock().map_err(|_|LlError::new(ErrorCode::InvalidState))?;
-    if let Some(id) = input_id {
-        let opt = if id.is_empty() { None } else { Some(id) };
-        if !runtime.mic_muted.load(Ordering::Acquire) { runtime.restart_live_audio_input(opt.as_deref())?; }
-        runtime.audio.set_input_device(opt.clone()).await?;
-        let patch = PartialLocalSettings { audio: Some(PartialAudioSettings { preferred_input_id: Some(opt), ..Default::default() }), ..Default::default() };
-        settings_update_impl(&runtime, patch)?;
+    if let Some(id)=input_id {
+        let candidate=if id.is_empty(){None}else{Some(id)};
+        let old=runtime.settings.read().map(|s|s.audio.preferred_input_id.clone()).map_err(|_|LlError::new(ErrorCode::Internal))?;
+        let open=!runtime.mic_muted.load(Ordering::Acquire);
+        if open {runtime.restart_live_audio_input(candidate.as_deref())?;}
+        let result=async {
+            runtime.audio.set_input_device(candidate.clone()).await?;
+            settings_update_impl(&runtime,PartialLocalSettings{audio:Some(PartialAudioSettings{preferred_input_id:Some(candidate),..Default::default()}),..Default::default()})?;
+            Ok::<_,LlError>(())
+        }.await;
+        if let Err(err)=result {
+            let _=runtime.audio.set_input_device(old.clone()).await;
+            if open && runtime.restart_live_audio_input(old.as_deref()).is_err() {
+                runtime.stop_live_mic();let _=runtime.audio.set_muted(true).await;
+                if let Ok(mut session)=runtime.session.write(){let _=session.set_muted(true);}
+                runtime.emit_current_snapshot();
+            }
+            return Err(err);
+        }
     }
-    if let Some(id) = output_id {
-        let opt = if id.is_empty() { None } else { Some(id) };
-        if runtime.ui_snapshot().phase == RoomPhase::Active { runtime.restart_live_audio_output(opt.as_deref())?; }
-        runtime.audio.set_output_device(opt.clone()).await?;
-        let patch = PartialLocalSettings { audio: Some(PartialAudioSettings { preferred_output_id: Some(opt), ..Default::default() }), ..Default::default() };
-        settings_update_impl(&runtime, patch)?;
-        runtime.output_switched_count.fetch_add(1, Ordering::SeqCst);
+    if let Some(id)=output_id {
+        let candidate=if id.is_empty(){None}else{Some(id)};
+        let old=runtime.settings.read().map(|s|s.audio.preferred_output_id.clone()).map_err(|_|LlError::new(ErrorCode::Internal))?;
+        let open=runtime.ui_snapshot().phase==RoomPhase::Active;
+        if open{runtime.restart_live_audio_output(candidate.as_deref())?;}
+        let result=async {
+            runtime.audio.set_output_device(candidate.clone()).await?;
+            settings_update_impl(&runtime,PartialLocalSettings{audio:Some(PartialAudioSettings{preferred_output_id:Some(candidate),..Default::default()}),..Default::default()})?;
+            Ok::<_,LlError>(())
+        }.await;
+        if let Err(err)=result {
+            let _=runtime.audio.set_output_device(old.clone()).await;
+            if open && runtime.restart_live_audio_output(old.as_deref()).is_err() {
+                runtime.emit_custom_event("ll://signaling_error",LlError::new(ErrorCode::AudioOutSwitchFail));
+            }
+            return Err(err);
+        }
+        runtime.output_switched_count.fetch_add(1,Ordering::SeqCst);
     }
     if let Some(pid)=mac_app_pid {
         // Device preference never authorizes capture. The share picker supplies explicit source selection.
@@ -1182,7 +1206,7 @@ pub async fn wait_for_share_ack(runtime:&AppRuntime, generation:u64, min_epoch:u
             let snap=runtime.ui_snapshot();
             if snap.phase!=RoomPhase::Active || *runtime.room_generation.borrow()!=generation {return false;}
             if let Some(coord)=snap.coord.as_ref() {
-                if coord.state_epoch>prev_state_epoch && coord.share.share_epoch>=min_epoch
+                if coord.state_epoch>prev_state_epoch && coord.share.share_epoch==min_epoch
                     && coord.share.status==ShareCoordStatus::Active && coord.share.sharer_peer_id==snap.self_peer_id
                     && coord.share.source_kind==Some(kind)
                     && coord.share.source_display_id.as_deref()==if kind==ShareSourceKind::Display {Some(source_id)} else {None}
@@ -1249,7 +1273,7 @@ pub async fn share_start_impl(
         let generation = *runtime.room_generation.borrow();
         let initial=snapshot.coord.as_ref().ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
         let authorized=wait_for_share_ack(runtime,generation,initial.share.share_epoch.saturating_add(1),initial.state_epoch,source_kind,&source_id,width,height,with_audio).await;
-        if !authorized {
+        if !authorized || (with_audio && runtime.native_audio.as_ref().is_some_and(|p|!p.is_share_audio_active())) {
             runtime.stop_local_share().await;
             return Err(LlError::new(ErrorCode::ShareStartTimeout));
         }
@@ -1356,10 +1380,11 @@ pub async fn share_switch_source_impl(
                     Ok((w,h)) if signaled => {
                         let current=runtime.ui_snapshot();
                         let prev=current.coord.as_ref().map(|c|c.state_epoch).unwrap_or(coord.state_epoch);
+                        let expected=current.coord.as_ref().map(|c|c.share.share_epoch.saturating_add(1)).unwrap_or(coord.share.share_epoch.saturating_add(1));
                         runtime.send_signaling_checked("share_source_change",json!({
                             "sourceKind":old_source.kind,"sourceDisplayId":if old_source.kind==ShareSourceKind::Display{Some(old_source.id.clone())}else{None},
                             "displayWidth":w,"displayHeight":h,"hasAudio":coord.share.has_audio
-                        })).is_ok() && wait_for_share_ack(runtime,generation,coord.share.share_epoch.saturating_add(1),prev,old_source.kind,&old_source.id,w,h,coord.share.has_audio).await
+                        })).is_ok() && wait_for_share_ack(runtime,generation,expected,prev,old_source.kind,&old_source.id,w,h,coord.share.has_audio).await
                     }
                     Ok((_w,_h)) => {
                         let current=runtime.ui_snapshot();
@@ -1654,7 +1679,10 @@ pub async fn share_swap_commit(
     if runtime.real_media.is_some() {
         let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
         if !runtime.has_live_signaling() || runtime.ui_snapshot().phase != RoomPhase::Active { return Err(LlError::new(ErrorCode::InvalidState)); }
+        let prior=runtime.ui_snapshot().coord.ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
+        let generation=*runtime.room_generation.borrow();
         let prepared = configure_share_pipeline(&runtime, source_kind, &source_id, preset_id, with_audio, mac_app_pid).await;
+        let dimensions=prepared.as_ref().ok().copied();
         let result = match prepared {
             Ok((width,height)) => runtime.send_signaling_checked("share_swap_commit",json!({
                 "swapId":swap_id,"presetId":preset_id,"sourceKind":source_kind,
@@ -1668,19 +1696,10 @@ pub async fn share_swap_commit(
             let _ = runtime.send_signaling_checked("share_swap_cancel",json!({"swapId":swap_id}));
             return Err(err);
         }
-        let generation = *runtime.room_generation.borrow();
-        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let snap = runtime.ui_snapshot();
-                if snap.phase != RoomPhase::Active || *runtime.room_generation.borrow() != generation { return false; }
-                if let Some(coord) = &snap.coord {
-                    if coord.share.sharer_peer_id == snap.self_peer_id && coord.share.status == ShareCoordStatus::Active { return true; }
-                    if coord.share.pending_swap.is_none() { return false; }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        }).await.unwrap_or(false);
-        if !committed {
+        let (width,height)=dimensions.ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
+        let committed=wait_for_share_ack(&runtime,generation,prior.share.share_epoch.saturating_add(1),prior.state_epoch,
+            source_kind,&source_id,width,height,with_audio).await;
+        if !committed || (with_audio && runtime.native_audio.as_ref().is_some_and(|p|!p.is_share_audio_active())) {
             runtime.stop_local_share().await;
             let _ = runtime.send_signaling_checked("share_swap_cancel",json!({"swapId":swap_id}));
             return Err(LlError::new(ErrorCode::ShareStartTimeout));
