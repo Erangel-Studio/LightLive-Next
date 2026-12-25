@@ -460,6 +460,18 @@ async fn join_room_locked(
                 SignalingEvent::StateSync { snapshot, reason } => {
                     let snapshot = *snapshot;
                     let previous = rt_bg.ui_snapshot();
+                    if reason == "peer_resumed" {
+                        // This protocol revision does not identify which member resumed.
+                        crate::v3::reset(&rt_bg);
+                    } else if reason == "peer_left" {
+                        if let Some(old) = &previous.coord {
+                            for p in &old.peers {
+                                if !snapshot.peers.iter().any(|q| q.peer_id == p.peer_id) {
+                                    crate::v3::departed(&rt_bg, &p.peer_id);
+                                }
+                            }
+                        }
+                    }
                     if previous.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active
                         && c.share.sharer_peer_id == previous.self_peer_id)
                         && (snapshot.share.status != ShareCoordStatus::Active || snapshot.share.sharer_peer_id != previous.self_peer_id) {
@@ -473,6 +485,7 @@ async fn join_room_locked(
                     rt_bg.emit_current_snapshot();
                 }
                 SignalingEvent::Disconnected { .. } => {
+                    crate::v3::reset(&rt_bg);
                     rt_bg.record_event("warn", "signaling.disconnected", None);
                     let _operation = tokio::select! {
                         biased;
@@ -2688,34 +2701,12 @@ pub fn gamepad_revoke_slot(
 }
 
 #[tauri::command]
-pub fn tools_set_file_transfer_enabled(
-    runtime: State<'_, Arc<AppRuntime>>,
-    peer_id: String,
-    enabled: bool,
-) -> Result<bool, LlError> {
-    if runtime.real_media.is_some() && enabled { return Err(LlError::with_detail(ErrorCode::InvalidState, "文件互传尚未通过真实验收")); }
-    let mut ft = runtime
-        .file_transfer
-        .lock()
-        .map_err(|_| LlError::new(ErrorCode::Internal))?;
-    let _ = ft.set_local_enabled(&peer_id, enabled);
-    Ok(ft.is_mutually_enabled(&peer_id))
-}
-
-#[tauri::command]
-pub fn tools_ping_disconnect(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
-    let mut pp = runtime
-        .ping_probe
-        .lock()
-        .map_err(|_| LlError::new(ErrorCode::Internal))?;
-    let _ = pp.disconnect();
-    Ok(())
-}
-
-#[tauri::command]
 pub fn crash_list_reports(
+    window: tauri::WebviewWindow,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<Vec<CrashSummaryDto>, LlError> {
+    crate::v3::require_main(&window)?;
+    let _guard = runtime.crash_io.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
     Ok(runtime
         .crash_store
         .list_reports()?
@@ -2725,7 +2716,9 @@ pub fn crash_list_reports(
 }
 
 #[tauri::command]
-pub fn crash_clear_reports(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
+pub fn crash_clear_reports(window: tauri::WebviewWindow, runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
+    crate::v3::require_main(&window)?;
+    let _guard = runtime.crash_io.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
     runtime.crash_store.clear_all()
 }
 

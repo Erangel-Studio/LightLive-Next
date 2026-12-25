@@ -29,8 +29,8 @@ use ll_input::{
     MockInputInjector,
 };
 use ll_media::{
-    FileTransferSession, InboundMediaEvent, MediaEngine, MediaEngineConfig, OutboundSignal,
-    PingProbeSession, SignalingHandle, DEFAULT_SIGNALING_BASE_URL,
+    InboundMediaEvent, MediaEngine, MediaEngineConfig, OutboundSignal,
+    SignalingHandle, DEFAULT_SIGNALING_BASE_URL,
 };
 use ll_room::{export_sanitized_json, GuardAction, RoomSession, SensitiveSecrets};
 use ll_updater::{CrashReportStore, R2Updater, R2UpdaterConfig, DEFAULT_R2_PUBLIC_BASE_URL};
@@ -412,9 +412,9 @@ pub struct AppRuntime {
     // Wave 3 subsystems
     pub gamepad_slots: Mutex<GamepadSlotManager>,
     pub gamepad_watchdog: Mutex<GamepadWatchdog>,
-    pub file_transfer: Mutex<FileTransferSession>,
-    pub ping_probe: Mutex<PingProbeSession>,
+    pub v3: Mutex<crate::v3::Session>,
     pub crash_store: CrashReportStore,
+    pub crash_io: Mutex<()>,
 }
 
 impl AppRuntime {
@@ -543,6 +543,7 @@ impl AppRuntime {
             app_version,
             session: RwLock::new(RoomSession::new()),
             settings: RwLock::new(settings),
+            crash_io: Mutex::new(()),
             crash_store: CrashReportStore::new(
                 settings_path
                     .parent()
@@ -587,8 +588,7 @@ impl AppRuntime {
             key_reveal_generation: AtomicU64::new(0),
             gamepad_slots: Mutex::new(GamepadSlotManager::new()),
             gamepad_watchdog: Mutex::new(GamepadWatchdog::new()),
-            file_transfer: Mutex::new(FileTransferSession::new().with_non_image_only_inbound(true)),
-            ping_probe: Mutex::new(PingProbeSession::new()),
+            v3: Mutex::new(crate::v3::Session::default()),
         }
     }
 
@@ -911,7 +911,12 @@ impl AppRuntime {
                         eprintln!("[LightLive] WebRTC peer={peer_id} state={state}");
                         rt.record_event("info", &format!("rtc.{peer_id}.{state}"), None);
                     }
-                    InboundMediaEvent::FileChunk { .. } | InboundMediaEvent::DataChannelOpen { .. } => {}
+                    InboundMediaEvent::FileChunk { peer_id, bytes } => {
+                        if crate::v3::receive(&rt, &peer_id, &bytes).await.is_err() {
+                            rt.record_event("warn", "v3.invalid_or_unconsented_frame", None);
+                        }
+                    }
+                    InboundMediaEvent::DataChannelOpen { .. } => {}
                 }
             }
         });
@@ -1187,12 +1192,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
         if let Ok(mut gp) = self.gamepad_slots.lock() {
             gp.release_all();
         }
-        if let Ok(mut ft) = self.file_transfer.lock() {
-            *ft = FileTransferSession::new().with_non_image_only_inbound(true);
-        }
-        if let Ok(mut pp) = self.ping_probe.lock() {
-            let _ = pp.disconnect();
-        }
+        crate::v3::reset(self);
     }
 }
 
