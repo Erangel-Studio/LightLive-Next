@@ -1520,47 +1520,37 @@ pub async fn share_switch_source(
 }
 
 pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
-    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    // User intent to stop is immediate even while source change owns room_op.
+    // Cut transmission and fence all ACK/prepare continuations before waiting.
+    let stop=runtime.begin_user_share_stop()?;
+    let _operation=runtime.room_op.lock().await;
+    if !stop.is_current() { return Err(LlError::new(ErrorCode::InvalidState)); }
     runtime.stop_local_share().await;
+    if !stop.is_current() { return Err(LlError::new(ErrorCode::InvalidState)); }
 
-    let share_epoch = runtime
-        .session
-        .read()
-        .ok()
-        .and_then(|s| s.coord.as_ref().map(|c| c.share.share_epoch))
-        .unwrap_or(0);
-    if runtime.has_live_signaling() {
-        runtime.send_signaling_checked(
-            "share_stop",
-            json!({ "shareEpoch": share_epoch, "reason": "user" }),
-        )?;
-    }
-
-    let snap = {
-        let mut sess = runtime
-            .session
-            .write()
-            .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::StopShare)?;
-        if !runtime.has_live_signaling() {
-            if let Some(mut coord) = sess.coord.clone() {
-                coord.state_epoch = coord.state_epoch.saturating_add(1);
-                coord.control = ControlCoordState {
-                    control_epoch: coord.control.control_epoch.saturating_add(1),
+    let snap={
+        let mut sess=runtime.session.write().map_err(|_|LlError::new(ErrorCode::Internal))?;
+        let local_epoch=sess.coord.as_ref().filter(|c|c.share.status==ShareCoordStatus::Active
+            && sess.self_peer_id.is_some() && c.share.sharer_peer_id==sess.self_peer_id)
+            .map(|c|c.share.share_epoch);
+        if let Some(share_epoch)=local_epoch {
+            crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::StopShare)?;
+            if runtime.has_live_signaling() {
+                runtime.send_signaling_checked("share_stop",json!({"shareEpoch":share_epoch,"reason":"user"}))?;
+            } else if let Some(mut coord)=sess.coord.clone() {
+                coord.state_epoch=coord.state_epoch.saturating_add(1);
+                coord.control=ControlCoordState {
+                    control_epoch:coord.control.control_epoch.saturating_add(1),
                     ..ControlCoordState::default()
                 };
-                coord.share = ShareCoordState {
-                    share_epoch: coord.share.share_epoch,
-                    ..ShareCoordState::default()
-                };
+                coord.share=ShareCoordState {share_epoch,..ShareCoordState::default()};
                 sess.apply_coord_snapshot(coord);
             }
         }
         sess.ui_snapshot()
     };
-
     runtime.refresh_wake_lock();
-    runtime.record_event("info", "share.stopped", None);
+    runtime.record_event("info","share.stopped",None);
     Ok(snap)
 }
 
@@ -3001,6 +2991,37 @@ mod tests {
         assert_eq!(rt.ui_snapshot().coord.unwrap().share.share_epoch,3);
         drop(op);
         rt.shutdown_all().await;
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn user_stop_cuts_pending_share_before_waiting_for_room_operation() {
+        let (rt,dir)=test_runtime("pending-share-stop");
+        rt.begin_room_operation();
+        room_join_impl(&rt,"TEAM-ABC".into(),Some("Alice".into())).await.unwrap();
+        share_start_impl(&rt,QualityPresetId::Office1080p30,ShareSourceKind::Display,"display-1".into(),false,None).await.unwrap();
+        let initial=rt.ui_snapshot().coord.unwrap();
+        let room=*rt.room_generation.borrow();
+        let op=rt.room_op.lock().await;
+        let token=rt.begin_share_transition().unwrap();
+        let mut stop=std::pin::pin!(share_stop_impl(&rt));
+        tokio::select! {
+            biased;
+            _=&mut stop => panic!("cleanup must wait for pending source operation"),
+            _=tokio::task::yield_now()=>{},
+        }
+        assert!(!rt.share_transition_current(token));
+        assert!(rt.begin_share_transition().is_err());
+        assert_eq!(*rt.room_generation.borrow(),room);
+        assert_eq!(rt.ui_snapshot().coord.unwrap().share.share_epoch,initial.share.share_epoch);
+        assert!(!rt.open_share_if_current(token,initial.share.share_epoch,initial.state_epoch,ShareSourceKind::Display,"display-1",
+            initial.share.display_width,initial.share.display_height,false));
+        drop(op);
+        let stopped=stop.await.unwrap();
+        assert_eq!(stopped.coord.unwrap().share.status,ShareCoordStatus::Idle);
+        assert_eq!(stopped.phase,RoomPhase::Active);
+        assert_eq!(*rt.room_generation.borrow(),room);
+        assert!(rt.begin_share_transition().is_ok());
         let _=std::fs::remove_dir_all(dir);
     }
 

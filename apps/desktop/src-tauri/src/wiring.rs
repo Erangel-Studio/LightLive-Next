@@ -407,7 +407,7 @@ pub struct AppRuntime {
     pub signaling: RwLock<Option<Arc<SignalingHandle>>>,
     pub room_op: AsyncMutex<()>,
     // Serializes native sender authorization and room/capture cancellation.
-    local_sender_gate: Mutex<(u64, bool)>,
+    local_sender_gate: Mutex<(u64, bool, usize)>,
     pub room_generation: tokio::sync::watch::Sender<u64>,
     pub room_reset: tokio::sync::Notify,
     pub app_handle: RwLock<Option<AppHandle>>,
@@ -442,6 +442,24 @@ pub struct AppRuntime {
     pub v3_picker: tokio::sync::Semaphore,
     pub crash_store: CrashReportStore,
     pub crash_io: Mutex<()>,
+}
+
+/// Retains the share-only stop barrier while waiting for serialized cleanup.
+/// A cancelled/finished stop cannot clear another room's barrier.
+pub struct UserShareStop<'a> {
+    runtime: &'a AppRuntime,
+    room_generation: u64,
+}
+impl UserShareStop<'_> {
+    pub fn is_current(&self) -> bool {
+        *self.runtime.room_generation.borrow() == self.room_generation
+    }
+}
+impl Drop for UserShareStop<'_> {
+    fn drop(&mut self) {
+        let mut gate=self.runtime.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
+        if self.is_current() { gate.2=gate.2.saturating_sub(1); }
+    }
 }
 
 impl AppRuntime {
@@ -598,7 +616,7 @@ impl AppRuntime {
             signaling_base_url: None,
             signaling: RwLock::new(None),
             room_op: AsyncMutex::new(()),
-            local_sender_gate: Mutex::new((0, false)),
+            local_sender_gate: Mutex::new((0, false, 0)),
             room_generation: tokio::sync::watch::channel(0).0,
             room_reset: tokio::sync::Notify::new(),
             app_handle: RwLock::new(None),
@@ -774,6 +792,7 @@ impl AppRuntime {
     pub fn begin_room_operation(&self) -> u64 {
         let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
         gate.1 = false;
+        gate.2 = 0;
         gate.0 = gate.0.wrapping_add(1);
         let mut generation = 0;
         self.room_generation.send_modify(|g| { *g = g.wrapping_add(1); generation = *g; });
@@ -1090,9 +1109,21 @@ impl AppRuntime {
         }
     }
 
+    pub fn begin_user_share_stop(&self) -> Result<UserShareStop<'_>,LlError> {
+        let mut gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
+        if gate.1 || !self.session.read().is_ok_and(|s|s.phase==RoomPhase::Active) {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        let room_generation=*self.room_generation.borrow();
+        gate.2=gate.2.saturating_add(1);
+        gate.0=gate.0.wrapping_add(1);
+        self.close_local_sender_locked();
+        Ok(UserShareStop{runtime:self,room_generation})
+    }
+
     pub fn begin_share_transition(&self) -> Result<(u64,u64), LlError> {
         let mut gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
-        if gate.1 || !self.session.read().is_ok_and(|s|s.phase==RoomPhase::Active) { return Err(LlError::new(ErrorCode::InvalidState)); }
+        if gate.1 || gate.2!=0 || !self.session.read().is_ok_and(|s|s.phase==RoomPhase::Active) { return Err(LlError::new(ErrorCode::InvalidState)); }
         gate.0=gate.0.wrapping_add(1);
         self.close_local_sender_locked();
         Ok((*self.room_generation.borrow(),gate.0))
@@ -1100,13 +1131,13 @@ impl AppRuntime {
 
     pub fn reset_share_pipeline(&self, token:(u64,u64)) -> Result<(),LlError> {
         let gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
-        if gate.1 || gate.0!=token.1 || *self.room_generation.borrow()!=token.0 {return Err(LlError::new(ErrorCode::InvalidState));}
+        if gate.1 || gate.2!=0 || gate.0!=token.1 || *self.room_generation.borrow()!=token.0 {return Err(LlError::new(ErrorCode::InvalidState));}
         self.close_local_sender_locked();
         Ok(())
     }
 
     pub fn share_transition_current(&self, token:(u64,u64)) -> bool {
-        self.local_sender_gate.lock().is_ok_and(|gate| !gate.1 && gate.0==token.1 && *self.room_generation.borrow()==token.0)
+        self.local_sender_gate.lock().is_ok_and(|gate| !gate.1 && gate.2==0 && gate.0==token.1 && *self.room_generation.borrow()==token.0)
     }
 
     // Only this function may open the sender. Cancellation and exact authority
@@ -1114,7 +1145,7 @@ impl AppRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn open_share_if_current(&self, token:(u64,u64), epoch:u32, min_state_epoch:u32, kind:ShareSourceKind, source_id:&str, width:u32, height:u32, with_audio:bool) -> bool {
         let Ok(gate)=self.local_sender_gate.lock() else{return false;};
-        if gate.1 || gate.0!=token.1 || *self.room_generation.borrow()!=token.0 {return false;}
+        if gate.1 || gate.2!=0 || gate.0!=token.1 || *self.room_generation.borrow()!=token.0 {return false;}
         let Ok(session)=self.session.read() else{return false;};
         let Some(coord)=session.coord.as_ref() else{return false;};
         if session.phase!=RoomPhase::Active || coord.state_epoch<min_state_epoch || coord.share.share_epoch!=epoch
