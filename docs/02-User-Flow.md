@@ -176,25 +176,25 @@ flowchart TD
     StartRes -->|失败或超时 [V2]| StartFail["清理状态留在 L1，中文提示原因，提供手动切换备选共享按钮"]
     StartRes -->|成功| SharingStage["进入 L2：主舞台 16:9 画面 + 侧栏成员 + 防休眠 + 自适应画质"]
 
-    CheckActive -->|有人共享| ClickTakeover["点击「请求接手」"]
+    CheckActive -->|有人共享| ClickTakeover["点击「换我共享屏幕」"]
     ClickTakeover --> NotifySharer["通知当前分享者（若在画面全屏则自动退出）"]
     NotifySharer --> SharerDecide{"当前分享者倒计时内决策"}
-    SharerDecide -->|拒绝或超时| KeepOld["提示已拒绝/超时，保留原画面不中断"]
-    SharerDecide -->|同意接手| SysPicker2["申请人选屏/选窗并预览"]
+    SharerDecide -->|继续我来共享或超时| KeepOld["提示未切换/超时，保留原画面不中断"]
+    SharerDecide -->|同意换他共享| SysPicker2["申请人选屏/选窗并预览"]
     SysPicker2 --> Confirm2{"申请人是否确认？"}
     Confirm2 -->|取消| KeepOld
     Confirm2 -->|确认| RevokeOldL3["若原共享存在远程控制，先撤销控制并释键"]
     RevokeOldL3 --> StartPipeline
 
     SharingStage --> ShareEvent{"共享期间操作与事件"}
-    ShareEvent -->|切换共享来源（换源）| SwitchSource["重选屏幕/窗口（若当前在 L3 先自动撤销控制）；取消则保留原画面"]
-    ShareEvent -->|全屏切换| FullMode["房间全屏 / 画面全屏（F 切换，Esc 退出）"]
+    ShareEvent -->|切换共享内容（切换画面）| SwitchSource["重选屏幕/窗口（若当前在 L3 先自动撤销控制）；取消则保留原画面"]
+    ShareEvent -->|进入画面沉浸全屏（F）| FullMode["等比铺满当前显示器（不占副屏）；支持滑出聊天抽屉、快捷画面声、L3b 顶边热区防遮挡"]
     ShareEvent -->|查看画质详情| QualityInfo["查看画面方式、分辨率/FPS/码率/RTT/丢包/直连或中继"]
     ShareEvent -->|多观看者画质隔离 [V2]| MultiViewer["各观看者独立选档，单路弱网降级不拖累他人"]
     ShareEvent -->|创建者离开（非分享者）| SeamlessTransfer["剩余成员无感续用共享与协调权"]
-    ShareEvent -->|分享者点击停止共享| StopToL1["关闭画面与共享声，平滑回退语音态（L1）"]
-    ShareEvent -->|共享源窗口关闭| SourceLost["提示重新选源或停止共享退回 L1（不退房）"]
-    ShareEvent -->|分享者断网 / 离房 / 锁屏| AutoStopL1["自动结束共享释放位置，其余成员回退 L1"]
+    ShareEvent -->|分享者点击停止共享| StopToL1["关闭画面与共享声（观看端若在全屏自动退出），平滑回退语音态（L1）"]
+    ShareEvent -->|共享源窗口关闭| SourceLost["提示切换画面或停止共享退回 L1（不退房）"]
+    ShareEvent -->|分享者断网 / 离房 / 锁屏| AutoStopL1["自动结束共享释放位置（观看端自动退全屏），其余成员回退 L1"]
 ```
 
 ---
@@ -234,19 +234,19 @@ flowchart TD
     PreviewCheck -->|否| PickAnyScreen["选屏/选窗预览确认后开启共享"] --> HotkeyCheck
     PreviewCheck -->|是| HotkeyCheck
 
-    ScopeKind -->|含键鼠| MonitorCheck{"当前是否已确认单显示器整屏？"}
-    MonitorCheck -->|否（L1 直达或当前仅享窗口）| PickMonitor["引导选择并预览完整单显示器整屏"]
-    PickMonitor --> MonitorOk{"是否为已确认单屏整屏？"}
+    ScopeKind -->|含键鼠| MonitorCheck{"当前是否已选定并确认 1 块完整显示器？"}
+    MonitorCheck -->|否（L1 直达或当前仅享窗口）| PickMonitor["选定 1 块完整显示器（支持双屏锁定单屏边界）并完成预览"]
+    PickMonitor --> MonitorOk{"是否已确认完整显示器边界？"}
     MonitorOk -->|取消| CancelKeep["取消本次授权，保持原状态（不中断原共享）"]
-    MonitorOk -->|非整屏或多屏不确定| DowngradeL2["禁止键鼠输入，降级保留 L2 仅观看并提示原因"]
-    MonitorOk -->|确认单屏整屏| HotkeyCheck{"系统全局急停热键注册是否成功？"}
+    MonitorOk -->|仅选应用窗口（非完整显示器）| DowngradeL2["禁止键鼠输入，降级保留 L2 仅观看并提示原因"]
+    MonitorOk -->|确认完整显示器| HotkeyCheck{"系统全局急停热键注册是否成功？"}
     MonitorCheck -->|是| HotkeyCheck
 
     HotkeyCheck -->|失败（热键冲突）| FailClosed["失败关闭：拒绝开放输入，保留 L2 仅观看并提示"]
     HotkeyCheck -->|成功| PreemptCheck{"含键鼠且已有其他键鼠控制者？"}
 
     PreemptCheck -->|是| PreemptOld["自动收回原控制者键鼠并通知其退回观看态"] --> L3Standby
-    PreemptCheck -->|否（手柄独立分配槽位 1-4 [V3]）| L3Standby["L3a 已授权·待聚焦（显示被控端常驻控制栏，保持在线心跳，暂不发输入）"]
+    PreemptCheck -->|否（手柄独立分配槽位 1-4 [V3]）| L3Standby["L3a 已授权·待聚焦（主窗与后台置顶迷你条就绪，暂不发输入）"]
 
     L3Standby -->|控制方主动点击画面聚焦| L3Active["L3b 正在控制（按键与粘贴透传被控端，屏蔽本机 M/F，保留 Esc 逃生）"]
     L3Standby -->|控制方点击「放弃控制权」| BackL2
@@ -351,7 +351,7 @@ flowchart TD
 ### 8.2 全局 `Esc` 与快捷键优先级约定
 1. **处于 L3b 远控聚焦态时**：常规字符、功能键与粘贴（含 `M`、`F`、`Ctrl+V`）透传给被控端，屏蔽轻播本机单键快捷键。
 2. **`Esc` 按键逐级响应顺序**（永远优先关闭最上层浮层）：
-   - 第 1 优先级：关闭最顶层弹窗（图片大图预览 / 帮助更新弹窗 / 确认框）；
-   - 第 2 优先级：退出相对鼠标锁定或释放远控画面聚焦（L3b → L3a）；
-   - 第 3 优先级：退出画面全屏或房间全屏；
-   - 第 4 优先级：收起已展开的侧边浮层面板（音频/工具面板）。
+   - 第 1 优先级：关闭最顶层浮层（图片大图预览 / 迷你指标浮层 / 全屏右侧滑出式聊天抽屉 / 确认弹窗）；
+   - 第 2 优先级：退出游戏视角锁鼠标（相对鼠标）并释放远控画面聚焦（L3b → L3a，**全屏态下留在全屏不闪退**）；
+   - 第 3 优先级：退出画面沉浸全屏，回到标准桌面工作台；
+   - 第 4 优先级：关闭气泡菜单（成员音量气泡 / 画质分体菜单）。
