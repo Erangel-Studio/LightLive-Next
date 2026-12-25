@@ -690,14 +690,34 @@ impl PeerSession {
 
     /// Removes the attached screen video track if present.
     pub fn detach_video_track(&mut self) -> Result<(), LlError> {
-        let taken = self
+        let sender = self
             .video_sender
             .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some(sender) = taken {
+            .map_err(|_| LlError::new(ErrorCode::Internal))?
+            .clone();
+        if let Some(sender) = sender {
+            // Clear track before removing sender so an error is fail-closed. Keep the
+            // sender handle on error to permit explicit retry/cleanup.
+            sender.set_track(None).map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("clear video track: {e}"))
+            })?;
             self.pc.remove_track(sender).map_err(|e| {
                 LlError::with_detail(ErrorCode::Internal, format!("remove video track: {e}"))
+            })?;
+            if let Ok(mut g) = self.video_sender.lock() {
+                *g = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn rollback_local_offer(&mut self) -> Result<(), LlError> {
+        if self.pc.signaling_state() == SignalingState::HaveLocalOffer {
+            let rollback = SessionDescription::parse("", SdpType::Rollback).map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("parse rollback: {e}"))
+            })?;
+            self.pc.set_local_description(rollback).await.map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("rollback local offer: {e}"))
             })?;
         }
         Ok(())
@@ -861,6 +881,9 @@ impl PeerSession {
         auth: Option<&RoomMediaAuth>,
     ) -> Result<Option<OutboundSignal>, LlError> {
         // Hard security gate: verify DTLS fingerprint HMAC BEFORE touching libwebrtc.
+        if from_peer_id != self.peer_id || media_epoch == 0 {
+            return Err(LlError::new(ErrorCode::PeerDtlsAuthFail));
+        }
         {
             let auth_ctx = auth.ok_or_else(|| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
             let proof = dtls_proof.ok_or_else(|| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
@@ -1124,116 +1147,132 @@ impl PeerSession {
     }
 
     /// Collects WebRTC stats for this peer and maps them into `MediaStatsSummary`.
-    pub async fn collect_stats(&self, preset: QualityPresetId) -> Option<MediaStatsSummary> {
-        let stats = self.pc.get_stats().await.ok()?;
-        let mut local_cands: HashMap<String, Option<IceCandidateType>> = HashMap::new();
-        let mut remote_cands: HashMap<String, Option<IceCandidateType>> = HashMap::new();
+    pub fn collect_stats(
+        &self,
+        preset: QualityPresetId,
+    ) -> impl std::future::Future<Output = Option<MediaStatsSummary>> + Send + 'static {
+        // Snapshot owned handles/settings, so the engine can drop its global map lock
+        // before waiting for a native asynchronous stats callback.
+        let pc = self.pc.clone();
+        let allocation = self.last_allocation();
+        let viewer_preset = self.viewer_max_preset();
+        async move {
+            let stats = tokio::time::timeout(Duration::from_secs(2), pc.get_stats())
+                .await
+                .ok()?
+                .ok()?;
+            let mut local_cands: HashMap<String, Option<IceCandidateType>> = HashMap::new();
+            let mut remote_cands: HashMap<String, Option<IceCandidateType>> = HashMap::new();
 
-        for st in &stats {
-            match st {
-                RtcStats::LocalCandidate(lc) => {
-                    local_cands.insert(lc.rtc.id.clone(), lc.local_candidate.candidate_type);
+            for st in &stats {
+                match st {
+                    RtcStats::LocalCandidate(lc) => {
+                        local_cands.insert(lc.rtc.id.clone(), lc.local_candidate.candidate_type);
+                    }
+                    RtcStats::RemoteCandidate(rc) => {
+                        remote_cands.insert(rc.rtc.id.clone(), rc.remote_candidate.candidate_type);
+                    }
+                    _ => {}
                 }
-                RtcStats::RemoteCandidate(rc) => {
-                    remote_cands.insert(rc.rtc.id.clone(), rc.remote_candidate.candidate_type);
-                }
-                _ => {}
             }
-        }
 
-        let mut connection_type = "direct".to_owned();
-        let mut rtt_ms = 0u32;
-        let mut width = 0u32;
-        let mut height = 0u32;
-        let mut fps = 0u32;
-        let mut bitrate_kbps = 0u32;
-        let mut loss_pct = 0.0f32;
-        let mut limited = false;
+            let mut connection_type = "direct".to_owned();
+            let mut rtt_ms = 0u32;
+            let mut width = 0u32;
+            let mut height = 0u32;
+            let mut fps = 0u32;
+            let mut bitrate_kbps = 0u32;
+            let mut loss_pct = 0.0f32;
+            let mut limited = false;
 
-        for st in &stats {
-            match st {
-                RtcStats::CandidatePair(cp)
-                    if cp.candidate_pair.nominated
-                        || cp.candidate_pair.state == Some(IceCandidatePairState::Succeeded) =>
-                {
-                    let local_is_relay = local_cands
-                        .get(&cp.candidate_pair.local_candidate_id)
-                        .copied()
-                        .flatten()
-                        == Some(IceCandidateType::Relay);
-                    let remote_is_relay = remote_cands
-                        .get(&cp.candidate_pair.remote_candidate_id)
-                        .copied()
-                        .flatten()
-                        == Some(IceCandidateType::Relay);
-                    if local_is_relay || remote_is_relay {
-                        connection_type = "relay".to_owned();
+            for st in &stats {
+                match st {
+                    RtcStats::CandidatePair(cp)
+                        if cp.candidate_pair.nominated
+                            || cp.candidate_pair.state
+                                == Some(IceCandidatePairState::Succeeded) =>
+                    {
+                        let local_is_relay = local_cands
+                            .get(&cp.candidate_pair.local_candidate_id)
+                            .copied()
+                            .flatten()
+                            == Some(IceCandidateType::Relay);
+                        let remote_is_relay = remote_cands
+                            .get(&cp.candidate_pair.remote_candidate_id)
+                            .copied()
+                            .flatten()
+                            == Some(IceCandidateType::Relay);
+                        if local_is_relay || remote_is_relay {
+                            connection_type = "relay".to_owned();
+                        }
+                        if cp.candidate_pair.current_round_trip_time > 0.0 {
+                            rtt_ms =
+                                (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32;
+                        }
                     }
-                    if cp.candidate_pair.current_round_trip_time > 0.0 {
-                        rtt_ms =
-                            (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32;
+                    RtcStats::OutboundRtp(ob) if ob.stream.kind == "video" => {
+                        if ob.outbound.frame_width > 0 {
+                            width = ob.outbound.frame_width;
+                            height = ob.outbound.frame_height;
+                        }
+                        if ob.outbound.frames_per_second > 0.0 {
+                            fps = ob.outbound.frames_per_second.round() as u32;
+                        }
+                        if ob.outbound.target_bitrate > 0.0 {
+                            bitrate_kbps = (ob.outbound.target_bitrate / 1000.0).round() as u32;
+                        }
+                        if ob.outbound.quality_limitation_reason != QualityLimitationReason::None {
+                            limited = true;
+                        }
                     }
+                    RtcStats::InboundRtp(ib) if ib.stream.kind == "video" => {
+                        if width == 0 && ib.inbound.frame_width > 0 {
+                            width = ib.inbound.frame_width;
+                            height = ib.inbound.frame_height;
+                        }
+                        if fps == 0 && ib.inbound.frames_per_second > 0.0 {
+                            fps = ib.inbound.frames_per_second.round() as u32;
+                        }
+                        let total =
+                            ib.received.packets_received as i64 + ib.received.packets_lost.max(0);
+                        if total > 0 {
+                            loss_pct =
+                                (ib.received.packets_lost.max(0) as f32 / total as f32) * 100.0;
+                        }
+                    }
+                    RtcStats::RemoteInboundRtp(rib) if rib.stream.kind == "video" => {
+                        if rtt_ms == 0 && rib.remote_inbound.round_trip_time > 0.0 {
+                            rtt_ms = (rib.remote_inbound.round_trip_time * 1000.0).round() as u32;
+                        }
+                        if rib.remote_inbound.fraction_lost > 0.0 {
+                            loss_pct =
+                                loss_pct.max((rib.remote_inbound.fraction_lost * 100.0) as f32);
+                        }
+                    }
+                    _ => {}
                 }
-                RtcStats::OutboundRtp(ob) if ob.stream.kind == "video" => {
-                    if ob.outbound.frame_width > 0 {
-                        width = ob.outbound.frame_width;
-                        height = ob.outbound.frame_height;
-                    }
-                    if ob.outbound.frames_per_second > 0.0 {
-                        fps = ob.outbound.frames_per_second.round() as u32;
-                    }
-                    if ob.outbound.target_bitrate > 0.0 {
-                        bitrate_kbps = (ob.outbound.target_bitrate / 1000.0).round() as u32;
-                    }
-                    if ob.outbound.quality_limitation_reason != QualityLimitationReason::None {
-                        limited = true;
-                    }
-                }
-                RtcStats::InboundRtp(ib) if ib.stream.kind == "video" => {
-                    if width == 0 && ib.inbound.frame_width > 0 {
-                        width = ib.inbound.frame_width;
-                        height = ib.inbound.frame_height;
-                    }
-                    if fps == 0 && ib.inbound.frames_per_second > 0.0 {
-                        fps = ib.inbound.frames_per_second.round() as u32;
-                    }
-                    let total =
-                        ib.received.packets_received as i64 + ib.received.packets_lost.max(0);
-                    if total > 0 {
-                        loss_pct = (ib.received.packets_lost.max(0) as f32 / total as f32) * 100.0;
-                    }
-                }
-                RtcStats::RemoteInboundRtp(rib) if rib.stream.kind == "video" => {
-                    if rtt_ms == 0 && rib.remote_inbound.round_trip_time > 0.0 {
-                        rtt_ms = (rib.remote_inbound.round_trip_time * 1000.0).round() as u32;
-                    }
-                    if rib.remote_inbound.fraction_lost > 0.0 {
-                        loss_pct = loss_pct.max((rib.remote_inbound.fraction_lost * 100.0) as f32);
-                    }
-                }
-                _ => {}
             }
+
+            let quality_state = if limited || loss_pct >= 5.0 || rtt_ms >= 250 {
+                "degraded".to_owned()
+            } else if let Some(alloc) = allocation {
+                alloc.quality_state
+            } else {
+                "stable".to_owned()
+            };
+
+            Some(MediaStatsSummary {
+                preset: effective_viewer_preset(preset, viewer_preset),
+                connection_type,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                rtt_ms,
+                loss_pct,
+                quality_state,
+            })
         }
-
-        let quality_state = if limited || loss_pct >= 5.0 || rtt_ms >= 250 {
-            "degraded".to_owned()
-        } else if let Some(alloc) = self.last_allocation() {
-            alloc.quality_state
-        } else {
-            "stable".to_owned()
-        };
-
-        Some(MediaStatsSummary {
-            preset: effective_viewer_preset(preset, self.viewer_max_preset()),
-            connection_type,
-            width,
-            height,
-            fps,
-            bitrate_kbps,
-            rtt_ms,
-            loss_pct,
-            quality_state,
-        })
     }
 
     pub fn close(&self) {
