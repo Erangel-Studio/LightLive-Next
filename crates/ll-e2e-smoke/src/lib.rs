@@ -518,9 +518,17 @@ mod tests {
         let mut got_video = false;
         let mut got_audio = false;
         let mut frame_index = 0u64;
+        let mut submitted_video = 0usize;
+        let mut submitted_audio = 0usize;
+        let origin_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
         while tokio::time::Instant::now() < deadline && !(got_video && got_audio) {
-            assert!(engine_a.push_bgra_video_frame(width, height, &bgra, frame_index * 33_333));
-            assert!(engine_a.push_mic_audio_frame(&tone).await);
+            // libwebrtc may adapt/drop individual frames at its configured rate.
+            // Verify end-to-end output rather than requiring every call to be accepted.
+            submitted_video += usize::from(engine_a.push_bgra_video_frame(
+                width, height, &bgra, origin_us + (frame_index + 1) * 33_333,
+            ));
+            submitted_audio += usize::from(engine_a.push_mic_audio_frame(&tone).await);
             frame_index += 1;
             while let Ok(packet) = video_rx.try_recv() {
                 assert_eq!(packet.share_epoch, epoch1);
@@ -550,14 +558,11 @@ mod tests {
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
             }
         }
-        assert!(
-            got_video,
-            "authorized sender must deliver a genuine H264 keyframe"
-        );
-        assert!(
-            got_audio,
-            "receiver must hear nonzero decoded synthetic PCM"
-        );
+        if !(got_video && got_audio && submitted_video > 0 && submitted_audio > 0) {
+            engine_a.shutdown_all().await;
+            engine_b.shutdown_all().await;
+            panic!("real synthetic media failed: video={got_video} accepted={submitted_video}, audio={got_audio} accepted={submitted_audio}");
+        }
 
         sess_a.apply_coord_snapshot(snap_share);
         assert_eq!(
