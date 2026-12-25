@@ -1,0 +1,761 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>轻播 LightLive-Next · 高保真 UI 视觉定妆标杆（定稿）</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: transparent;
+    color: var(--foreground, #131c24);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif);
+    font-size: 13.5px; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .ns-wrap {
+    --ctrl-bg: var(--card, #ffffff);
+    --ctrl-subtle: var(--muted, #f2f5f7);
+    --ctrl-border: var(--border, #d7e0e6);
+    --ctrl-ink: var(--foreground, #131c24);
+    --ctrl-muted: var(--muted-foreground, #526474);
+    --ctrl-primary: var(--primary, #0b7a6f);
+    --ctrl-primary-fg: var(--primary-foreground, #ffffff);
+    --ctrl-radius: var(--radius, 12px);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+
+  .ns-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 10px 14px;
+    background: var(--ctrl-subtle); border: 1px solid var(--ctrl-border);
+    border-radius: var(--ctrl-radius);
+  }
+  .ns-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .ns-tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 8px;
+    border: 1px solid var(--ctrl-border); background: var(--ctrl-bg); color: var(--ctrl-ink);
+    font-size: 12px; font-weight: 500; cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .ns-tab:hover { background: var(--accent, #e1e9ee); color: var(--accent-foreground, #131c24); }
+  .ns-tab.is-on { background: var(--ctrl-primary); color: var(--ctrl-primary-fg); border-color: var(--ctrl-primary); }
+
+  /* =====================================================================
+     Official Verified Design Tokens (100% WCAG 2.2 AA >= 5.0:1)
+     Scoped on [data-ll-theme] so fullscreen overlay cleanly sets dark!
+     ===================================================================== */
+  [data-ll-theme="light"] {
+    --ll-bg-canvas: #f2f5f7;
+    --ll-bg-surface: #ffffff;
+    --ll-bg-subtle: #eaf0f3;
+    --ll-bg-hover: #e1e9ee;
+    --ll-bg-active: #d5e1e8;
+    --ll-bg-stage: #0b0f14;
+    --ll-bg-hud: rgba(13, 19, 26, 0.92);
+    --ll-bg-drawer: rgba(17, 24, 32, 0.95);
+    --ll-border: #d7e0e6;
+    --ll-border-strong: #b8c7d1;
+    --ll-border-subtle: #e5ecef;
+    --ll-ink: #131c24;
+    --ll-ink-secondary: #425464;
+    --ll-ink-muted: #526474;
+    --ll-accent: #0b7a6f;
+    --ll-accent-hover: #08635a;
+    --ll-accent-active: #064f48;
+    --ll-accent-fg: #ffffff;
+    --ll-accent-soft: #e3f4f1;
+    --ll-accent-soft-border: #9bd6cc;
+    --ll-accent-ink: #085c54;
+    --ll-control: #1d5fd6;
+    --ll-control-hover: #174eb4;
+    --ll-control-accent: #1d5fd6;
+    --ll-control-fg: #ffffff;
+    --ll-control-soft: #eaf1fe;
+    --ll-control-border: #a9c4f7;
+    --ll-control-ink: #16449b;
+    --ll-warn: #b45309;
+    --ll-warn-soft: #fef3c7;
+    --ll-warn-border: #f3cc73;
+    --ll-warn-ink: #7c3506;
+    --ll-stop-bg: #2c3b49;
+    --ll-stop-hover: #1e2a35;
+    --ll-stop-fg: #ffffff;
+    --ll-danger: #c82333;
+    --ll-danger-hover: #a71d2a;
+    --ll-danger-fg: #ffffff;
+    --ll-danger-soft: #fdecee;
+    --ll-danger-border: #f2b4bc;
+    --ll-danger-ink: #8f1622;
+    --ll-av-self-bg: #e3f4f1; --ll-av-self-ink: #085c54; --ll-av-self-bd: #9bd6cc;
+    --ll-av-b-bg: #e6effa; --ll-av-b-ink: #274c77; --ll-av-b-bd: #b8d0ee;
+    --ll-av-c-bg: #f9efe1; --ll-av-c-ink: #7a4b15; --ll-av-c-bd: #e7cda9;
+    --ll-focus-ring: #0b7a6f;
+    --ll-focus-halo: rgba(11, 122, 111, 0.22);
+    --ll-selection: rgba(11, 122, 111, 0.20);
+    --ll-scroll: rgba(82, 100, 116, 0.28);
+    --ll-shadow-hud: 0 12px 32px rgba(0, 0, 0, 0.42);
+    color-scheme: light;
+  }
+  [data-ll-theme="dark"] {
+    --ll-bg-canvas: #0e1319;
+    --ll-bg-surface: #151c24;
+    --ll-bg-subtle: #1c2530;
+    --ll-bg-hover: #24303e;
+    --ll-bg-active: #2c3a4a;
+    --ll-bg-stage: #080b0f;
+    --ll-bg-hud: rgba(13, 19, 26, 0.92);
+    --ll-bg-drawer: rgba(17, 24, 32, 0.96);
+    --ll-border: #273340;
+    --ll-border-strong: #374859;
+    --ll-border-subtle: #1f2a36;
+    --ll-ink: #eef3f7;
+    --ll-ink-secondary: #b5c4d1;
+    --ll-ink-muted: #8496a8;
+    --ll-accent: #1fb8a6;
+    --ll-accent-hover: #2fd1be;
+    --ll-accent-active: #159b8b;
+    --ll-accent-fg: #091513;
+    --ll-accent-soft: #123332;
+    --ll-accent-soft-border: #1e5753;
+    --ll-accent-ink: #8ff0e4;
+    --ll-control: #2563d8;
+    --ll-control-hover: #3373ea;
+    --ll-control-accent: #5c9bff;
+    --ll-control-fg: #ffffff;
+    --ll-control-soft: #162844;
+    --ll-control-border: #294c82;
+    --ll-control-ink: #bfd7ff;
+    --ll-warn: #b45309;
+    --ll-warn-soft: #3c2910;
+    --ll-warn-border: #6e4a1b;
+    --ll-warn-ink: #fde0ad;
+    --ll-stop-bg: #364758;
+    --ll-stop-hover: #44596e;
+    --ll-stop-fg: #f8fafc;
+    --ll-danger: #c92c3c;
+    --ll-danger-hover: #dc3a4a;
+    --ll-danger-fg: #ffffff;
+    --ll-danger-soft: #431820;
+    --ll-danger-border: #782735;
+    --ll-danger-ink: #ffc9cf;
+    --ll-av-self-bg: #123332; --ll-av-self-ink: #8ff0e4; --ll-av-self-bd: #1e5753;
+    --ll-av-b-bg: #1b2f4a; --ll-av-b-ink: #a8ccfa; --ll-av-b-bd: #2f517d;
+    --ll-av-c-bg: #3b2d1b; --ll-av-c-ink: #f2cb96; --ll-av-c-bd: #694e2c;
+    --ll-focus-ring: #2fd1be;
+    --ll-focus-halo: rgba(47, 209, 190, 0.25);
+    --ll-selection: rgba(47, 209, 190, 0.28);
+    --ll-scroll: rgba(148, 163, 184, 0.28);
+    --ll-shadow-hud: 0 12px 32px rgba(0, 0, 0, 0.48);
+    color-scheme: dark;
+  }
+
+  .ll-app {
+    --ll-ease: cubic-bezier(0.22, 1, 0.36, 1);
+    width: 100%; border-radius: 14px;
+    border: 1px solid var(--ll-border);
+    background: var(--ll-bg-canvas); color: var(--ll-ink);
+    overflow: hidden; position: relative;
+    transition: background 180ms var(--ll-ease), color 180ms var(--ll-ease), border-color 180ms var(--ll-ease);
+  }
+  .ll-app ::selection { background: var(--ll-selection); }
+  .ll-app * { scrollbar-width: thin; scrollbar-color: var(--ll-scroll) transparent; }
+  .ll-app :focus-visible { outline: 2px solid var(--ll-focus-ring); outline-offset: 2px; }
+  .ll-app svg.ic {
+    width: 15px; height: 15px; flex: none;
+    fill: none; stroke: currentColor; stroke-width: 1.75;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
+  .ll-app .tabular { font-variant-numeric: tabular-nums; }
+  .ll-app .mono { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; }
+
+  /* Buttons (Zero hardcoded colors, min hit >= 28px, real :active state) */
+  .ll-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 36px; min-width: 28px; padding: 0 12px; border-radius: 8px;
+    border: 1px solid var(--ll-border); background: var(--ll-bg-surface); color: var(--ll-ink);
+    font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    transition: background 140ms var(--ll-ease), border-color 140ms var(--ll-ease), transform 100ms ease;
+  }
+  .ll-btn:hover { background: var(--ll-bg-hover); }
+  .ll-btn:active { background: var(--ll-bg-active); transform: translateY(0.5px); }
+  .ll-btn.sm { height: 28px; padding: 0 9px; font-size: 12px; border-radius: 7px; }
+  .ll-btn.ghost { background: transparent; border-color: transparent; color: var(--ll-ink-secondary); }
+  .ll-btn.ghost:hover { background: var(--ll-bg-hover); color: var(--ll-ink); }
+  .ll-btn.primary { background: var(--ll-accent); border-color: var(--ll-accent); color: var(--ll-accent-fg); font-weight: 600; }
+  .ll-btn.primary:hover { background: var(--ll-accent-hover); border-color: var(--ll-accent-hover); }
+  .ll-btn.primary:active { background: var(--ll-accent-active); }
+  .ll-btn.ctrl { background: var(--ll-control); border-color: var(--ll-control); color: var(--ll-control-fg); font-weight: 600; }
+  .ll-btn.ctrl:hover { background: var(--ll-control-hover); border-color: var(--ll-control-hover); }
+  .ll-btn.stop { background: var(--ll-stop-bg); border-color: var(--ll-stop-bg); color: var(--ll-stop-fg); font-weight: 500; }
+  .ll-btn.stop:hover { background: var(--ll-stop-hover); }
+  .ll-btn.danger { background: var(--ll-danger); border-color: var(--ll-danger); color: var(--ll-danger-fg); font-weight: 600; }
+  .ll-btn.danger:hover { background: var(--ll-danger-hover); }
+  .ll-btn.soft-warn { background: var(--ll-warn-soft); border-color: var(--ll-warn-border); color: var(--ll-warn-ink); font-weight: 600; }
+
+  .ll-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 24px; padding: 0 9px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 500;
+    border: 1px solid var(--ll-border); background: var(--ll-bg-subtle); color: var(--ll-ink-secondary);
+  }
+  .ll-pill.ok { background: var(--ll-accent-soft); border-color: var(--ll-accent-soft-border); color: var(--ll-accent-ink); }
+  .ll-pill.ctrl { background: var(--ll-control-soft); border-color: var(--ll-control-border); color: var(--ll-control-ink); }
+  .ll-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ll-accent); }
+
+  .ll-chrome {
+    height: 36px; padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--ll-bg-surface); border-bottom: 1px solid var(--ll-border-subtle);
+    font-size: 12px; color: var(--ll-ink-muted);
+  }
+  .ll-lights { display: flex; gap: 7px; }
+  .ll-lights i { width: 10px; height: 10px; border-radius: 50%; display: block; background: var(--ll-border-strong); opacity: .7; }
+
+  /* Lobby */
+  .ll-lobby {
+    padding: 36px 28px;
+    background: radial-gradient(circle at 18% 12%, color-mix(in srgb, var(--ll-accent) 9%, transparent), transparent 46%), var(--ll-bg-canvas);
+  }
+  .ll-lobby-card {
+    max-width: 780px; margin: 0 auto;
+    background: var(--ll-bg-surface); border: 1px solid var(--ll-border);
+    border-radius: 16px; overflow: hidden;
+  }
+  .ll-lobby-head {
+    height: 56px; padding: 0 24px;
+    display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid var(--ll-border-subtle);
+  }
+  .ll-brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16px; letter-spacing: -.01em; }
+  .ll-mark {
+    width: 28px; height: 28px; border-radius: 8px;
+    background: var(--ll-accent); color: var(--ll-accent-fg);
+    display: grid; place-items: center;
+  }
+  .ll-lobby-body { padding: 28px 24px 26px; display: grid; grid-template-columns: 1.45fr 1fr; gap: 20px 24px; }
+  .ll-lobby-intro { grid-column: 1 / -1; }
+  .ll-lobby-intro h1 { margin: 0 0 6px; font-size: 24px; font-weight: 600; letter-spacing: -.02em; line-height: 1.3; }
+  .ll-lobby-intro p { margin: 0; color: var(--ll-ink-secondary); font-size: 13.5px; }
+  .ll-field-label { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; font-size: 13px; font-weight: 600; }
+  .ll-field-label small { font-weight: 400; color: var(--ll-ink-muted); font-size: 12px; }
+  .ll-input {
+    height: 44px; padding: 0 8px 0 13px; border-radius: 10px;
+    border: 1px solid var(--ll-border-strong); background: var(--ll-bg-surface);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .ll-input:focus-within { border-color: var(--ll-focus-ring); box-shadow: 0 0 0 3px var(--ll-focus-halo); }
+  .ll-input input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--ll-ink); font-size: 14px; }
+  .ll-lobby-foot {
+    padding: 13px 24px; background: var(--ll-bg-subtle); border-top: 1px solid var(--ll-border-subtle);
+    display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--ll-ink-muted);
+  }
+
+  /* Room */
+  .ll-room { display: flex; flex-direction: column; min-height: 550px; background: var(--ll-bg-canvas); }
+  .ll-topbar {
+    height: 52px; padding: 0 18px; background: var(--ll-bg-surface);
+    border-bottom: 1px solid var(--ll-border); display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .ll-keybox {
+    display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 4px 0 10px; border-radius: 8px;
+    background: var(--ll-bg-subtle); border: 1px solid var(--ll-border); font-size: 12px; color: var(--ll-ink-secondary);
+  }
+  .ll-control-bar {
+    padding: 9px 18px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--ll-control-soft); border-bottom: 1px solid var(--ll-control-border);
+    color: var(--ll-control-ink); font-size: 12.5px;
+  }
+  .ll-ws { flex: 1; padding: 16px 18px; display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; }
+  .ll-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .ll-side { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+
+  .ll-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; flex: 1; align-content: start; }
+  .ll-mcard {
+    padding: 24px 16px 18px; border-radius: 12px; background: var(--ll-bg-surface);
+    border: 1px solid var(--ll-border); display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center;
+  }
+  .ll-mcard.speaking { border-color: var(--ll-accent); box-shadow: 0 0 0 1px var(--ll-accent) inset; }
+  .ll-ava {
+    width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center;
+    font-weight: 600; font-size: 18px; border: 1.5px solid var(--ll-border);
+  }
+  .ll-ava.self { background: var(--ll-av-self-bg); color: var(--ll-av-self-ink); border-color: var(--ll-av-self-bd); }
+  .ll-ava.b { background: var(--ll-av-b-bg); color: var(--ll-av-b-ink); border-color: var(--ll-av-b-bd); }
+  .ll-ava.c { background: var(--ll-av-c-bg); color: var(--ll-av-c-ink); border-color: var(--ll-av-c-bd); }
+  .ll-ava.pickup { box-shadow: 0 0 0 2px var(--ll-accent), 0 0 0 6px var(--ll-focus-halo); }
+  .ll-ellipsis { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .ll-stage {
+    flex: 1; border-radius: 12px; border: 1px solid var(--ll-border);
+    background: var(--ll-bg-surface); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .ll-stage.controlling { border-color: var(--ll-control-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ll-control-accent) 22%, transparent); }
+  .ll-stage-head, .ll-stage-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .ll-stage-foot { font-size: 12px; color: var(--ll-ink-muted); }
+  .ll-video {
+    flex: 1; min-height: 315px; border-radius: 10px;
+    background: radial-gradient(ellipse at 50% 40%, #152230 0%, var(--ll-bg-stage) 75%);
+    color: #f1f5f9; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+  }
+  .ll-video-mock {
+    width: min(420px, 90%); border-radius: 10px; border: 1px solid #2b3a4a;
+    background: rgba(18, 27, 36, 0.92); padding: 14px 16px; text-align: left;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+  }
+  .ll-video-mock-bar { display: flex; justify-content: space-between; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid #263544; font-size: 11.5px; color: #9eb0c2; }
+  .ll-code-line { height: 7px; border-radius: 4px; background: #26384a; margin-bottom: 7px; }
+  .ll-code-line.teal { background: #1fb8a655; width: 62%; }
+  .ll-code-line.blue { background: #5c9bff55; width: 48%; }
+
+  .ll-side-roster {
+    border-radius: 12px; border: 1px solid var(--ll-border);
+    background: var(--ll-bg-surface); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .ll-side-row {
+    display: flex; align-items: center; gap: 9px; padding: 6px 8px; border-radius: 8px;
+    background: var(--ll-bg-subtle); border: 1px solid transparent;
+  }
+  .ll-side-row.speaking { border-color: var(--ll-accent); }
+  .ll-mini-ava { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-weight: 600; font-size: 11.5px; border: 1px solid var(--ll-border); flex: none; }
+  .ll-mini-ava.self { background: var(--ll-av-self-bg); color: var(--ll-av-self-ink); border-color: var(--ll-av-self-bd); }
+  .ll-mini-ava.b { background: var(--ll-av-b-bg); color: var(--ll-av-b-ink); border-color: var(--ll-av-b-bd); }
+  .ll-mini-ava.c { background: var(--ll-av-c-bg); color: var(--ll-av-c-ink); border-color: var(--ll-av-c-bd); }
+
+  /* Single Shared Chat Component (Works identically in Light Room, Dark Room, AND Dark Fullscreen Drawer!) */
+  .ll-chat {
+    flex: 1; border-radius: 12px; border: 1px solid var(--ll-border);
+    background: var(--ll-bg-surface); color: var(--ll-ink);
+    display: flex; flex-direction: column; overflow: hidden; min-height: 280px; max-height: 430px;
+  }
+  .ll-chat.in-drawer { border: 0; border-radius: 0; background: transparent; max-height: none; }
+  .ll-chat-head {
+    padding: 10px 14px; border-bottom: 1px solid var(--ll-border-subtle);
+    display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 13px;
+  }
+  .ll-chat-list { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .ll-bubble {
+    padding: 9px 11px; border-radius: 10px;
+    background: var(--ll-bg-subtle); border: 1px solid var(--ll-border-subtle);
+    font-size: 12.5px; overflow-wrap: anywhere; word-break: break-word;
+  }
+  .ll-bubble.self { background: var(--ll-accent-soft); border-color: var(--ll-accent-soft-border); }
+  .ll-bubble-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--ll-ink-muted); margin-bottom: 4px; }
+  .ll-bubble.self .ll-bubble-meta { color: var(--ll-accent-ink); }
+  .ll-bubble-img {
+    margin-top: 6px; max-height: 180px; border-radius: 7px; padding: 12px;
+    background: var(--ll-bg-surface); border: 1px solid var(--ll-border);
+    display: flex; align-items: center; gap: 10px; font-size: 12px;
+  }
+  .ll-chat-foot {
+    padding: 10px 12px; border-top: 1px solid var(--ll-border-subtle);
+    background: var(--ll-bg-subtle); display: flex; flex-direction: column; gap: 7px;
+  }
+  .ll-chat-box {
+    height: 38px; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--ll-border-strong); background: var(--ll-bg-surface);
+    color: var(--ll-ink-muted); font-size: 12px; display: flex; align-items: center;
+  }
+
+  .ll-dock {
+    height: 60px; padding: 0 18px; background: var(--ll-bg-surface); border-top: 1px solid var(--ll-border);
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px;
+  }
+  .ll-dock-l { display: flex; align-items: center; gap: 8px; }
+  .ll-dock-c { display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .ll-dock-r { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+  .ll-split { display: inline-flex; }
+  .ll-split .ll-btn:first-child { border-radius: 8px 0 0 8px; border-right: 1px solid rgba(255,255,255,.22); }
+  .ll-split .ll-btn:last-child { border-radius: 0 8px 8px 0; padding: 0 9px; }
+
+  /* Fullscreen Root: ALWAYS scoped with data-ll-theme="dark" (zero inline hacks!) */
+  .ll-fs {
+    min-height: 550px; background: var(--ll-bg-stage); color: var(--ll-ink);
+    position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center;
+    padding: 56px 28px 96px; overflow: hidden;
+  }
+  .ll-fs-top {
+    position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+    padding: 6px 14px; border-radius: 0 0 10px 10px;
+    background: var(--ll-bg-hud); border: 1px solid var(--ll-border); border-top: 0;
+    font-size: 12px; color: var(--ll-ink-secondary); display: flex; align-items: center; gap: 8px;
+  }
+  .ll-fs-speak {
+    position: absolute; top: 14px; right: 16px; padding: 5px 12px; border-radius: 999px;
+    background: var(--ll-accent-soft); border: 1px solid var(--ll-accent-soft-border); color: var(--ll-accent-ink);
+    font-size: 12px; display: inline-flex; align-items: center; gap: 6px; pointer-events: none;
+  }
+  .ll-fs-hud {
+    position: absolute; left: 20px; right: 20px; bottom: 18px; height: 54px; padding: 0 14px; border-radius: 13px;
+    background: var(--ll-bg-hud); border: 1px solid var(--ll-border);
+    backdrop-filter: blur(12px); box-shadow: var(--ll-shadow-hud);
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px;
+  }
+  .ll-fs-drawer {
+    position: absolute; top: 0; right: 0; bottom: 0; width: 320px;
+    background: var(--ll-bg-drawer); border-left: 1px solid var(--ll-border);
+    backdrop-filter: blur(14px); display: flex; flex-direction: column;
+  }
+
+  .ns-swatches { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 8px; }
+  .ns-sw {
+    display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+    border-radius: 9px; border: 1px solid var(--ctrl-border); background: var(--ctrl-bg); font-size: 11.5px;
+  }
+  .ns-sw-chip { width: 22px; height: 22px; border-radius: 6px; border: 1px solid rgba(128,128,128,.25); flex: none; }
+</style>
+</head>
+<body>
+<div class="ns-wrap">
+  <div class="ns-bar">
+    <div class="ns-group" id="nsViews">
+      <button class="ns-tab is-on" data-v="lobby">大厅页</button>
+      <button class="ns-tab" data-v="voice">语音 + 临时聊天</button>
+      <button class="ns-tab" data-v="share">共享屏幕（观看方）</button>
+      <button class="ns-tab" data-v="control">远程控制（被控方）</button>
+      <button class="ns-tab" data-v="fullscreen">画面沉浸全屏</button>
+    </div>
+    <div class="ns-group" id="nsThemes">
+      <button class="ns-tab is-on" data-t="light">白肤（Light）</button>
+      <button class="ns-tab" data-t="dark">黑肤（Dark）</button>
+      <button class="ns-tab" data-t="system">随系统</button>
+    </div>
+  </div>
+
+  <div class="ll-app" id="llApp" data-ll-theme="light"></div>
+  <div class="ns-swatches" id="nsSwatches"></div>
+</div>
+
+<script>
+(() => {
+  const IC = {
+    mic: '<svg class="ic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg>',
+    screen: '<svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+    chat: '<svg class="ic" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    img: '<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>',
+    full: '<svg class="ic" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>',
+    key: '<svg class="ic" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m11 12 9-9M17 6l3 3M14 9l3 3"/></svg>',
+    copy: '<svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    sliders: '<svg class="ic" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>',
+    cursor: '<svg class="ic" viewBox="0 0 24 24"><path d="m4 4 7.07 17 2.51-7.39L21 11.07z"/></svg>',
+    logout: '<svg class="ic" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>',
+    sun: '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>',
+    wave: '<svg class="ic" viewBox="0 0 24 24"><path d="M2 12h2l2-5 4 10 4-12 3 7h5"/></svg>',
+    help: '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3M12 17h.01"/></svg>',
+    shield: '<svg class="ic" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>'
+  };
+
+  let view = 'lobby';
+  let theme = 'light';
+  let fsDrawer = true;
+
+  function resolvedTheme() {
+    if (theme !== 'system') return theme;
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+  }
+  function chrome(title) {
+    return `<div class="ll-chrome"><div class="ll-lights" title="系统原生窗口控件示意（Windows 在右上、macOS 在左上）"><i></i><i></i><i></i></div><div>${title}</div><div class="tabular">1280 × 800 · 2K/4K</div></div>`;
+  }
+
+  function renderLobby() {
+    return chrome('轻播 LightLive') + `
+      <div class="ll-lobby">
+        <div class="ll-lobby-card">
+          <div class="ll-lobby-head">
+            <div class="ll-brand"><div class="ll-mark">${IC.wave}</div><span>轻播</span><span class="ll-pill tabular">1.0.0</span></div>
+            <div class="ns-group">
+              <button class="ll-btn sm ghost" title="切换外观主题">${IC.sun} 外观：${theme==='light'?'白肤':theme==='dark'?'黑肤':'随系统'}</button>
+              <button class="ll-btn sm ghost">${IC.help} 帮助与更新</button>
+            </div>
+          </div>
+          <div class="ll-lobby-body">
+            <div class="ll-lobby-intro">
+              <h1>一个密钥，就是一个房间</h1>
+              <p>免账号建房进房，默认闭麦。进房即可语音与临时图文聊天，随时升级屏幕共享或安全远程控制。</p>
+            </div>
+            <div>
+              <div class="ll-field-label"><span>房间密钥 <small>留空自动生成</small></span><button class="ll-btn sm ghost" style="color:var(--ll-accent)">随机生成</button></div>
+              <div class="ll-input">
+                <span style="color:var(--ll-ink-muted)">${IC.key}</span>
+                <input class="mono" type="password" value="8K4M-9P2X" readonly>
+                <button class="ll-btn sm ghost">显示</button>
+                <button class="ll-btn sm">粘贴</button>
+              </div>
+              <div style="font-size:12px;color:var(--ll-ink-muted);margin-top:6px">密钥区分大小写，共享期间禁止展开明文</div>
+            </div>
+            <div>
+              <div class="ll-field-label"><span>昵称 <small>选填</small></span></div>
+              <div class="ll-input"><input type="text" value="KingShing" readonly></div>
+              <div style="font-size:12px;color:var(--ll-ink-muted);margin-top:6px">展示于房间成员列表与右侧聊天</div>
+            </div>
+            <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;padding-top:4px">
+              <button class="ll-btn primary" style="height:42px;padding:0 28px;font-size:14px">进入房间</button>
+            </div>
+          </div>
+          <div class="ll-lobby-foot">
+            <span style="display:inline-flex;align-items:center;gap:6px">${IC.shield} 进房默认闭麦 · 按需授权麦克风与屏幕录制</span>
+            <span>关窗即退，无后台常驻</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderChatBox(inDrawer) {
+    return `
+      <div class="ll-chat ${inDrawer ? 'in-drawer' : ''}">
+        <div class="ll-chat-head">
+          <span style="display:inline-flex;align-items:center;gap:6px">${IC.chat} 房内临时聊天</span>
+          <span class="ll-pill">退出即清空</span>
+        </div>
+        <div class="ll-chat-list">
+          <div class="ll-bubble">
+            <div class="ll-bubble-meta"><strong>rztong</strong><span class="tabular">14:18</span></div>
+            我进房了，语音很清楚！房间码 482910
+          </div>
+          <div class="ll-bubble">
+            <div class="ll-bubble-meta"><strong>sunowind</strong><span class="tabular">14:19</span></div>
+            发一张二阶段机制站位图
+            <div class="ll-bubble-img">
+              <span style="color:var(--ll-accent)">${IC.img}</span>
+              <div><div style="font-weight:600">站位示意图.png</div><div class="tabular" style="font-size:11px;color:var(--ll-ink-muted)">420 KB · 点击预览大图</div></div>
+            </div>
+          </div>
+          <div class="ll-bubble self">
+            <div class="ll-bubble-meta"><strong>KingShing（我）</strong><span class="tabular">14:20</span></div>
+            收到，我切 1440p60 共享给你们看
+          </div>
+        </div>
+        <div class="ll-chat-foot">
+          <div class="ll-chat-box">输入文字或 Ctrl/Cmd+V 粘贴截图…</div>
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font-size:11px;color:var(--ll-ink-muted)">Enter 发送 · Shift+Enter 换行</span>
+            <div class="ns-group">
+              <button class="ll-btn sm">${IC.img} 图片</button>
+              <button class="ll-btn sm primary">发送</button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderRoom(mode) {
+    const isVoice = mode === 'voice';
+    const isShare = mode === 'share';
+    const isControl = mode === 'control';
+    return chrome('轻播 LightLive · ' + (isVoice ? '语音中' : isShare ? '共享屏幕中' : '远程控制中')) + `
+      <div class="ll-room">
+        <div class="ll-topbar">
+          <div class="ns-group">
+            <span class="ll-dot"></span>
+            <strong style="font-size:13.5px;font-weight:600">${isVoice ? '语音中' : isShare ? '共享屏幕中' : '远程控制中'}</strong>
+            <span class="ll-pill ok tabular">直连 · 24ms</span>
+            <div class="ll-keybox mono">
+              <span>密钥</span><span>••••••••</span>
+              <button class="ll-btn sm ghost" aria-label="复制房间密钥" title="复制房间密钥" style="height:28px;width:28px;padding:0">${IC.copy}</button>
+            </div>
+          </div>
+          <div class="ns-group">
+            <button class="ll-btn sm ghost">${IC.sliders} 详情与排障</button>
+            <button class="ll-btn sm ghost">${IC.help} 设置与帮助</button>
+          </div>
+        </div>
+
+        ${isControl ? `
+          <div class="ll-control-bar">
+            <div class="ns-group">
+              ${IC.cursor}
+              <strong>rztong 正在操作你的电脑（键鼠）</strong>
+              <span class="ll-pill ctrl mono">急停 Ctrl+Alt+Shift+F10</span>
+            </div>
+            <div class="ns-group">
+              <button class="ll-btn sm soft-warn">暂停操作</button>
+              <button class="ll-btn sm ctrl">结束控制（继续共享）</button>
+              <button class="ll-btn sm stop">停止共享</button>
+            </div>
+          </div>` : ''}
+
+        <div class="ll-ws">
+          <div class="ll-main">
+            ${isVoice ? `
+              <div class="ll-grid">
+                <div class="ll-mcard speaking">
+                  <div class="ll-ava self pickup">K</div>
+                  <div style="max-width:100%"><div class="ll-ellipsis" style="font-weight:600">KingShing（我）</div><div style="font-size:12px;color:var(--ll-accent-ink)">收音正常 · 说话中</div></div>
+                </div>
+                <div class="ll-mcard speaking">
+                  <div class="ll-ava b">R</div>
+                  <div style="max-width:100%"><div class="ll-ellipsis" style="font-weight:600">rztong</div><div style="font-size:12px;color:var(--ll-ink-muted)">已开麦 · 说话中</div></div>
+                  <div class="ns-group"><button class="ll-btn sm">调音</button><button class="ll-btn sm">请求远程控制</button></div>
+                </div>
+                <div class="ll-mcard">
+                  <div class="ll-ava c">S</div>
+                  <div style="max-width:100%"><div class="ll-ellipsis" style="font-weight:600">sunowind</div><div style="font-size:12px;color:var(--ll-ink-muted)">已闭麦 · 在线</div></div>
+                  <div class="ns-group"><button class="ll-btn sm">调音</button><button class="ll-btn sm">请求远程控制</button></div>
+                </div>
+              </div>` : `
+              <div class="ll-stage ${isControl ? 'controlling' : ''}">
+                <div class="ll-stage-head">
+                  <div class="ns-group">
+                    <span class="ll-pill ok">${isControl ? '本机整屏共享中' : '正在观看 rztong 的屏幕'}</span>
+                    <span class="ll-pill mono tabular">2560×1440 · 60fps</span>
+                  </div>
+                  <div class="ns-group">
+                    ${isShare ? `<button class="ll-btn sm">换我共享屏幕</button><button class="ll-btn sm">${IC.cursor} 请求远程控制</button>` : `<button class="ll-btn sm">切换画面</button>`}
+                    <button class="ll-btn sm primary">${IC.full} 画面全屏 (F)</button>
+                  </div>
+                </div>
+                <div class="ll-video" data-ll-theme="dark">
+                  ${isControl ? `
+                    <div style="color:var(--ll-accent);margin-bottom:8px">${IC.shield}</div>
+                    <strong style="font-size:15px;font-weight:600;margin-bottom:5px">你正在向房间共享显示器 1（2560×1440）</strong>
+                    <div style="font-size:12.5px;color:var(--ll-ink-secondary);max-width:410px">为避免本机镜像重叠，已默认隐藏本地回显预览；远程鼠标边界已严格锁定在当前显示器内，不会跨屏操作副屏。</div>
+                    <div class="ns-group" style="margin-top:14px">
+                      <button class="ll-btn sm">展开本机预览</button>
+                      <button class="ll-btn sm">切换画面</button>
+                    </div>` : `
+                    <div class="ll-video-mock">
+                      <div class="ll-video-mock-bar"><span>rztong · 2K 桌面共享画面</span><span class="mono tabular">60 fps · 9.6 Mbps</span></div>
+                      <div class="ll-code-line teal"></div>
+                      <div class="ll-code-line" style="width:86%"></div>
+                      <div class="ll-code-line blue"></div>
+                      <div class="ll-code-line" style="width:74%"></div>
+                      <div class="ll-code-line" style="width:55%;margin-bottom:0"></div>
+                    </div>`}
+                </div>
+                <div class="ll-stage-foot">
+                  <span>${isControl ? '主窗口退居后台时，屏幕顶部居中自动浮现 34px 系统置顶迷你条' : '单路弱网独立自适应降级，不拖累房间内其他成员画质'}</span>
+                  <span class="tabular">RTT 24ms · 丢包 0.0%</span>
+                </div>
+              </div>`}
+          </div>
+          <div class="ll-side">
+            ${!isVoice ? `
+              <div class="ll-side-roster">
+                <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:600;color:var(--ll-ink-muted);padding:0 2px">
+                  <span>房间成员（3）</span><span>同房可见画面</span>
+                </div>
+                <div class="ll-side-row speaking">
+                  <div class="ll-mini-ava self">K</div>
+                  <div style="flex:1;min-width:0"><div class="ll-ellipsis" style="font-size:12px;font-weight:600">KingShing（我）</div><div style="font-size:11px;color:var(--ll-ink-muted)">已开麦${isControl ? ' · 共享中' : ''}</div></div>
+                </div>
+                <div class="ll-side-row speaking">
+                  <div class="ll-mini-ava b">R</div>
+                  <div style="flex:1;min-width:0"><div class="ll-ellipsis" style="font-size:12px;font-weight:600">rztong</div><div style="font-size:11px;color:var(--ll-ink-muted)">${isControl ? '键鼠操作中' : '共享中 · 说话中'}</div></div>
+                  <button class="ll-btn sm" style="height:28px;font-size:11.5px">调音</button>
+                </div>
+                <div class="ll-side-row">
+                  <div class="ll-mini-ava c">S</div>
+                  <div style="flex:1;min-width:0"><div class="ll-ellipsis" style="font-size:12px;font-weight:600">sunowind</div><div style="font-size:11px;color:var(--ll-ink-muted)">已闭麦 · 围观中</div></div>
+                  <button class="ll-btn sm" style="height:28px;font-size:11.5px">调音</button>
+                </div>
+              </div>` : ''}
+            ${renderChatBox(false)}
+          </div>
+        </div>
+
+        <div class="ll-dock">
+          <div class="ll-dock-l">
+            <button class="ll-btn primary">${IC.mic} 麦克风已开 (M)</button>
+            <button class="ll-btn">${IC.sliders} 音频设备</button>
+          </div>
+          <div class="ll-dock-c">
+            ${isVoice ? `
+              <div class="ll-split">
+                <button class="ll-btn primary">${IC.screen} 共享屏幕 · 1080p30</button>
+                <button class="ll-btn primary" aria-label="选择发送画质档位" title="选择发送画质档位">▾</button>
+              </div>` : isControl ? `
+              <button class="ll-btn stop">停止共享</button>` : `
+              <button class="ll-btn">${IC.screen} 换我共享屏幕</button>`}
+          </div>
+          <div class="ll-dock-r">
+            <button class="ll-btn">${IC.chat} 收起右侧栏</button>
+            <button class="ll-btn danger">${IC.logout} 退出房间</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderFullscreen() {
+    // Fullscreen container explicitly scopes data-ll-theme="dark" -> ZERO inline overrides needed!
+    return `
+      <div class="ll-fs" data-ll-theme="dark">
+        <div class="ll-fs-top">
+          <span class="ll-dot"></span>
+          <span>正在观看 rztong 的屏幕</span>
+          <span class="mono tabular" style="color:var(--ll-accent-ink)">2560×1440 · 60fps · 24ms</span>
+        </div>
+        <div class="ll-fs-speak"><span class="ll-dot"></span> rztong 说话中</div>
+
+        <div class="ll-video-mock" style="width:min(480px,84%);margin-right:${fsDrawer ? '300px' : '0'};transition:margin 200ms var(--ll-ease)">
+          <div class="ll-video-mock-bar"><span>2K/4K 等比完整适配（全屏自动挂载暗色令牌作用域）</span><span class="mono tabular">直连 · 9.6 Mbps</span></div>
+          <div class="ll-code-line teal"></div>
+          <div class="ll-code-line" style="width:90%"></div>
+          <div class="ll-code-line blue"></div>
+          <div class="ll-code-line" style="width:78%"></div>
+          <div style="font-size:12px;color:var(--ll-ink-secondary);margin-top:12px">鼠标静止 2.5s 自动淡出底部控条；远控聚焦时屏蔽普通移鼠唤出底条；右侧聊天抽屉直接复用标准聊天组件，零内联样式覆盖。</div>
+        </div>
+
+        <div class="ll-fs-hud" style="right:${fsDrawer ? '336px' : '20px'}">
+          <div class="ll-dock-l">
+            <button class="ll-btn sm primary">${IC.mic} 已开麦</button>
+            <span style="font-size:11.5px;color:var(--ll-ink-secondary);margin-left:4px">画面声</span>
+            <input type="range" value="80" aria-label="画面声音量" style="width:64px;accent-color:var(--ll-accent)">
+          </div>
+          <div class="ll-dock-c">
+            <button class="ll-btn sm">${IC.screen} 换我共享屏幕</button>
+            <button class="ll-btn sm">${IC.cursor} 请求远程控制</button>
+          </div>
+          <div class="ll-dock-r">
+            <button class="ll-btn sm" id="btnToggleFsDrawer">${IC.chat} ${fsDrawer ? '收起聊天' : '聊天 (2)'}</button>
+            <button class="ll-btn sm primary">${IC.full} 退出全屏</button>
+          </div>
+        </div>
+
+        ${fsDrawer ? `<div class="ll-fs-drawer">${renderChatBox(true)}</div>` : ''}
+      </div>`;
+  }
+
+  function renderSwatches() {
+    const isDark = resolvedTheme() === 'dark';
+    const list = [
+      ['主色 Accent', isDark ? '#1FB8A6' : '#0B7A6F'],
+      ['远控 Cobalt', isDark ? '#2563D8' : '#1D5FD6'],
+      ['暂停 Amber', '#B45309'],
+      ['停共享 Slate', isDark ? '#364758' : '#2C3B49'],
+      ['高危 Crimson', isDark ? '#C92C3C' : '#C82333'],
+      ['辅助字 Muted', isDark ? '#8496A8' : '#526474'],
+      ['成员头像 A/B', isDark ? '#1B2F4A' : '#E6EFFA']
+    ];
+    document.getElementById('nsSwatches').innerHTML = list.map(([name, hex]) => `
+      <div class="ns-sw">
+        <div class="ns-sw-chip" style="background:${hex}"></div>
+        <div><div style="font-weight:600">${name}</div><div class="mono" style="font-size:11px;color:var(--ctrl-muted)">${hex}</div></div>
+      </div>`).join('');
+  }
+
+  function render() {
+    const app = document.getElementById('llApp');
+    app.dataset.llTheme = resolvedTheme();
+    app.innerHTML =
+      view === 'lobby' ? renderLobby() :
+      view === 'fullscreen' ? renderFullscreen() :
+      renderRoom(view);
+
+    document.querySelectorAll('#nsViews .ns-tab').forEach(b => b.classList.toggle('is-on', b.dataset.v === view));
+    document.querySelectorAll('#nsThemes .ns-tab').forEach(b => b.classList.toggle('is-on', b.dataset.t === theme));
+    renderSwatches();
+
+    const dBtn = document.getElementById('btnToggleFsDrawer');
+    if (dBtn) dBtn.onclick = () => { fsDrawer = !fsDrawer; render(); };
+  }
+
+  document.querySelectorAll('#nsViews .ns-tab').forEach(b => b.onclick = () => { view = b.dataset.v; render(); });
+  document.querySelectorAll('#nsThemes .ns-tab').forEach(b => b.onclick = () => { theme = b.dataset.t; render(); });
+  render();
+})();
+</script>
+</body>
+</html>

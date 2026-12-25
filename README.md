@@ -9,7 +9,7 @@
 1. **PRD（产品需求文档）**：[docs/01-PRD.md](docs/01-PRD.md)（评审中）
 2. **用户流程图**：[docs/02-User-Flow.md](docs/02-User-Flow.md)（评审中）
 3. **页面原型**：[docs/03-Prototype.md](docs/03-Prototype.md) · [在线/离线交互原型](docs/prototype/index.html)（评审中）
-4. **UI 设计稿**（待产出）
+4. **UI 设计稿（AI-Native 三件套）**：[docs/04-DESIGN.md](docs/04-DESIGN.md) · [tokens.css](docs/design/tokens.css) · [tokens.json](docs/design/tokens.json) · [高保真定妆标杆](docs/design/northstar.html)（评审中）
 5. **技术方案**（待产出）
 6. **软件设计文档**（待产出）
 7. **架构设计文档**（待产出）
