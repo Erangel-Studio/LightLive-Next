@@ -179,6 +179,7 @@ pub struct RemoteGuard {
     pub cooldowns: HashMap<PeerId, u64>,
     pub blocked_peers: HashSet<PeerId>,
     seq: SeqTracker,
+    controller_blurred: bool,
 }
 
 impl RemoteGuard {
@@ -242,6 +243,7 @@ impl RemoteGuard {
         let releases = self.drain_remote_inputs();
         self.control_epoch = self.control_epoch.wrapping_add(1).max(1);
         self.status = GuardStatus::Active;
+        self.controller_blurred = false;
         self.controller_peer_id = Some(controller_peer_id);
         self.granted_scope = granted_scope;
         self.locked_display = locked_display;
@@ -358,6 +360,13 @@ impl RemoteGuard {
             return None;
         }
 
+        if let CtrlReliableMsg::FocusState { control_epoch, focused, .. } = msg {
+            if *control_epoch != self.control_epoch { return None; }
+            self.controller_blurred = !focused;
+            return (!focused).then(|| GuardAction::Release(self.drain_remote_inputs()));
+        }
+        if self.controller_blurred { return None; }
+
         match msg {
             CtrlReliableMsg::Key {
                 control_epoch,
@@ -465,8 +474,6 @@ impl RemoteGuard {
                 self.refresh_heartbeat(now_ms);
                 Some(GuardAction::ImeCommit(text.clone()))
             }
-            CtrlReliableMsg::FocusState { control_epoch, focused: false, .. }
-                if *control_epoch == self.control_epoch => Some(GuardAction::Release(self.drain_remote_inputs())),
             CtrlReliableMsg::FocusState { .. } | CtrlReliableMsg::ViewerQualityPref { .. } => None,
         }
     }
@@ -489,6 +496,9 @@ impl RemoteGuard {
             return None;
         }
 
+        if self.controller_blurred && !matches!(pkt.payload, CtrlRealtimePayload::Ping { .. }) {
+            return None;
+        }
         match pkt.payload {
             CtrlRealtimePayload::AbsMove { x_u16, y_u16 } => {
                 if (self.granted_scope & SCOPE_KM) == 0 {
@@ -762,6 +772,10 @@ mod tests {
         assert_eq!(g.handle_reliable(&peer, &blur(ep), 4),
             Some(GuardAction::Release(vec![ReleaseAction::MouseUp(MouseButton::Left)])));
         assert!(g.pressed.is_empty());
+        assert!(g.handle_reliable(&peer, &click(0.5), 5).is_none());
+        let focus = CtrlReliableMsg::FocusState {control_epoch: ep, focused: true, relative_mouse: false};
+        g.handle_reliable(&peer, &focus, 6);
+        assert!(g.handle_reliable(&peer, &click(0.5), 7).is_some());
     }
 
     #[test]

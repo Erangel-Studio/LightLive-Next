@@ -88,7 +88,9 @@ pub fn execute_guard_action(
             smart_cross_os_map,
         } => injector.key_event(code, *down, *smart_cross_os_map),
         GuardAction::ImeCommit(text) => injector.ime_commit(text),
-        GuardAction::Pong { .. } | GuardAction::Gamepad { .. } => Ok(()),
+        GuardAction::Pong { .. } => Ok(()),
+        GuardAction::Gamepad { .. } => Err(LlError::with_detail(ErrorCode::InvalidState,
+            "gamepad input requires the gamepad slot adapter")),
     }
 }
 
@@ -103,7 +105,8 @@ pub fn execute_releases(
         let res = match release {
             ReleaseAction::KeyUp(code) => injector.key_event(code, false, false),
             ReleaseAction::MouseUp(button) => injector.mouse_button(*button, false),
-            ReleaseAction::GamepadResetAll => Ok(()),
+            ReleaseAction::GamepadResetAll => Err(LlError::with_detail(ErrorCode::InvalidState,
+                "gamepad reset requires the gamepad slot adapter")),
         };
         if let Err(err) = res {
             errors.push(err);
