@@ -13,6 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Copy)]
+enum PcmGateKind {
+    Share,
+    Mic,
+}
+
 /// Native WebRTC sources use zero-sized queues. A pending future is dropped;
 /// never retain an old PCM operation beyond its authorization critical section.
 fn poll_native_once<F: Future>(future:F) -> Option<F::Output> {
@@ -1221,6 +1227,36 @@ impl AppRuntime {
         if let Ok(guard)=self.native_speaker.lock() {if let Some(spk)=guard.as_ref(){spk.clear_peer(peer);}}
     }
 
+    /// Deliver only within the same local authorization critical section as
+    /// queue validation. Err means a stale producer (mic worker exits); None
+    /// means a current but muted/inactive producer (worker can keep waiting).
+    fn with_current_pcm_gate<T>(
+        &self, room: u64, producer: u64, kind: PcmGateKind, deliver: impl FnOnce(f32) -> T,
+    ) -> Result<Option<T>, ()> {
+        let gate = self.local_sender_gate.lock().map_err(|_| ())?;
+        let current_producer = match kind {
+            PcmGateKind::Share => self.share_audio_generation.load(Ordering::Acquire),
+            PcmGateKind::Mic => self.mic_generation.load(Ordering::Acquire),
+        };
+        if gate.1 || *self.room_generation.borrow() != room || current_producer != producer {
+            return Err(());
+        }
+        let gain = match kind {
+            PcmGateKind::Share => {
+                let snapshot = self.ui_snapshot();
+                if snapshot.phase != RoomPhase::Active { return Ok(None); }
+                snapshot.local_voice.send_share_gain
+            }
+            PcmGateKind::Mic => {
+                if self.mic_muted.load(Ordering::Acquire) { return Ok(None); }
+                1.0
+            }
+        };
+        let result = deliver(gain);
+        drop(gate);
+        Ok(Some(result))
+    }
+
     pub fn bind_share_audio(self: &Arc<Self>) {
         if let (Some(pipeline), Some(engine)) = (&self.native_audio, &self.real_media) {
             let weak = Arc::downgrade(self);
@@ -1230,13 +1266,10 @@ impl AppRuntime {
             tauri::async_runtime::spawn(async move {
                 while let Some((generation,audio_generation,pcm)) = rx.recv().await {
                     let Some(rt) = weak.upgrade() else { break; };
-                    let Ok(gate)=rt.local_sender_gate.lock() else{continue;};
-                    if gate.1 || *rt.room_generation.borrow()!=generation || rt.share_audio_generation.load(Ordering::Acquire)!=audio_generation {continue;}
-                    let snapshot = rt.ui_snapshot();
-                    if snapshot.phase != RoomPhase::Active { continue; }
-                    let gain = snapshot.local_voice.send_share_gain;
-                    let pcm: Vec<i16> = pcm.iter().map(|s| (f32::from(*s) * gain).clamp(-32768.0,32767.0) as i16).collect();
-                    let _ = poll_native_once(media.push_share_audio_frame(&pcm));
+                    let _ = rt.with_current_pcm_gate(generation,audio_generation,PcmGateKind::Share,|gain| {
+                        let pcm: Vec<i16> = pcm.iter().map(|s| (f32::from(*s) * gain).clamp(-32768.0,32767.0) as i16).collect();
+                        poll_native_once(media.push_share_audio_frame(&pcm))
+                    });
                 }
             });
             let weak = Arc::downgrade(self);
@@ -1502,7 +1535,6 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
         {
             let Some(engine) = self.real_media.clone() else { return Ok(()); };
             let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(8);
-            let muted = self.mic_muted.clone();
             let generation = *self.room_generation.borrow();
             let mic_generation=self.mic_generation.load(Ordering::Acquire).wrapping_add(1);
             let weak = Arc::downgrade(self);
@@ -1510,11 +1542,9 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
             tauri::async_runtime::spawn(async move {
                 while let Some(pcm) = mic_rx.recv().await {
                     let Some(rt) = weak_send.upgrade() else { break; };
-                    let Ok(gate)=rt.local_sender_gate.lock() else{break;};
-                    if gate.1 || *rt.room_generation.borrow()!=generation || rt.mic_generation.load(Ordering::Acquire)!=mic_generation {break;}
-                    if !muted.load(Ordering::Acquire) {
-                        let _ = poll_native_once(engine.push_mic_audio_frame(&pcm));
-                    }
+                    if rt.with_current_pcm_gate(generation,mic_generation,PcmGateKind::Mic,|_| {
+                        poll_native_once(engine.push_mic_audio_frame(&pcm))
+                    }).is_err() {break;}
                 }
             });
             let last_emit_ms = AtomicU64::new(0);
@@ -1775,5 +1805,81 @@ pub fn os_version_string() -> String {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         std::env::consts::OS.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod pcm_gate_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn native_pcm_gate_delivers_current_generation_only_and_stops_before_cleanup() {
+        let dir = std::env::temp_dir().join(format!("ll-pcm-gate-{}", uuid::Uuid::now_v7()));
+        // Mock ports only. The sink measures synthetic delivery and never opens
+        // a real speaker, microphone, capture source, or network connection.
+        let rt = AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
+        let room = rt.begin_room_operation();
+        rt.session.write().unwrap().phase = RoomPhase::Active;
+        let count = Cell::new(0);
+        let sink = |gain| { count.set(count.get()+1); gain };
+        let audio = rt.share_audio_generation.load(Ordering::Acquire);
+        assert!(rt.with_current_pcm_gate(room.wrapping_add(1),audio,PcmGateKind::Share,sink).is_err());
+        assert!(rt.with_current_pcm_gate(room,audio.wrapping_add(1),PcmGateKind::Share,sink).is_err());
+        assert_eq!(count.get(),0);
+        rt.session.write().unwrap().local_voice.send_share_gain = 0.25;
+        assert_eq!(rt.with_current_pcm_gate(room,audio,PcmGateKind::Share,sink),Ok(Some(0.25)));
+        rt.cut_local_sender();
+        assert!(rt.with_current_pcm_gate(room,audio,PcmGateKind::Share,sink).is_err());
+        assert_eq!(count.get(),1);
+        let next_audio = rt.share_audio_generation.load(Ordering::Acquire);
+        rt.session.write().unwrap().phase = RoomPhase::Reconnecting;
+        assert_eq!(rt.with_current_pcm_gate(room,next_audio,PcmGateKind::Share,sink),Ok(None));
+        rt.session.write().unwrap().phase = RoomPhase::Active;
+
+        let mic = rt.mic_generation.load(Ordering::Acquire);
+        assert_eq!(rt.with_current_pcm_gate(room,mic,PcmGateKind::Mic,sink),Ok(None)); // default muted
+        assert!(rt.with_current_pcm_gate(room.wrapping_add(1),mic,PcmGateKind::Mic,sink).is_err());
+        assert!(rt.with_current_pcm_gate(room,mic.wrapping_add(1),PcmGateKind::Mic,sink).is_err());
+        rt.mic_muted.store(false,Ordering::Release);
+        assert_eq!(rt.with_current_pcm_gate(room,mic,PcmGateKind::Mic,sink),Ok(Some(1.0)));
+        rt.stop_live_mic();
+        assert!(rt.with_current_pcm_gate(room,mic,PcmGateKind::Mic,sink).is_err());
+        let next_mic=rt.mic_generation.load(Ordering::Acquire);
+        assert_eq!(rt.with_current_pcm_gate(room,next_mic,PcmGateKind::Mic,sink),Ok(None));
+        rt.invalidate_room_operation();
+        assert!(rt.with_current_pcm_gate(room,next_audio,PcmGateKind::Share,sink).is_err());
+        assert_eq!(count.get(),2, "one share and one voice delivery only");
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_pcm_poll_once_drops_pending_future_without_delivering() {
+        struct PendingDelivery<'a> {
+            polls: &'a Cell<u32>,
+            dropped: &'a Cell<bool>,
+            deliveries: &'a Cell<u32>,
+        }
+        impl Future for PendingDelivery<'_> {
+            type Output = ();
+            fn poll(self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+                let attempts = self.polls.get() + 1;
+                self.polls.set(attempts);
+                if attempts == 1 { Poll::Pending }
+                else { self.deliveries.set(self.deliveries.get()+1); Poll::Ready(()) }
+            }
+        }
+        impl Drop for PendingDelivery<'_> {
+            fn drop(&mut self) { self.dropped.set(true); }
+        }
+        let polls=Cell::new(0);
+        let dropped=Cell::new(false);
+        let delivered=Cell::new(0);
+        assert_eq!(poll_native_once(PendingDelivery{polls:&polls,dropped:&dropped,deliveries:&delivered}),None);
+        assert_eq!(polls.get(),1);
+        assert!(dropped.get());
+        assert_eq!(delivered.get(),0);
+        assert_eq!(poll_native_once(async { delivered.set(delivered.get()+1); 7 }),Some(7));
+        assert_eq!(delivered.get(),1);
     }
 }
