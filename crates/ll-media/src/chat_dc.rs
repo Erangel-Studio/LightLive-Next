@@ -809,6 +809,17 @@ impl ChatDcSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delivery_history_is_bounded_even_without_acks() {
+        let mut state = OutboundDeliveryTracker::new();
+        let peers = vec!["peer-a".to_owned()];
+        for i in 0..MAX_OUTBOUND_DELIVERY_RECORDS + 10 {
+            state.register(&format!("msg-{i}"), &peers, i as u64);
+        }
+        assert_eq!(state.records.len(), MAX_OUTBOUND_DELIVERY_RECORDS);
+        assert!(!state.records.contains_key("msg-0"));
+    }
+
     use super::*;
 
     #[test]

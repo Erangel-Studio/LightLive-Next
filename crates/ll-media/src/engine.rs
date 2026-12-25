@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use libwebrtc::audio_frame::AudioFrame;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::audio_source::AudioSourceOptions;
@@ -215,26 +216,37 @@ impl MediaEngine {
     }
 
     pub fn set_share_owner(&self, epoch: ShareEpoch, owner: Option<&PeerId>) {
-        // Revoke sender entitlement immediately before updating decoder routing.
-        if let Ok(mut g) = self.share_owner.write() {
-            *g = owner.cloned().filter(|_| epoch != 0);
-        }
+        // Synchronize with native video/audio push. Sender owner and receiver binding
+        // are updated under the owner write lock before new frames can be admitted.
+        let Ok(mut g) = self.share_owner.write() else {
+            return;
+        };
+        let epoch = if owner.is_some() { epoch } else { 0 };
+        *g = owner.cloned().filter(|_| epoch != 0);
         self.share_epoch.store(epoch, Ordering::Release);
         self.video_tap
             .set_share_owner(epoch, owner.map(String::as_str));
+        if !self.owner_is_local(g.as_ref()) {
+            self.set_share_audio_active(false);
+        }
     }
 
-    fn may_send_share(&self) -> bool {
+    fn owner_is_local(&self, owner: Option<&PeerId>) -> bool {
         if self.share_epoch.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let owner = self.share_owner.read().ok().and_then(|g| g.clone());
-        let self_id = self
-            .runtime
+        let Ok(runtime) = self.runtime.read() else {
+            return false;
+        };
+        owner.is_some() && owner == runtime.auth.as_ref().map(|a| &a.self_peer_id)
+    }
+
+    #[cfg(test)]
+    fn may_send_share(&self) -> bool {
+        self.share_owner
             .read()
             .ok()
-            .and_then(|g| g.auth.as_ref().map(|a| a.self_peer_id.clone()));
-        owner.is_some() && owner == self_id
+            .is_some_and(|owner| self.owner_is_local(owner.as_ref()))
     }
 
     pub fn share_epoch(&self) -> ShareEpoch {
@@ -431,9 +443,12 @@ impl MediaEngine {
         }
     }
     pub async fn push_share_audio_frame(&self, pcm_i16: &[i16]) -> bool {
+        let Ok(owner) = self.share_owner.read() else {
+            return false;
+        };
         if pcm_i16.len() != 480
             || !self.share_audio_active.load(Ordering::Acquire)
-            || !self.may_send_share()
+            || !self.owner_is_local(owner.as_ref())
         {
             return false;
         }
@@ -443,7 +458,13 @@ impl MediaEngine {
             num_channels: 1,
             samples_per_channel: 480,
         };
-        self.share_audio_source.capture_frame(&frame).await.is_ok()
+        // The share source is constructed in libwebrtc zero-buffer mode: capture_frame
+        // delivers synchronously on its first poll. Keep authorization locked until
+        // native injection completes; never await a paused/buffered producer across revocation.
+        self.share_audio_source
+            .capture_frame(&frame)
+            .now_or_never()
+            .is_some_and(|r| r.is_ok())
     }
     /// Sends bounded protocol frames over the negotiated reliable file channel.
     pub async fn send_file_bytes(&self, peer_id: &PeerId, bytes: &[u8]) -> Result<(), LlError> {
@@ -469,7 +490,10 @@ impl MediaEngine {
         &self,
         frame: &VideoFrame<T>,
     ) -> bool {
-        if !self.may_send_share() {
+        let Ok(owner) = self.share_owner.read() else {
+            return false;
+        };
+        if !self.owner_is_local(owner.as_ref()) {
             return false;
         }
         let source = self
@@ -1377,6 +1401,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unauthenticated_engine_does_not_open_peers() {
+        let engine = MediaEngine::default();
+        assert_eq!(
+            engine
+                .connect_peer(&"peer".to_owned(), true)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PeerDtlsAuthFail
+        );
+    }
+
+    #[tokio::test]
+    async fn share_frames_require_authoritative_owner() {
+        let engine = MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("OwnerTestRoomKey#2026", "self")),
+            ..Default::default()
+        });
+        let _source = engine
+            .start_screen_video(640, 360, QualityPresetId::Game720p60)
+            .await
+            .unwrap();
+        engine.set_share_audio_active(true);
+        assert!(!engine.push_share_audio_frame(&[10i16; 480]).await);
+        assert!(!engine.push_bgra_video_frame(640, 360, &vec![128; 640 * 360 * 4], 1));
+        engine.set_share_owner(2, Some(&"self".to_owned()));
+        // Actual media source may not yet have a subscriber; the ownership gate alone is
+        // observable as may_send_share once the authoritative snapshot changes.
+        assert!(engine.may_send_share());
+        engine.set_share_owner(3, Some(&"new-owner".to_owned()));
+        assert!(!engine.push_share_audio_frame(&[10i16; 480]).await);
+        assert!(!engine.push_bgra_video_frame(640, 360, &vec![128; 640 * 360 * 4], 2));
+    }
+
+    #[tokio::test]
     async fn engine_enforces_max_two_remote_peers_and_preset_updates() {
         let engine = MediaEngine::new(MediaEngineConfig {
             auth: Some(make_auth("TestRoomKey#2026", "self")),
@@ -1546,6 +1605,7 @@ mod tests {
         use crate::latency::{LatencyMetricsWindow, PRD_MAX_HEALTHY_FPS_JITTER_PCT};
 
         let engine = MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("MultiViewerRoomKey#2026", "self")),
             share_preset: QualityPresetId::High1440p60,
             ..Default::default()
         });
@@ -1635,6 +1695,7 @@ mod tests {
     #[tokio::test]
     async fn engine_inbound_viewer_quality_pref_isolates_viewer_and_rejects_stale_epoch() {
         let engine = MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("MultiViewerRoomKey#2026", "self")),
             share_preset: QualityPresetId::High1440p60,
             ..Default::default()
         });
