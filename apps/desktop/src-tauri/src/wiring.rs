@@ -785,11 +785,14 @@ impl AppRuntime {
     }
 
     pub async fn stop_local_share(&self) {
-        let result = self.session.write().map(|mut sess| {
-            sess.local_share.hide_local_mirror = false;
-            crate::remote_safety::revoke_locked(&mut sess,self.input.as_ref(),ll_room::RevokeReason::StopShare)
-        });
-        if let Ok(Err(err)) = result { self.emit_custom_event("ll://signaling_error",err); }
+        {
+            let result = self.session.write().map(|mut sess| {
+                sess.local_share.hide_local_mirror = false;
+                crate::remote_safety::revoke_locked(&mut sess,self.input.as_ref(),ll_room::RevokeReason::StopShare)
+            });
+            if let Ok(Err(err)) = result { self.emit_custom_event("ll://signaling_error",err); }
+        }
+
         if let Some(engine) = &self.real_media { engine.set_share_audio_active(false); }
         if let Ok(mut slot) = self.share_audio_pid.lock() { *slot = None; }
         let _ = self.capture.stop_capture().await;
