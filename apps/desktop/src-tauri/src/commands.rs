@@ -3043,6 +3043,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_join_duplicate_and_cancel_close_delayed_local_websocket() {
+        use std::{io::{BufRead, BufReader}, process::{Child, Command, Stdio}};
+        // The loopback server completes the real WebSocket handshake, reads one
+        // actual HELLO, then deliberately withholds WELCOME. No TURN, external
+        // signaling, capture, input or system audio device is opened.
+        const SCRIPT: &str = r#"
+          const http = require('node:http');
+          const crypto = require('node:crypto');
+          const server = http.createServer((req,res)=>{res.statusCode=404;res.end();});
+          server.on('upgrade',(req,socket,head)=>{
+            const key=req.headers['sec-websocket-key'];
+            if(!key){socket.destroy();return;}
+            const accept=crypto.createHash('sha1').update(key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+            socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');
+            let bytes=Buffer.alloc(0), seen=false;
+            function receive(chunk){
+              bytes=Buffer.concat([bytes,chunk]);
+              if(seen || bytes.length<2)return;
+              let n=bytes[1]&127, start=2;
+              if(n===126){if(bytes.length<4)return;n=bytes.readUInt16BE(2);start=4;}
+              if(n===127){socket.destroy();return;}
+              if(!(bytes[1]&128)||bytes.length<start+4+n)return;
+              const mask=bytes.subarray(start,start+4);
+              const payload=Buffer.from(bytes.subarray(start+4,start+4+n));
+              for(let i=0;i<n;i++)payload[i]^=mask[i%4];
+              try {
+                const msg=JSON.parse(payload.toString());
+                if(msg.type!=='hello'){console.log('unexpected');socket.destroy();return;}
+                seen=true;console.log('hello');
+              } catch {console.log('invalid');socket.destroy();}
+            }
+            socket.on('data',receive);
+            if(head.length)receive(head);
+            let reported=false;
+            function disconnected(){if(seen&&!reported){reported=true;console.log('closed-before-welcome');}}
+            socket.on('end',()=>{disconnected();socket.destroy();});
+            socket.on('error',()=>{});
+            socket.on('close',disconnected);
+          });
+          server.listen(0,'127.0.0.1',()=>console.log(server.address().port));
+        "#;
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _=self.0.kill();let _=self.0.wait(); }
+        }
+        let mut fixture=Fixture(Command::new("node").args(["-e",SCRIPT])
+            .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("local Node WS fixture (CI installs Node)"));
+        let stdout=fixture.0.stdout.take().unwrap();
+        let (tx,mut rx)=mpsc::unbounded_channel::<String>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err(){break;}
+            }
+        });
+        let port=tokio::time::timeout(std::time::Duration::from_secs(8),rx.recv()).await.unwrap().unwrap().parse::<u16>().unwrap();
+        let (mut rt,dir)=test_runtime("local-delayed-welcome");
+        let engine=Arc::new(ll_media::MediaEngine::new(ll_media::MediaEngineConfig::default()));
+        rt.signaling_base_url=Some(format!("http://127.0.0.1:{port}"));
+        rt.outbound_signal_rx=Some(Arc::new(tokio::sync::Mutex::new(engine.take_outbound_signals().unwrap())));
+        rt.media=engine.clone();
+        rt.real_media=Some(engine);
+        let rt=Arc::new(rt);
+        let joining=tokio::spawn({
+            let rt=rt.clone();
+            async move {room_join_live_impl(&rt,"TEAM-ABC".into(),Some("Synthetic".into())).await}
+        });
+        let hello=tokio::time::timeout(std::time::Duration::from_secs(8),rx.recv()).await.unwrap().unwrap();
+        assert_eq!(hello,"hello");
+        assert_eq!(rt.ui_snapshot().phase,RoomPhase::Connecting);
+        assert_eq!(room_join_live_impl(&rt,"TEAM-NEW".into(),None).await.unwrap_err().code,ErrorCode::InvalidState);
+        let canceled=tokio::time::timeout(std::time::Duration::from_secs(5),room_cancel_join_impl(&rt)).await.unwrap();
+        assert_eq!(canceled.phase,RoomPhase::Lobby);
+        let join_result=tokio::time::timeout(std::time::Duration::from_secs(5),joining).await.unwrap().unwrap();
+        assert_eq!(join_result.unwrap_err().code,ErrorCode::InvalidState);
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(3),rx.recv()).await.unwrap().unwrap(),"closed-before-welcome");
+        assert_eq!(rt.ui_snapshot().phase,RoomPhase::Lobby);
+        assert!(rt.raw_room_key.read().unwrap().is_none());
+        assert!(!rt.has_live_signaling());
+        assert!(rt.ui_snapshot().coord.is_none());
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn share_ack_requires_every_authority_field_and_cancellation_returns_immediately() {
+        let (rt,dir)=test_runtime("share-ack-exact");
+        rt.begin_room_operation();
+        room_join_impl(&rt,"TEAM-ABC".into(),None).await.unwrap();
+        let valid={
+            let mut session=rt.session.write().unwrap();
+            let peer=session.self_peer_id.clone();
+            let coord=session.coord.as_mut().unwrap();
+            coord.state_epoch=5;
+            coord.share.status=ShareCoordStatus::Active;
+            coord.share.sharer_peer_id=peer;
+            coord.share.share_epoch=3;
+            coord.share.source_kind=Some(ShareSourceKind::Display);
+            coord.share.source_display_id=Some("test-display".into());
+            coord.share.display_width=1920;
+            coord.share.display_height=1080;
+            coord.share.has_audio=false;
+            coord.clone()
+        };
+        let open=|token|rt.open_share_if_current(token,3,5,ShareSourceKind::Display,"test-display",1920,1080,false);
+        let token=rt.begin_share_transition().unwrap();
+        for case in 0..9 {
+            let mut mismatch=valid.clone();
+            match case {
+                0=>mismatch.state_epoch=4,
+                1=>mismatch.share.share_epoch=4,
+                2=>mismatch.share.sharer_peer_id=Some("wrong-peer".into()),
+                3=>mismatch.share.status=ShareCoordStatus::Idle,
+                4=>mismatch.share.source_kind=Some(ShareSourceKind::Window),
+                5=>mismatch.share.source_display_id=Some("other-display".into()),
+                6=>mismatch.share.display_width=1280,
+                7=>mismatch.share.display_height=720,
+                8=>mismatch.share.has_audio=true,
+                _=>unreachable!(),
+            }
+            rt.session.write().unwrap().coord=Some(mismatch);
+            assert!(!open(token),"ack mismatch case {case}");
+        }
+        rt.session.write().unwrap().coord=Some(valid);
+        assert!(wait_for_share_ack(&rt,token,3,4,ShareSourceKind::Display,"test-display",1920,1080,false).await);
+        rt.cut_local_sender();
+        assert!(!tokio::time::timeout(std::time::Duration::from_millis(100),wait_for_share_ack(
+            &rt,token,3,4,ShareSourceKind::Display,"test-display",1920,1080,false)).await.unwrap(),
+            "a stale token must not wait for the full acknowledgement deadline");
+        rt.shutdown_all().await;
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stale_share_ack_cannot_reopen_after_cut_or_room_leave() {
         let (rt,dir)=test_runtime("share-ack-fence");
         rt.begin_room_operation();
