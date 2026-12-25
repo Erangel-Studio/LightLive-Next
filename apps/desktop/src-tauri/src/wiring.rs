@@ -474,6 +474,7 @@ pub struct AppRuntime {
     pub signaling_base_url: Option<String>,
     pub signaling: RwLock<Option<Arc<SignalingHandle>>>,
     pub room_op: AsyncMutex<()>,
+    room_sync_gate: Mutex<()>,
     // Serializes native sender authorization and room/capture cancellation.
     local_sender_gate: Mutex<(u64, bool, usize)>,
     pub room_generation: tokio::sync::watch::Sender<u64>,
@@ -688,6 +689,7 @@ impl AppRuntime {
             signaling_base_url: None,
             signaling: RwLock::new(None),
             room_op: AsyncMutex::new(()),
+            room_sync_gate: Mutex::new(()),
             local_sender_gate: Mutex::new((0, false, 0)),
             room_generation: tokio::sync::watch::channel(0).0,
             room_reset: tokio::sync::Notify::new(),
@@ -879,6 +881,7 @@ impl AppRuntime {
     }
 
     pub fn begin_room_operation(&self) -> u64 {
+        let _sync = self.room_sync_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
         gate.1 = false;
         gate.2 = 0;
@@ -889,6 +892,7 @@ impl AppRuntime {
     }
 
     pub fn invalidate_room_operation(&self) {
+        let _sync = self.room_sync_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
         gate.1=true;
         gate.0=gate.0.wrapping_add(1);
@@ -896,6 +900,13 @@ impl AppRuntime {
         self.close_local_sender_locked();
         self.mic_generation.fetch_add(1,Ordering::SeqCst);
         self.mic_muted.store(true,Ordering::Release);
+    }
+
+    /// Synchronously fence old signaling events against cancellation/new join.
+    pub fn with_current_room_sync<T>(&self, generation: u64, apply: impl FnOnce() -> T) -> Option<T> {
+        let _sync = self.room_sync_gate.lock().ok()?;
+        if *self.room_generation.borrow() != generation { return None; }
+        Some(apply())
     }
 
     pub fn close_signaling(&self) {
@@ -1185,9 +1196,15 @@ impl AppRuntime {
     }
 
     pub fn cut_local_sender(&self) {
+        let _ = self.cut_local_sender_for_cleanup();
+    }
+
+    /// The returned exact cutoff token identifies the pipeline awaiting teardown.
+    pub fn cut_local_sender_for_cleanup(&self) -> (u64, u64) {
         let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
         gate.0=gate.0.wrapping_add(1);
         self.close_local_sender_locked();
+        (*self.room_generation.borrow(), gate.0)
     }
 
     fn close_local_sender_locked(&self) {

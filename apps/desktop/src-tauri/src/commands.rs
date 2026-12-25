@@ -405,10 +405,12 @@ async fn join_room_locked(
 
     let connect = connect_and_drive_signaling(params.clone(), real_media.clone(), outbound_sig_rx.clone(), sig_event_tx);
     tokio::pin!(connect);
+    let mut pending_events = std::collections::VecDeque::new();
     let joined = loop {
         tokio::select! {
+            biased;
             result = &mut connect => break result,
-            Some(event) = sig_event_rx.recv() => emit_join_event(runtime, event),
+            Some(event) = sig_event_rx.recv() => buffer_join_event(runtime, &mut pending_events, event),
         }
     };
     let handle = match joined {
@@ -461,54 +463,44 @@ async fn join_room_locked(
     let mut live_handle = handle.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            let event = tokio::select! {
-                biased;
-                _ = generation.changed() => break,
-                _ = rt_bg.room_reset.notified() => SignalingEvent::Disconnected { reason: "manual reset".into() },
-                ev = sig_event_rx.recv() => ev.unwrap_or(SignalingEvent::Disconnected { reason: "driver ended".into() }),
+            let event = if let Some(event) = pending_events.pop_front() {
+                if *generation.borrow() != expected_generation { break; }
+                event
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = generation.changed() => break,
+                    _ = rt_bg.room_reset.notified() => SignalingEvent::Disconnected { reason: "manual reset".into() },
+                    ev = sig_event_rx.recv() => ev.unwrap_or(SignalingEvent::Disconnected { reason: "driver ended".into() }),
+                }
             };
             match event {
                 SignalingEvent::StateSync { snapshot, reason } => {
-                    let snapshot = *snapshot;
-                    let previous = rt_bg.ui_snapshot();
-                    if reason == "peer_resumed" {
-                        // This protocol revision does not identify which member resumed.
-                        crate::v3::reset(&rt_bg);
-                    } else if reason == "peer_left" {
-                        if let Some(old) = &previous.coord {
-                            for p in &old.peers {
-                                if !snapshot.peers.iter().any(|q| q.peer_id == p.peer_id) {
-                                    crate::v3::departed(&rt_bg, &p.peer_id);
-                                }
-                            }
-                        }
+                    let Some(cleanup) = apply_room_state_sync(&rt_bg, expected_generation, *snapshot, &reason) else { break; };
+                    if let Some(token) = cleanup {
+                        // State/ACK delivery must never wait for a capture operation which
+                        // itself expects an ACK. Cut synchronously, then clean only the
+                        // exact old pipeline under room_op.
+                        let rt = Arc::clone(&rt_bg);
+                        tauri::async_runtime::spawn(async move {
+                            cleanup_revoked_share(&rt, token).await;
+                        });
                     }
-                    if let Some(old)=previous.coord.as_ref().and_then(|c|c.share.sharer_peer_id.as_ref()) {
-                        if snapshot.share.sharer_peer_id.as_ref()!=Some(old){rt_bg.clear_playout_for_peer(&format!("screen:{old}"));}
-                    }
-                    if previous.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active
-                        && c.share.sharer_peer_id == previous.self_peer_id)
-                        && (snapshot.share.status != ShareCoordStatus::Active || snapshot.share.sharer_peer_id != previous.self_peer_id) {
-                        rt_bg.cut_local_sender();
-                        rt_bg.stop_local_share().await;
-                    }
-                    rt_bg.apply_authoritative_snapshot(snapshot);
-                    rt_bg.refresh_wake_lock();
-                    rt_bg.record_event("info", &format!("room.sync.{reason}"), None);
-                    rt_bg.emit_current_snapshot();
                 }
                 SignalingEvent::Disconnected { .. } => {
-                    crate::v3::reset(&rt_bg);
-                    rt_bg.record_event("warn", "signaling.disconnected", None);
-                    {
-                        if let Ok(mut sess) = rt_bg.session.write() {
-                            let releases = sess.on_network_reconnecting();
-                            let _ = crate::remote_safety::release_locked(rt_bg.input.as_ref(), &releases);
+                    if rt_bg.with_current_room_sync(expected_generation, || {
+                        crate::v3::reset(&rt_bg);
+                        rt_bg.record_event("warn", "signaling.disconnected", None);
+                        {
+                            if let Ok(mut sess) = rt_bg.session.write() {
+                                let releases = sess.on_network_reconnecting();
+                                let _ = crate::remote_safety::release_locked(rt_bg.input.as_ref(), &releases);
+                            }
                         }
-                    }
-                    rt_bg.cut_local_sender();
-                    rt_bg.stop_live_mic();
-                    rt_bg.emit_current_snapshot();
+                        rt_bg.cut_local_sender();
+                        rt_bg.stop_live_mic();
+                        rt_bg.emit_current_snapshot();
+                    }).is_none() { break; }
                     let _operation = tokio::select! {
                         biased;
                         _ = generation.changed() => break,
@@ -561,7 +553,9 @@ async fn join_room_locked(
                         }
                     }
                 }
-                other => emit_join_event(&rt_bg, other),
+                other => {
+                    if rt_bg.with_current_room_sync(expected_generation, || emit_join_event(&rt_bg, other)).is_none() { break; }
+                },
             }
         }
     });
@@ -577,6 +571,52 @@ async fn join_room_locked(
     );
     runtime.record_event("info", "room.joined_live", None);
     Ok(snapshot)
+}
+
+/// Approval/error events are visible during connect; authoritative state and
+/// disconnect must survive the welcome race and be processed by the room driver.
+fn buffer_join_event(runtime: &AppRuntime, pending: &mut std::collections::VecDeque<SignalingEvent>, event: SignalingEvent) {
+    match event {
+        SignalingEvent::StateSync { .. } | SignalingEvent::Disconnected { .. } => pending.push_back(event),
+        other => emit_join_event(runtime, other),
+    }
+}
+
+fn apply_room_state_sync(runtime: &AppRuntime, generation: u64, snapshot: RoomCoordSnapshot, reason: &str) -> Option<Option<(u64,u64)>> {
+    runtime.with_current_room_sync(generation, || {
+        let previous = runtime.ui_snapshot();
+        if reason == "peer_resumed" {
+            crate::v3::reset(runtime);
+        } else if reason == "peer_left" {
+            if let Some(old) = &previous.coord {
+                for p in &old.peers {
+                    if !snapshot.peers.iter().any(|q| q.peer_id == p.peer_id) {
+                        crate::v3::departed(runtime, &p.peer_id);
+                    }
+                }
+            }
+        }
+        if let Some(old)=previous.coord.as_ref().and_then(|c|c.share.sharer_peer_id.as_ref()) {
+            if snapshot.share.sharer_peer_id.as_ref()!=Some(old){runtime.clear_playout_for_peer(&format!("screen:{old}"));}
+        }
+        let cleanup = if previous.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active
+            && c.share.sharer_peer_id == previous.self_peer_id)
+            && (snapshot.share.status != ShareCoordStatus::Active || snapshot.share.sharer_peer_id != previous.self_peer_id) {
+            Some(runtime.cut_local_sender_for_cleanup())
+        } else { None };
+        runtime.apply_authoritative_snapshot(snapshot);
+        runtime.refresh_wake_lock();
+        runtime.record_event("info", &format!("room.sync.{reason}"), None);
+        runtime.emit_current_snapshot();
+        cleanup
+    })
+}
+
+async fn cleanup_revoked_share(runtime: &AppRuntime, token: (u64,u64)) {
+    let _operation=runtime.room_op.lock().await;
+    if runtime.share_transition_current(token) {
+        runtime.stop_local_share().await;
+    }
 }
 
 fn emit_join_event(runtime: &AppRuntime, event: SignalingEvent) {
@@ -3122,6 +3162,68 @@ mod tests {
         assert!(rt.raw_room_key.read().unwrap().is_none());
         assert!(!rt.has_live_signaling());
         assert!(rt.ui_snapshot().coord.is_none());
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn welcome_adjacent_authoritative_events_are_not_discarded() {
+        let (rt, dir) = test_runtime("welcome-adjacent");
+        let generation = rt.begin_room_operation();
+        room_join_impl(&rt, "TEAM-ABC".into(), None).await.unwrap();
+        let initial = rt.ui_snapshot().coord.unwrap();
+        let mut next = initial.clone();
+        next.state_epoch += 1;
+        let mut pending = std::collections::VecDeque::new();
+        buffer_join_event(&rt, &mut pending, SignalingEvent::StateSync {
+            snapshot: Box::new(next.clone()), reason: "peer_joined".into(),
+        });
+        buffer_join_event(&rt, &mut pending, SignalingEvent::Disconnected { reason: "fixture".into() });
+        let Some(SignalingEvent::StateSync {snapshot,reason}) = pending.pop_front() else { panic!("welcome-adjacent snapshot lost"); };
+        assert_eq!(rt.ui_snapshot().coord.unwrap().state_epoch, initial.state_epoch);
+        assert!(apply_room_state_sync(&rt,generation,*snapshot,&reason).is_some());
+        assert_eq!(rt.ui_snapshot().coord.unwrap().state_epoch,next.state_epoch);
+        assert!(matches!(pending.pop_front(),Some(SignalingEvent::Disconnected{..})));
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn old_share_sync_cleanup_cannot_touch_rejoined_room() {
+        let (rt,dir)=test_runtime("stale-share-cleanup");
+        let generation=rt.begin_room_operation();
+        room_join_impl(&rt,"TEAM-ABC".into(),None).await.unwrap();
+        let initial=share_start_impl(&rt,QualityPresetId::Office1080p30,ShareSourceKind::Display,"display-1".into(),false,None).await.unwrap().coord.unwrap();
+        let op=rt.room_op.lock().await;
+        let pending_token=rt.begin_share_transition().unwrap();
+        let mut stopped=initial.clone();
+        stopped.state_epoch+=1;
+        stopped.share.status=ShareCoordStatus::Idle;
+        stopped.share.sharer_peer_id=None;
+        // The old implementation awaited capture stop before applying this
+        // snapshot, blocking the state driver. Authority changes immediately.
+        let cleanup=apply_room_state_sync(&rt,generation,stopped,"share_stopped").unwrap().unwrap();
+        assert_eq!(rt.ui_snapshot().coord.unwrap().share.status,ShareCoordStatus::Idle);
+        assert!(!rt.share_transition_current(pending_token));
+        let mut task=std::pin::pin!(cleanup_revoked_share(&rt,cleanup));
+        tokio::select! {
+            biased;
+            _=&mut task => panic!("cleanup must serialize on room_op"),
+            _=tokio::task::yield_now()=>{},
+        }
+        // Model the leave/new join winning room_op before deferred cleanup.
+        rt.invalidate_room_operation();
+        rt.shutdown_room_locked().await;
+        let new_generation=rt.begin_room_operation();
+        room_join_impl(&rt,"TEAM-NEW".into(),None).await.unwrap();
+        let new_token=rt.begin_share_transition().unwrap();
+        rt.session.write().unwrap().local_share.hide_local_mirror=true;
+        drop(op);
+        task.await;
+        assert!(rt.share_transition_current(new_token));
+        assert!(rt.ui_snapshot().local_share.hide_local_mirror);
+        let before=rt.ui_snapshot().coord.unwrap();
+        assert!(apply_room_state_sync(&rt,generation,initial,"late_sync").is_none());
+        assert_eq!(rt.ui_snapshot().coord.unwrap(),before);
+        assert_eq!(*rt.room_generation.borrow(),new_generation);
         let _=std::fs::remove_dir_all(dir);
     }
 
