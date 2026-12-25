@@ -213,7 +213,12 @@ impl MediaEngine {
             self.set_share_owner(0, None);
             return;
         }
-        self.share_epoch.store(epoch, Ordering::Release);
+        let Ok(_owner) = self.share_owner.write() else {
+            return;
+        };
+        if self.share_epoch.swap(epoch, Ordering::AcqRel) != epoch {
+            self.local_share_allowed.store(false, Ordering::Release);
+        }
         self.video_tap.set_share_epoch(epoch);
     }
 
@@ -224,7 +229,11 @@ impl MediaEngine {
             return;
         };
         let epoch = if owner.is_some() { epoch } else { 0 };
-        *g = owner.cloned().filter(|_| epoch != 0);
+        let next_owner = owner.cloned().filter(|_| epoch != 0);
+        if self.share_epoch.load(Ordering::Acquire) != epoch || *g != next_owner {
+            self.local_share_allowed.store(false, Ordering::Release);
+        }
+        *g = next_owner;
         self.share_epoch.store(epoch, Ordering::Release);
         self.video_tap
             .set_share_owner(epoch, owner.map(String::as_str));
@@ -244,6 +253,23 @@ impl MediaEngine {
             allowed && self.owner_is_local(owner.as_ref()),
             Ordering::Release,
         );
+    }
+
+    /// Enable only the exact authoritative grant being acknowledged. A late async
+    /// completion for a previous epoch must not reopen an existing/new source.
+    /// A failed stale enable leaves the current gate unchanged.
+    pub fn set_local_share_allowed_at_epoch(&self, epoch: ShareEpoch) -> bool {
+        let Ok(owner) = self.share_owner.write() else {
+            return false;
+        };
+        if epoch == 0
+            || self.share_epoch.load(Ordering::Acquire) != epoch
+            || !self.owner_is_local(owner.as_ref())
+        {
+            return false;
+        }
+        self.local_share_allowed.store(true, Ordering::Release);
+        true
     }
 
     fn owner_is_local(&self, owner: Option<&PeerId>) -> bool {
@@ -1573,8 +1599,23 @@ mod tests {
         assert!(engine.may_send_share());
         engine.set_local_share_allowed(false);
         assert!(!engine.may_send_share());
-        engine.set_local_share_allowed(true);
-        engine.set_share_owner(3, Some(&"new-owner".to_owned()));
+        assert!(engine.set_local_share_allowed_at_epoch(2));
+        // A new grant to the very same owner must require a new local ack too.
+        engine.set_share_owner(3, Some(&"self".to_owned()));
+        assert!(!engine.may_send_share());
+        assert!(!engine.set_local_share_allowed_at_epoch(2));
+        assert!(!engine.may_send_share());
+        assert!(engine.set_local_share_allowed_at_epoch(3));
+        assert!(engine.may_send_share());
+        // A delayed stale ack must not revoke a legitimate current grant.
+        assert!(!engine.set_local_share_allowed_at_epoch(2));
+        assert!(engine.may_send_share());
+        // Repeated snapshots do not interrupt an already acknowledged grant.
+        engine.set_share_owner(3, Some(&"self".to_owned()));
+        assert!(engine.may_send_share());
+        engine.set_share_owner(4, Some(&"new-owner".to_owned()));
+        assert!(!engine.set_local_share_allowed_at_epoch(3));
+        assert!(!engine.set_local_share_allowed_at_epoch(4));
         assert!(!engine.push_share_audio_frame(&[10i16; 480]).await);
         assert!(!engine.push_bgra_video_frame(640, 360, &vec![128; 640 * 360 * 4], 2));
     }
