@@ -8,7 +8,7 @@
 //! - Chinese IME commit via `KEYEVENTF_UNICODE` UTF-16 pairs.
 //! - 5-second throttled UIPI detection returning `LL_E_CTRL_ELEVATED_WINDOW` when `SendInput == 0`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Mutex;
 
@@ -122,6 +122,7 @@ pub struct WinInputInjector {
     /// Remembers the effective mapped code injected for each pressed raw Web `code`
     /// so `ReleaseAction::KeyUp` always releases the exact scancode that was pressed.
     active_key_map: Mutex<HashMap<String, String>>,
+    held_buttons: Mutex<HashSet<MouseButton>>,
 }
 
 impl Default for WinInputInjector {
@@ -135,6 +136,7 @@ impl WinInputInjector {
         Self {
             uipi: ElevatedWindowNotifier::new(),
             active_key_map: Mutex::new(HashMap::new()),
+            held_buttons: Mutex::new(HashSet::new()),
         }
     }
 
@@ -153,10 +155,17 @@ impl WinInputInjector {
                 size_of::<Input>() as i32,
             )
         };
-        if sent == 0 {
-            if let Some(err) = self.uipi.try_notify() {
-                return Err(err);
+        if sent as usize != inputs.len() {
+            // Capture GetLastError immediately. SendInput does not identify UIPI
+            // reliably; an incomplete batch is never a successful delivery.
+            let os_error = std::io::Error::last_os_error();
+            if sent == 0 && os_error.raw_os_error() == Some(5) {
+                if let Some(err) = self.uipi.try_notify() {
+                    return Err(err);
+                }
             }
+            return Err(LlError::with_detail(ErrorCode::Internal,
+                format!("SendInput delivered {sent}/{}: {os_error}", inputs.len())));
         }
         Ok(())
     }
@@ -195,7 +204,7 @@ impl WinInputInjector {
 
 impl InputInjectorPort for WinInputInjector {
     fn move_abs(&self, px: i32, py: i32, bounds: DisplayBounds) -> Result<(), LlError> {
-        if bounds.coord_space != DisplayCoordSpace::WinVirtualPx {
+        if bounds.coord_space != DisplayCoordSpace::WinVirtualPx || bounds.width <= 0 || bounds.height <= 0 {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "Windows injector requires DisplayCoordSpace::WinVirtualPx",
@@ -224,6 +233,10 @@ impl InputInjectorPort for WinInputInjector {
     }
 
     fn mouse_button(&self, button: MouseButton, down: bool) -> Result<(), LlError> {
+        let mut held = self.held_buttons.lock().unwrap_or_else(|e| e.into_inner());
+        if !down && !held.contains(&button) {
+            return Ok(());
+        }
         let (flags, data) = match (button, down) {
             (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -237,10 +250,15 @@ impl InputInjectorPort for WinInputInjector {
             (MouseButton::X2, false) => (MOUSEEVENTF_XUP, XBUTTON2),
         };
         let input = Self::make_mouse_input(0, 0, data, flags);
-        self.send_inputs(&[input])
+        self.send_inputs(&[input])?;
+        if down { held.insert(button); } else { held.remove(&button); }
+        Ok(())
     }
 
     fn mouse_wheel(&self, dx: f64, dy: f64) -> Result<(), LlError> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         let mut inputs = Vec::with_capacity(2);
         if dy.abs() > f64::EPSILON {
             // Web WheelEvent deltaY > 0 scrolls down; Win32 WHEEL_DELTA < 0 scrolls down.
@@ -287,21 +305,13 @@ impl InputInjectorPort for WinInputInjector {
     }
 
     fn key_event(&self, code: &str, down: bool, smart_cross_os_map: bool) -> Result<(), LlError> {
-        let effective_code: String = {
-            let mut map = self
-                .active_key_map
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if down {
-                let mapped = map_key_code_cross_os(code, smart_cross_os_map, Platform::Windows);
-                map.insert(code.to_owned(), mapped.to_owned());
-                mapped.to_owned()
-            } else if let Some(prev) = map.remove(code) {
-                prev
-            } else {
-                map_key_code_cross_os(code, smart_cross_os_map, Platform::Windows).to_owned()
-            }
-        };
+        let mut map = self.active_key_map.lock().unwrap_or_else(|e| e.into_inner());
+        // A release from this adapter must correspond to a press the OS accepted.
+        if !down && !map.contains_key(code) {
+            return Ok(());
+        }
+        let effective_code = map.get(code).cloned().unwrap_or_else(||
+            map_key_code_cross_os(code, smart_cross_os_map, Platform::Windows).to_owned());
 
         let Some(scan) = web_code_to_win_scancode(&effective_code) else {
             return Ok(());
@@ -315,10 +325,19 @@ impl InputInjectorPort for WinInputInjector {
             flags |= KEYEVENTF_KEYUP;
         }
         let input = Self::make_key_input(scan.scancode, flags);
-        self.send_inputs(&[input])
+        self.send_inputs(&[input])?;
+        if down {
+            map.insert(code.to_owned(), effective_code);
+        } else {
+            map.remove(code);
+        }
+        Ok(())
     }
 
     fn ime_commit(&self, text: &str) -> Result<(), LlError> {
+        if text.len() > 512 {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         if text.is_empty() {
             return Ok(());
         }

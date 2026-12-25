@@ -215,7 +215,7 @@ impl MacInputInjector {
 impl InputInjectorPort for MacInputInjector {
     fn move_abs(&self, px: i32, py: i32, bounds: DisplayBounds) -> Result<(), LlError> {
         Self::ensure_accessibility()?;
-        if bounds.coord_space != DisplayCoordSpace::MacGlobalPt {
+        if bounds.coord_space != DisplayCoordSpace::MacGlobalPt || bounds.width <= 0 || bounds.height <= 0 {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "macOS injector requires DisplayCoordSpace::MacGlobalPt logical points",
@@ -268,15 +268,11 @@ impl InputInjectorPort for MacInputInjector {
 
     fn mouse_button(&self, button: MouseButton, down: bool) -> Result<(), LlError> {
         Self::ensure_accessibility()?;
-        let pt = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if down {
-                st.held_buttons.insert(button);
-            } else {
-                st.held_buttons.remove(&button);
-            }
-            Self::current_cursor_point(&mut st)
-        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !down && !st.held_buttons.contains(&button) {
+            return Ok(());
+        }
+        let pt = Self::current_cursor_point(&mut st);
 
         let (ev_type, cg_btn) = match (button, down) {
             (MouseButton::Left, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT),
@@ -293,11 +289,16 @@ impl InputInjectorPort for MacInputInjector {
 
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pt, cg_btn);
-            Self::post_and_release(ev)
+            Self::post_and_release(ev)?;
         }
+        if down { st.held_buttons.insert(button); } else { st.held_buttons.remove(&button); }
+        Ok(())
     }
 
     fn mouse_wheel(&self, dx: f64, dy: f64) -> Result<(), LlError> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         Self::ensure_accessibility()?;
         // Web WheelEvent deltaY > 0 scrolls down; CoreGraphics wheel1 < 0 scrolls down.
         let wheel_y = (-dy).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
@@ -319,39 +320,39 @@ impl InputInjectorPort for MacInputInjector {
 
     fn key_event(&self, code: &str, down: bool, smart_cross_os_map: bool) -> Result<(), LlError> {
         Self::ensure_accessibility()?;
-        let (effective_code, flags) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let effective = if down {
-                let mapped = map_key_code_cross_os(code, smart_cross_os_map, Platform::Macos);
-                st.active_key_map
-                    .insert(code.to_owned(), mapped.to_owned());
-                st.held_effective_keys.insert(mapped.to_owned());
-                mapped.to_owned()
-            } else {
-                let prev = st.active_key_map.remove(code).unwrap_or_else(|| {
-                    map_key_code_cross_os(code, smart_cross_os_map, Platform::Macos).to_owned()
-                });
-                st.held_effective_keys.remove(&prev);
-                prev
-            };
-            let flags = st.modifier_flags();
-            (effective, flags)
-        };
-
-        let Some(keycode) = web_code_to_mac_keycode(&effective_code) else {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !down && !st.active_key_map.contains_key(code) {
             return Ok(());
+        }
+        let effective = st.active_key_map.get(code).cloned().unwrap_or_else(||
+            map_key_code_cross_os(code, smart_cross_os_map, Platform::Macos).to_owned());
+        let Some(keycode) = web_code_to_mac_keycode(&effective) else {
+            return Err(LlError::new(ErrorCode::InvalidState));
         };
 
         unsafe {
             let ev = CGEventCreateKeyboardEvent(ptr::null(), keycode, down);
-            if !ev.is_null() && flags != 0 {
-                CGEventSetFlags(ev, flags);
+            if ev.is_null() {
+                return Err(LlError::with_detail(ErrorCode::Internal, "CGEventCreateKeyboardEvent failed"));
             }
+            if down {
+                st.active_key_map.insert(code.to_owned(), effective.clone());
+                st.held_effective_keys.insert(effective);
+            } else {
+                st.active_key_map.remove(code);
+                if !st.active_key_map.values().any(|other| other == &effective) {
+                    st.held_effective_keys.remove(&effective);
+                }
+            }
+            CGEventSetFlags(ev, st.modifier_flags());
             Self::post_and_release(ev)
         }
     }
 
     fn ime_commit(&self, text: &str) -> Result<(), LlError> {
+        if text.len() > 512 {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         Self::ensure_accessibility()?;
         if text.is_empty() {
             return Ok(());

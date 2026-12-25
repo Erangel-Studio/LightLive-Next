@@ -24,6 +24,7 @@ pub enum GamepadDriverStatus {
     Ready,
     /// Windows host does not have ViGEmBus installed.
     VigemMissing { hint: String },
+    DriverUnavailable { hint: String },
     /// Host OS (e.g. macOS or Linux) does not support virtual Xbox gamepad injection.
     UnsupportedHostOs { host_os: String, hint: String },
 }
@@ -36,7 +37,7 @@ impl GamepadDriverStatus {
     pub fn user_hint_zh(&self) -> Option<&str> {
         match self {
             Self::Ready => None,
-            Self::VigemMissing { hint } | Self::UnsupportedHostOs { hint, .. } => {
+            Self::VigemMissing { hint } | Self::DriverUnavailable { hint } | Self::UnsupportedHostOs { hint, .. } => {
                 Some(hint.as_str())
             }
         }
@@ -163,7 +164,7 @@ impl MockGamepadInjector {
         let status = self.driver_status();
         match status {
             GamepadDriverStatus::Ready => Ok(()),
-            GamepadDriverStatus::VigemMissing { hint }
+            GamepadDriverStatus::VigemMissing { hint } | GamepadDriverStatus::DriverUnavailable { hint }
             | GamepadDriverStatus::UnsupportedHostOs { hint, .. } => {
                 Err(LlError::with_detail(ErrorCode::InvalidState, hint))
             }
@@ -230,191 +231,101 @@ impl GamepadInjector for MockGamepadInjector {
     }
 }
 
-/// Platform-aware virtual gamepad injector:
-/// - **Windows**: Probes local ViGEmBus driver availability cleanly using only `std` (no extra
-///   crates required in `Cargo.toml`) and exposes a ViGEm bridge stub when present.
-/// - **macOS / Linux**: Reports [`GamepadDriverStatus::UnsupportedHostOs`] for virtual Xbox
-///   injection on the host, while physical controller reading from macOS clients to a Windows
-///   host remains supported via the browser Gamepad API / native bridge.
+/// The Windows backend opens the bus and keeps a device handle per logical slot.
+/// No controller is plugged when probing availability or constructing this object.
+#[derive(Default)]
 pub struct PlatformGamepadInjector {
     #[cfg(target_os = "windows")]
-    vigem_available: bool,
-    #[cfg(target_os = "windows")]
-    slots: Mutex<BTreeSet<u8>>,
-    #[cfg(target_os = "windows")]
-    last_reports: Mutex<HashMap<u8, GamepadStateFrame>>,
-}
-
-impl Default for PlatformGamepadInjector {
-    fn default() -> Self {
-        Self::new()
-    }
+    devices: Mutex<HashMap<u8, vigem_client::Xbox360Wired<vigem_client::Client>>>,
 }
 
 impl PlatformGamepadInjector {
     pub fn new() -> Self {
-        #[cfg(target_os = "windows")]
-        {
-            Self {
-                vigem_available: probe_windows_vigem_driver(),
-                slots: Mutex::new(BTreeSet::new()),
-                last_reports: Mutex::new(HashMap::new()),
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Self {}
-        }
+        Self::default()
     }
 
-    /// Probes whether the ViGEmBus kernel driver is installed on Windows.
-    /// Always returns `false` on non-Windows platforms.
+    /// Requires a reachable driver of a compatible version, not a file on disk.
     pub fn is_vigem_driver_installed() -> bool {
         #[cfg(target_os = "windows")]
-        {
-            probe_windows_vigem_driver()
+        { vigem_client::Client::connect().is_ok() }
+        #[cfg(not(target_os = "windows"))]
+        { false }
+    }
+
+    fn validate(slot: u8) -> Result<(), LlError> {
+        if !GamepadStateFrame::is_valid_slot(slot) {
+            return Err(LlError::with_detail(ErrorCode::InvalidState, "gamepad slot outside 0..=3"));
         }
         #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
+        { Err(LlError::with_detail(ErrorCode::InvalidState, UNSUPPORTED_HOST_OS_HINT_ZH)) }
+        #[cfg(target_os = "windows")]
+        { Ok(()) }
     }
 }
 
 #[cfg(target_os = "windows")]
-fn probe_windows_vigem_driver() -> bool {
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let driver_path = sys_root
-        .join("System32")
-        .join("drivers")
-        .join("ViGEmBus.sys");
-    driver_path.exists()
+fn driver_error(err: vigem_client::Error) -> LlError {
+    LlError::with_detail(ErrorCode::InvalidState, format!("ViGEmBus: {err}"))
 }
 
 impl GamepadInjector for PlatformGamepadInjector {
     fn plug_in(&self, slot: u8) -> Result<(), LlError> {
-        if !GamepadStateFrame::is_valid_slot(slot) {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                format!("gamepad slot {} out of range 0..=3", slot),
-            ));
-        }
-
+        Self::validate(slot)?;
         #[cfg(target_os = "windows")]
         {
-            if !self.vigem_available {
-                return Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    VIGEM_MISSING_HINT_ZH,
-                ));
+            let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            if let std::collections::hash_map::Entry::Vacant(entry) = devices.entry(slot) {
+                let client = vigem_client::Client::connect().map_err(driver_error)?;
+                let mut device = vigem_client::Xbox360Wired::new(client, vigem_client::TargetId::XBOX360_WIRED);
+                device.plugin().map_err(driver_error)?;
+                // Never wait indefinitely for hardware readiness under this lock.
+                // Until it is ready, update returns a driver error, not fake success.
+                entry.insert(device);
             }
-            self.slots
-                .lock()
-                .expect("platform gamepad slots lock poisoned")
-                .insert(slot);
-            Ok(())
         }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = slot;
-            Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                UNSUPPORTED_HOST_OS_HINT_ZH,
-            ))
-        }
+        Ok(())
     }
 
     fn unplug(&self, slot: u8) -> Result<(), LlError> {
-        if !GamepadStateFrame::is_valid_slot(slot) {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                format!("gamepad slot {} out of range 0..=3", slot),
-            ));
-        }
-
+        Self::validate(slot)?;
         #[cfg(target_os = "windows")]
         {
-            self.slots
-                .lock()
-                .expect("platform gamepad slots lock poisoned")
-                .remove(&slot);
-            self.last_reports
-                .lock()
-                .expect("platform gamepad reports lock poisoned")
-                .remove(&slot);
-            Ok(())
+            let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(device) = devices.get_mut(&slot) {
+                device.unplug().map_err(driver_error)?;
+                devices.remove(&slot);
+            }
         }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = slot;
-            Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                UNSUPPORTED_HOST_OS_HINT_ZH,
-            ))
-        }
+        Ok(())
     }
 
     fn submit_report(&self, frame: &GamepadStateFrame) -> Result<(), LlError> {
-        if !GamepadStateFrame::is_valid_slot(frame.slot) {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                format!("gamepad slot {} out of range 0..=3", frame.slot),
-            ));
-        }
-
+        Self::validate(frame.slot)?;
         #[cfg(target_os = "windows")]
         {
-            if !self.vigem_available {
-                return Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    VIGEM_MISSING_HINT_ZH,
-                ));
-            }
-            let plugged = self
-                .slots
-                .lock()
-                .expect("platform gamepad slots lock poisoned")
-                .contains(&frame.slot);
-            if !plugged {
-                return Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    format!("gamepad slot {} is not plugged in", frame.slot),
-                ));
-            }
-            self.last_reports
-                .lock()
-                .expect("platform gamepad reports lock poisoned")
-                .insert(frame.slot, *frame);
-            Ok(())
+            let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            let device = devices.get_mut(&frame.slot).ok_or_else(||
+                LlError::with_detail(ErrorCode::InvalidState, "gamepad slot not plugged"))?;
+            device.update(&vigem_client::XGamepad {
+                buttons: vigem_client::XButtons { raw: frame.buttons },
+                left_trigger: frame.lt, right_trigger: frame.rt, thumb_lx: frame.lx,
+                thumb_ly: frame.ly, thumb_rx: frame.rx, thumb_ry: frame.ry,
+            }).map_err(driver_error)?;
         }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = frame;
-            Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                UNSUPPORTED_HOST_OS_HINT_ZH,
-            ))
-        }
+        Ok(())
     }
 
     fn driver_status(&self) -> GamepadDriverStatus {
         #[cfg(target_os = "windows")]
         {
-            if self.vigem_available {
-                GamepadDriverStatus::Ready
-            } else {
-                GamepadDriverStatus::vigem_missing_default()
+            match vigem_client::Client::connect() {
+                Ok(_) => GamepadDriverStatus::Ready,
+                Err(vigem_client::Error::BusNotFound) => GamepadDriverStatus::vigem_missing_default(),
+                Err(e) => GamepadDriverStatus::DriverUnavailable { hint: format!("无法使用 ViGEmBus 驱动：{e}") },
             }
         }
         #[cfg(not(target_os = "windows"))]
-        {
-            GamepadDriverStatus::unsupported_host_default(std::env::consts::OS)
-        }
+        { GamepadDriverStatus::unsupported_host_default(std::env::consts::OS) }
     }
 }
 
@@ -488,7 +399,7 @@ mod tests {
             let status = platform.driver_status();
             assert!(matches!(
                 status,
-                GamepadDriverStatus::Ready | GamepadDriverStatus::VigemMissing { .. }
+                GamepadDriverStatus::Ready | GamepadDriverStatus::VigemMissing { .. } | GamepadDriverStatus::DriverUnavailable { .. }
             ));
         }
     }

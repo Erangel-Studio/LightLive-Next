@@ -162,9 +162,7 @@ mod mac_native {
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
         fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-        fn CFRunLoopRun();
-        fn CFRunLoopStop(rl: CFRunLoopRef);
-        fn CFRetain(cf: *const c_void) -> *const c_void;
+        fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: u8) -> i32;
         fn CFRelease(cf: *const c_void);
     }
 
@@ -239,7 +237,6 @@ mod mac_native {
     }
 
     pub struct MacSessionPowerHandle {
-        run_loop_addr: usize,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -248,14 +245,13 @@ mod mac_native {
             callback: SessionPowerCallback,
             stopped: Arc<AtomicBool>,
         ) -> Result<Self, LlError> {
-            let (tx, rx) = mpsc::channel::<usize>();
+            let (tx, rx) = mpsc::channel::<bool>();
 
             let thread = thread::Builder::new()
                 .name("ll-session-power-mac".into())
                 .spawn(move || unsafe {
                     let run_loop = CFRunLoopGetCurrent();
-                    CFRetain(run_loop as *const c_void);
-                    let _ = tx.send(run_loop as usize);
+
 
                     let mut ctx = Box::new(CallbackContext {
                         callback,
@@ -303,8 +299,13 @@ mod mac_native {
                         ptr::null_mut()
                     };
 
-                    if !ctx.stopped.load(Ordering::SeqCst) {
-                        CFRunLoopRun();
+                    let ready = !power_source.is_null() && !center.is_null() && !lock_name.is_null();
+                    let consumer = tx.send(ready).is_ok();
+                    // A CFRunLoopStop just before CFRunLoopRun is lost. A bounded
+                    // run observes the durable stop flag within one slice, including
+                    // when the consumer stops before the thread enters the loop.
+                    while ready && consumer && !ctx.stopped.load(Ordering::SeqCst) {
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
                     }
 
                     // Teardown
@@ -326,28 +327,25 @@ mod mac_native {
                     if !lock_name.is_null() {
                         CFRelease(lock_name);
                     }
-                    CFRelease(run_loop as *const c_void);
                 })
                 .map_err(|e| {
                     LlError::with_detail(ErrorCode::Internal, format!("session monitor spawn: {e}"))
                 })?;
 
-            let run_loop_addr = rx.recv().map_err(|_| {
+            let ready = rx.recv().map_err(|_| {
                 LlError::with_detail(ErrorCode::Internal, "mac session monitor failed to initialize")
             })?;
 
+            if !ready {
+                let _ = thread.join();
+                return Err(LlError::with_detail(ErrorCode::Internal, "mac session power notifications unavailable"));
+            }
             Ok(Self {
-                run_loop_addr,
                 thread: Some(thread),
             })
         }
 
         pub fn stop(mut self) {
-            if self.run_loop_addr != 0 {
-                unsafe {
-                    CFRunLoopStop(self.run_loop_addr as CFRunLoopRef);
-                }
-            }
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
             }
@@ -374,7 +372,6 @@ mod win_native {
     type LPARAM = isize;
     type LRESULT = isize;
 
-    const HWND_MESSAGE: HWND = (-3isize) as HWND;
     const WM_CLOSE: u32 = 0x0010;
     const WM_DESTROY: u32 = 0x0002;
     const WM_POWERBROADCAST: u32 = 0x0218;
@@ -542,7 +539,7 @@ mod win_native {
                         0,
                         0,
                         0,
-                        HWND_MESSAGE,
+                        ptr::null_mut(), // message-only windows do not receive broadcast power events
                         ptr::null_mut(),
                         h_instance,
                         ptr::null_mut(),
@@ -555,7 +552,14 @@ mod win_native {
                     let ctx = Box::new(WinContext { callback, stopped });
                     let ctx_ptr = Box::into_raw(ctx);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
-                    let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+                    if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
+                        let os_error = std::io::Error::last_os_error();
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        DestroyWindow(hwnd);
+                        drop(Box::from_raw(ctx_ptr));
+                        let _ = tx.send(Err(format!("WTSRegisterSessionNotification failed: {os_error}")));
+                        return;
+                    }
 
                     let _ = tx.send(Ok(hwnd as usize));
 

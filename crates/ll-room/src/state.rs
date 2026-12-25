@@ -25,6 +25,7 @@ pub struct RoomSession {
     pub guard: RemoteGuard,
     // A snapshot from a previous connection cannot restore the old grant.
     disconnected_control_epoch: Option<ll_proto::ControlEpoch>,
+    awaiting_fresh_control_request: bool,
 }
 
 impl RoomSession {
@@ -41,6 +42,7 @@ impl RoomSession {
         self.local_control = LocalControlUi::default();
         self.chat.clear();
         self.disconnected_control_epoch = None;
+        self.awaiting_fresh_control_request = false;
     }
 
     pub fn on_welcome(&mut self, self_peer_id: PeerId, snapshot: RoomCoordSnapshot) {
@@ -50,8 +52,15 @@ impl RoomSession {
     }
 
     pub fn apply_coord_snapshot(&mut self, mut snapshot: RoomCoordSnapshot) {
-        if self.disconnected_control_epoch.is_some_and(|epoch|
-            snapshot.control.control_epoch <= epoch && snapshot.control.status != ControlCoordStatus::None) {
+        // A new server snapshot after a reconnect is not evidence that the user
+        // requested/accepted a new control grant. Require a fresh request first.
+        if self.phase == RoomPhase::Active && snapshot.control.status == ControlCoordStatus::Pending
+            && snapshot.control.pending_request.is_some() {
+            self.awaiting_fresh_control_request = false;
+        }
+        let is_grant = matches!(snapshot.control.status, ControlCoordStatus::Active | ControlCoordStatus::Paused);
+        if is_grant && (self.awaiting_fresh_control_request || self.disconnected_control_epoch
+            .is_some_and(|epoch| snapshot.control.control_epoch <= epoch)) {
             snapshot.control = ll_proto::ControlCoordState {
                 control_epoch: snapshot.control.control_epoch, ..Default::default()
             };
@@ -84,9 +93,9 @@ impl RoomSession {
                 }
             }
             ControlCoordStatus::Active => {
-                if self_id == snapshot.control.host_peer_id.as_deref() {
+                if self_id.is_some() && self_id == snapshot.control.host_peer_id.as_deref() {
                     self.local_control.view_mode = ControlViewMode::HostActive;
-                } else if self_id == snapshot.control.controller_peer_id.as_deref() {
+                } else if self_id.is_some() && self_id == snapshot.control.controller_peer_id.as_deref() {
                     // Never auto-jump into L3b active focus!
                     if self.local_control.view_mode != ControlViewMode::L3bActive {
                         self.local_control.view_mode = ControlViewMode::L3aStandby;
@@ -97,9 +106,9 @@ impl RoomSession {
             }
             ControlCoordStatus::Paused => {
                 self.local_control.relative_mouse_locked = false;
-                if self_id == snapshot.control.host_peer_id.as_deref() {
+                if self_id.is_some() && self_id == snapshot.control.host_peer_id.as_deref() {
                     self.local_control.view_mode = ControlViewMode::HostPaused;
-                } else if self_id == snapshot.control.controller_peer_id.as_deref() {
+                } else if self_id.is_some() && self_id == snapshot.control.controller_peer_id.as_deref() {
                     self.local_control.view_mode = ControlViewMode::L3aStandby;
                 } else {
                     self.local_control.view_mode = ControlViewMode::None;
@@ -134,7 +143,7 @@ impl RoomSession {
         if self.phase == RoomPhase::Reconnecting && !muted {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
-        if !muted && self.local_voice.mic_perm == MicPermState::Denied {
+        if !muted && matches!(self.local_voice.mic_perm, MicPermState::Denied | MicPermState::PermanentlyDenied) {
             return Err(LlError::new(ErrorCode::MicPermDenied));
         }
         self.local_voice.muted = muted;
@@ -142,16 +151,17 @@ impl RoomSession {
     }
 
     pub fn set_peer_volume(&mut self, peer_id: PeerId, gain: f32) {
+        if !gain.is_finite() { return; }
         self.local_voice
             .peer_volumes
             .insert(peer_id, gain.clamp(0.0, 2.0));
     }
 
     pub fn set_share_gains(&mut self, send_gain: Option<f32>, recv_gain: Option<f32>) {
-        if let Some(g) = send_gain {
+        if let Some(g) = send_gain.filter(|v| v.is_finite()) {
             self.local_voice.send_share_gain = g.clamp(0.0, 1.0);
         }
-        if let Some(g) = recv_gain {
+        if let Some(g) = recv_gain.filter(|v| v.is_finite()) {
             self.local_voice.recv_share_gain = g.clamp(0.0, 1.0);
         }
     }
@@ -160,6 +170,7 @@ impl RoomSession {
         if self.phase == RoomPhase::Active {
             self.phase = RoomPhase::Reconnecting;
             self.disconnected_control_epoch = self.coord.as_ref().map(|c| c.control.control_epoch);
+            self.awaiting_fresh_control_request = true;
             self.local_voice.muted = true;
             // Never preserve L3 across network drops
             let (_, releases) = self.guard.revoke(RevokeReason::NetworkDisconnect);
@@ -180,6 +191,8 @@ impl RoomSession {
     /// Triggered by global emergency hotkey: revokes control -> L2 and shows persistent red banner.
     pub fn on_emergency_hotkey(&mut self) -> Vec<crate::remote_guard::ReleaseAction> {
         let (_ep, releases) = self.guard.revoke(RevokeReason::EmergencyHotkey);
+        self.disconnected_control_epoch = self.coord.as_ref().map(|c| c.control.control_epoch);
+        self.awaiting_fresh_control_request = true;
         self.local_control.view_mode = ControlViewMode::None;
         self.local_control.relative_mouse_locked = false;
         self.local_control.mini_pill_visible = false;
@@ -243,6 +256,7 @@ impl RoomSession {
         self.local_control = LocalControlUi::default();
         self.chat.clear();
         self.disconnected_control_epoch = None;
+        self.awaiting_fresh_control_request = false;
         releases
     }
 
@@ -362,7 +376,9 @@ mod tests {
         assert!(sess.on_network_reconnecting().is_empty());
         assert!(sess.set_muted(false).is_err());
         assert!(sess.local_voice.muted);
-        sess.on_network_reconnected(coord);
+        sess.on_network_reconnected(coord.clone());
+        coord.control.control_epoch += 1;
+        sess.apply_coord_snapshot(coord);
         assert_eq!(sess.local_control.view_mode, ControlViewMode::None);
         assert!(sess.set_control_focus(true, true).is_err());
         assert_eq!(sess.chat.messages_meta().len(), 1);
@@ -384,6 +400,18 @@ mod tests {
 
         sess.dismiss_emergency_banner();
         assert!(!sess.local_control.emergency_still_sharing_banner);
+    }
+
+    #[test]
+    fn denied_mic_and_invalid_gains_do_not_change_audio_state() {
+        let mut sess = RoomSession::new();
+        sess.local_voice.mic_perm = MicPermState::PermanentlyDenied;
+        assert_eq!(sess.set_muted(false).unwrap_err().code, ErrorCode::MicPermDenied);
+        assert!(sess.local_voice.muted);
+        sess.set_peer_volume("p".into(), f32::NAN);
+        sess.set_share_gains(Some(f32::NAN), Some(f32::INFINITY));
+        assert!(sess.local_voice.peer_volumes.is_empty());
+        assert_eq!((sess.local_voice.send_share_gain, sess.local_voice.recv_share_gain), (1., 1.));
     }
 
     #[test]
