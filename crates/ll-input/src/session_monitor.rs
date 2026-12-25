@@ -356,6 +356,7 @@ mod mac_native {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::upper_case_acronyms)]
 mod win_native {
     use std::ffi::c_void;
     use std::ptr;

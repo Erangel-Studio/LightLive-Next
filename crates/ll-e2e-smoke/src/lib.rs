@@ -55,7 +55,12 @@ mod tests {
             std::process::id()
         ));
 
-        let child = Command::new("pnpm")
+        let pnpm_bin = if cfg!(target_os = "windows") {
+            "pnpm.cmd"
+        } else {
+            "pnpm"
+        };
+        let child = Command::new(pnpm_bin)
             .args([
                 "exec",
                 "wrangler",

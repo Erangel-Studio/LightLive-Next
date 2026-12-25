@@ -32,10 +32,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest]
+        os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install JS workspace deps (for wrangler E2E smoke)
+        run: pnpm install --frozen-lockfile
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -89,7 +99,7 @@ jobs:
           - os: windows-latest
             platform_key: windows-x64
             target: x86_64-pc-windows-msvc
-          - os: macos-14
+          - os: macos-15
             platform_key: macos-aarch64
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
