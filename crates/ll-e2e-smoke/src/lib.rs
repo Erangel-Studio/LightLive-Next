@@ -504,6 +504,7 @@ mod tests {
 
         engine_a.set_share_owner(epoch1, Some(&peer_a));
         engine_b.set_share_owner(epoch1, Some(&peer_a));
+        engine_a.set_local_share_allowed(true);
         engine_a.start_screen_video(width, height, QualityPresetId::Game720p60)
             .await.expect("start synthetic video after share grant");
         // Real libwebrtc encode + DTLS/SRTP + receive tap over live local wire.
@@ -614,6 +615,8 @@ mod tests {
             Some(peer_a.as_str())
         );
         assert_eq!(snap_cancel.share.share_epoch, epoch1);
+        engine_a.set_local_share_allowed(false);
+        assert!(!engine_a.push_bgra_video_frame(width, height, &bgra, origin_us + (frame_index + 2) * 33_333));
 
         // 8. Sanitized diagnostic zero-leak check + clean room_leave
         let diag = DiagnosticReport {
