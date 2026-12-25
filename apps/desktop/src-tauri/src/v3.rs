@@ -653,8 +653,15 @@ fn parse_wire(bytes: &[u8]) -> Option<Wire> {
     serde_json::from_slice(bytes).ok()
 }
 
+pub(crate) fn inbound_epoch(rt: &AppRuntime, peer: &str) -> Result<u64, LlError> {epoch(rt,peer)}
+
+#[cfg(test)]
 pub async fn receive(rt: &Arc<AppRuntime>, peer: &str, bytes: &[u8]) -> Result<(), LlError> {
-    let gen = epoch(rt, peer)?;
+    receive_at_epoch(rt,peer,bytes,epoch(rt,peer)?).await
+}
+
+pub(crate) async fn receive_at_epoch(rt: &Arc<AppRuntime>, peer: &str, bytes: &[u8], gen:u64) -> Result<(), LlError> {
+    current(rt,peer,gen)?;
     if bytes.len() > FILE_CHUNK_SIZE + FILE_CHUNK_HEADER_LEN {
         return Err(invalid("文件通道消息超限"));
     }

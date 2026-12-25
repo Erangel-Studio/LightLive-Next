@@ -64,7 +64,7 @@ pub const EVENT_AUDIO_LEVELS: &str = "ll://audio_levels";
 pub const EVENT_MEDIA_STATS: &str = "ll://media_stats";
 
 pub type SharedOutboundSignalRx = Arc<AsyncMutex<mpsc::UnboundedReceiver<OutboundSignal>>>;
-pub type SharedInboundMediaRx = Arc<AsyncMutex<mpsc::UnboundedReceiver<InboundMediaEvent>>>;
+pub type SharedInboundMediaRx = Arc<AsyncMutex<Option<ll_media::inbound::InboundMediaReceiver>>>;
 
 /// OS resource and logical state are transitioned under the same lock. A
 /// release cannot overtake an in-flight acquisition or leave an orphan.
@@ -587,7 +587,7 @@ impl AppRuntime {
                 .map(|rx| Arc::new(AsyncMutex::new(rx)));
             let in_rx = engine
                 .take_inbound_events()
-                .map(|rx| Arc::new(AsyncMutex::new(rx)));
+                .map(|rx| Arc::new(AsyncMutex::new(Some(rx))));
             let port: Arc<dyn MediaEnginePort> = engine.clone();
             (port, Some(engine), out_rx, in_rx)
         } else {
@@ -890,6 +890,7 @@ impl AppRuntime {
         gate.0 = gate.0.wrapping_add(1);
         let mut generation = 0;
         self.room_generation.send_modify(|g| { *g = g.wrapping_add(1); generation = *g; });
+        if let Some(media)=&self.real_media {media.set_inbound_host_generation(generation);}
         generation
     }
 
@@ -899,6 +900,7 @@ impl AppRuntime {
         gate.1=true;
         gate.0=gate.0.wrapping_add(1);
         self.room_generation.send_modify(|g| *g = g.wrapping_add(1));
+        if let Some(media)=&self.real_media {media.set_inbound_host_generation(*self.room_generation.borrow());}
         self.close_local_sender_locked();
         self.mic_generation.fetch_add(1,Ordering::SeqCst);
         self.mic_muted.store(true,Ordering::Release);
@@ -1452,120 +1454,125 @@ impl AppRuntime {
         }
     }
 
-    /// Starts the single background consumer for inbound `MediaEngine` SCTP events
-    /// (chat text/image/ack, remote control reliable/realtime, connection transitions).
+    /// True only for a live member of the exact current room. Call under room_sync_gate
+    /// alongside the media transport stamp, rather than trusting a queued peer ID alone.
+    fn current_inbound_member(s: &ll_room::RoomSession, stamp: &ll_media::inbound::InboundStamp) -> bool {
+        stamp.is_current() && s.phase == RoomPhase::Active
+            && s.self_peer_id.as_deref() != Some(stamp.peer_id())
+            && s.coord.as_ref().is_some_and(|coord| coord.peers.iter().any(|p|p.peer_id == stamp.peer_id()))
+    }
+
+    /// Dedicated bounded control, chat and file consumers. Awaiting a file-channel
+    /// reply never delays an input release; a saturated peer is revoked/reconnected.
     pub fn start_inbound_media_pump(self: &Arc<Self>) {
-        let Some(rx_arc) = self.inbound_media_rx.clone() else {
-            return;
-        };
+        let Some(rx_arc) = self.inbound_media_rx.clone() else { return; };
         let rt = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            let mut rx = rx_arc.lock().await;
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    InboundMediaEvent::ChatText {
-                        peer_id,
-                        msg_id,
-                        sent_at_ms,
-                        body,
-                    } => {
-                        let changed = rt
-                            .session
-                            .write()
-                            .ok()
-                            .and_then(|mut s| {
-                                s.chat
-                                    .push_text(msg_id, peer_id, sent_at_ms, body, &[], false)
-                                    .ok()
-                            })
-                            .unwrap_or(false);
-                        if changed {
-                            rt.emit_current_snapshot();
-                        }
-                    }
-                    InboundMediaEvent::ChatImage(img) => {
-                        let changed = rt
-                            .session
-                            .write()
-                            .ok()
-                            .and_then(|mut s| {
-                                let thumb = img.bytes.clone();
-                                s.chat
-                                    .push_image(
-                                        img.msg_id,
-                                        img.peer_id,
-                                        img.sent_at_ms,
-                                        img.mime,
-                                        img.width,
-                                        img.height,
-                                        thumb,
-                                        img.bytes,
-                                        &[],
-                                        false,
-                                    )
-                                    .ok()
-                            })
-                            .unwrap_or(false);
-                        if changed {
-                            rt.emit_current_snapshot();
-                        }
-                    }
-                    InboundMediaEvent::ChatAck {
-                        peer_id,
-                        msg_id,
-                        ok,
-                    } => {
-                        if ok {
-                            if let Ok(mut s) = rt.session.write() {
-                                s.chat.ack_from_peer(&msg_id, &peer_id);
+            let Some(rx)=rx_arc.lock().await.take() else {return;};
+            let (mut control,mut chat,mut file)=rx.split();
+            let chat_rt=Arc::clone(&rt);
+            tauri::async_runtime::spawn(async move {
+                while let Some(envelope)=chat.recv().await {
+                    let (stamp,event,_permit,receipt)=envelope.into_parts();
+                    let accepted=chat_rt.with_current_room_sync(stamp.host_generation(),|| {
+                        let Ok(mut session)=chat_rt.session.write() else {return None;};
+                        if !Self::current_inbound_member(&session,&stamp){return None;}
+                        match event {
+                            InboundMediaEvent::ChatText{peer_id,msg_id,sent_at_ms,body}=>session.chat.push_text(msg_id,peer_id,sent_at_ms,body,&[],false).ok(),
+                            InboundMediaEvent::ChatImage(img)=>{
+                                let thumb=img.bytes.clone();
+                                session.chat.push_image(img.msg_id,img.peer_id,img.sent_at_ms,img.mime,img.width,img.height,thumb,img.bytes,&[],false).ok()
                             }
-                            rt.emit_current_snapshot();
+                            InboundMediaEvent::ChatAck{peer_id,msg_id,ok}=>{
+                                if ok {session.chat.ack_from_peer(&msg_id,&peer_id);}
+                                Some(ok)
+                            }
+                            _=>None,
+                        }
+                    }).flatten();
+                    if let Some(receipt)=receipt {receipt.finish(accepted.is_some());}
+                    if accepted==Some(true) {chat_rt.emit_current_snapshot();}
+                }
+            });
+            let file_rt=Arc::clone(&rt);
+            tauri::async_runtime::spawn(async move {
+                while let Some(envelope)=file.recv().await {
+                    let (stamp,event,_permit,_receipt)=envelope.into_parts();
+                    if let InboundMediaEvent::FileChunk{peer_id,bytes}=event {
+                        let epoch=file_rt.with_current_room_sync(stamp.host_generation(),|| {
+                            let valid=file_rt.session.read().is_ok_and(|s|Self::current_inbound_member(&s,&stamp));
+                            if !valid{return None;}
+                            crate::v3::inbound_epoch(&file_rt,&peer_id).ok()
+                        }).flatten();
+                        if let Some(epoch)=epoch {
+                            if crate::v3::receive_at_epoch(&file_rt,&peer_id,&bytes,epoch).await.is_err(){
+                                file_rt.record_event("warn","v3.invalid_or_unconsented_frame",None);
+                            }
                         }
                     }
-                    InboundMediaEvent::CtrlReliable { peer_id, msg } => {
-                        if matches!(msg, CtrlReliableMsg::ViewerQualityPref { .. }) {
-                            if let Some(engine) = &rt.real_media {
-                                let _ = engine.handle_inbound_ctrl_reliable(&peer_id, &msg).await;
-                            }
-                            continue;
-                        }
-                        if rt.real_media.is_some() && !rt.can_accept_native_input() { if rt.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active).unwrap_or(false) {rt.emergency_remote_stop();} continue; }
-                        let result = if rt.real_media.is_some() {
-                            crate::remote_safety::handle_native_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,Self::now_ms())
-                        } else {crate::remote_safety::handle_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,Self::now_ms())};
-                        if let Err(err) = result {
-                            rt.emit_custom_event("ll://signaling_error",err);
+                }
+            });
+            let (pong_tx,mut pong_rx)=mpsc::channel::<(ll_media::inbound::InboundStamp,PeerId,CtrlRealtimePacket)>(16);
+            let pong_rt=Arc::clone(&rt);
+            tauri::async_runtime::spawn(async move {
+                while let Some((stamp,peer,packet))=pong_rx.recv().await {
+                    if stamp.is_current() && *pong_rt.room_generation.borrow()==stamp.host_generation(){let _=pong_rt.media.send_ctrl_realtime(&peer,&packet).await;}
+                }
+            });
+            while let Some(envelope)=control.recv().await {
+                let (stamp,event,_permit,_receipt)=envelope.into_parts();
+                let generation=stamp.host_generation();
+                // No async operation under the generation fence. Native input, including
+                // release, must apply while the exact room generation is held.
+                let mut pong=None;
+                let mut reset=false;
+                let _=rt.with_current_room_sync(generation,|| {
+                    let valid=rt.session.read().is_ok_and(|s|Self::current_inbound_member(&s,&stamp));
+                    if !valid{return;}
+                    match event {
+                        InboundMediaEvent::QueueOverload{peer_id}=>{
                             rt.emergency_remote_stop();
+                            crate::v3::departed(&rt,&peer_id);
+                            rt.record_event("warn","rtc.inbound_overload",None);
+                            rt.emit_custom_event("ll://signaling_error",LlError::with_detail(ErrorCode::SignalingTimeout,"Inbound media queue overloaded; reconnecting safely. Unacknowledged messages can be retried."));
+                            reset=true;
                         }
-                    }
-                    InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
-                        if rt.real_media.is_some() && !rt.can_accept_native_input() { if rt.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active).unwrap_or(false) {rt.emergency_remote_stop();} continue; }
-                        let result=if rt.real_media.is_some() {crate::remote_safety::handle_native_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,Self::now_ms())}
-                            else {crate::remote_safety::handle_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,Self::now_ms())};
-                        match result {
-                            Ok(Some(GuardAction::Pong {control_epoch, seq, sent_ts_ms})) => {
-                                let pong = CtrlRealtimePacket {flags:0, control_epoch, seq,
-                                    payload:ll_proto::CtrlRealtimePayload::Pong{sent_ts_ms}};
-                                let _ = rt.media.send_ctrl_realtime(&peer_id,&pong).await;
+                        InboundMediaEvent::CtrlReliable{peer_id,msg}=>{
+                            // Viewer quality is applied once at the authenticated native channel.
+                            if matches!(msg,CtrlReliableMsg::ViewerQualityPref{..}){return;}
+                            if rt.real_media.is_some() && !rt.can_accept_native_input(){if rt.session.read().is_ok_and(|s|s.guard.status==ll_room::GuardStatus::Active){rt.emergency_remote_stop();}return;}
+                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,Self::now_ms())}
+                                else{crate::remote_safety::handle_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,Self::now_ms())};
+                            if let Err(err)=result{rt.emit_custom_event("ll://signaling_error",err);rt.emergency_remote_stop();}
+                        }
+                        InboundMediaEvent::CtrlRealtime{peer_id,packet}=>{
+                            if rt.real_media.is_some() && !rt.can_accept_native_input(){if rt.session.read().is_ok_and(|s|s.guard.status==ll_room::GuardStatus::Active){rt.emergency_remote_stop();}return;}
+                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,Self::now_ms())}
+                                else{crate::remote_safety::handle_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,Self::now_ms())};
+                            match result {
+                                Ok(Some(GuardAction::Pong{control_epoch,seq,sent_ts_ms}))=>{pong=Some((peer_id,CtrlRealtimePacket{flags:0,control_epoch,seq,payload:ll_proto::CtrlRealtimePayload::Pong{sent_ts_ms}}));}
+                                Ok(_)=>{},
+                                Err(err)=>{rt.emit_custom_event("ll://signaling_error",err);rt.emergency_remote_stop();}
                             }
-                            Ok(_) => {},
-                            Err(err) => { rt.emit_custom_event("ll://signaling_error",err); rt.emergency_remote_stop(); }
                         }
-                    }
-                    InboundMediaEvent::PeerConnectionStateChanged { peer_id, state } => {
-                        eprintln!("[LightLive] WebRTC peer={peer_id} state={state}");
-                        rt.record_event("info", &format!("rtc.{peer_id}.{state}"), None);
-                    }
-                    InboundMediaEvent::FileChunk { peer_id, bytes } => {
-                        if crate::v3::receive(&rt, &peer_id, &bytes).await.is_err() {
-                            rt.record_event("warn", "v3.invalid_or_unconsented_frame", None);
+                        InboundMediaEvent::PeerConnectionStateChanged{peer_id,state}=>{
+                            eprintln!("[LightLive] WebRTC peer={peer_id} state={state}");
+                            rt.record_event("info",&format!("rtc.{peer_id}.{state}"),None);
                         }
+                        _=>{}
                     }
-                    InboundMediaEvent::DataChannelOpen { .. } => {}
+                });
+                if reset {rt.request_room_reset(generation);}
+                if let Some((peer,packet))=pong {
+                    // A pong must never hold the release worker across an await.
+                    // Probe replies are explicitly unreliable; dropping a pong on
+                    // saturation is counted as RTT packet loss, never as reliable input.
+                    let _=pong_tx.try_send((stamp,peer,packet));
                 }
             }
         });
     }
+
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {

@@ -38,7 +38,7 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
-use crate::chat_dc::{ChatDcSession, ChatInboundAction, CompletedChatImage};
+use crate::chat_dc::{ChatDcJsonMsg, ChatDcSession, ChatInboundAction, CompletedChatImage};
 use crate::latency::{inject_playout_delay_ext, verify_zero_playout_delay};
 use crate::video::{
     effective_viewer_preset, extract_sdp_dtls_fingerprint, map_degradation_preference,
@@ -126,6 +126,9 @@ pub enum InboundMediaEvent {
     FileChunk {
         peer_id: PeerId,
         bytes: Vec<u8>,
+    },
+    QueueOverload {
+        peer_id: PeerId,
     },
     PeerConnectionStateChanged {
         peer_id: PeerId,
@@ -223,7 +226,8 @@ pub struct PeerSessionParams {
     pub share_epoch: Arc<AtomicU32>,
     pub source_resolution: Arc<Mutex<Option<VideoResolution>>>,
     pub outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
-    pub inbound_event_tx: mpsc::UnboundedSender<InboundMediaEvent>,
+    pub(crate) inbound_queue: crate::inbound::InboundQueue,
+    pub(crate) inbound_generation: (u64, u64),
 }
 
 /// Manages a single `PeerConnection` to one remote peer and its 4 negotiated SCTP DataChannels.
@@ -235,6 +239,7 @@ pub struct PeerSession {
     _factory: PeerConnectionFactory,
     tap_source: u64,
     closed: Arc<AtomicBool>,
+    close_tx: tokio::sync::watch::Sender<bool>,
     dc_chat: DataChannel,
     dc_ctrl_reliable: DataChannel,
     dc_ctrl_realtime: DataChannel,
@@ -271,12 +276,16 @@ impl PeerSession {
             share_epoch,
             source_resolution,
             outbound_signal_tx,
-            inbound_event_tx,
+            inbound_queue,
+            inbound_generation,
         } = params;
         let pc = factory.create_peer_connection(rtc_config).map_err(|e| {
             LlError::with_detail(ErrorCode::Internal, format!("create_peer_connection: {e}"))
         })?;
         let closed = Arc::new(AtomicBool::new(false));
+        let (close_tx, close_rx) = tokio::sync::watch::channel(false);
+        let inbound_event_tx =
+            inbound_queue.peer(&peer_id, inbound_generation, Arc::clone(&closed));
 
         // Attach local Opus voice track upfront so initial SDP negotiates bidirectional audio.
         let local_voice = factory.create_audio_track("voice", audio_source);
@@ -323,10 +332,15 @@ impl PeerSession {
                 };
                 let owner_for_task = Arc::clone(&owner_for_tracks);
                 let closed_for_task = Arc::clone(&track_closed);
+                let mut cancel = close_rx.clone();
                 handle.spawn(async move {
                     let mut stream = NativeAudioStream::new(remote_track, 48_000, 1);
                     while !closed_for_task.load(Ordering::Acquire) {
-                        let Some(frame) = stream.next().await else {
+                        let frame = tokio::select! { biased;
+                            _ = cancel.changed() => break,
+                            frame = stream.next() => frame,
+                        };
+                        let Some(frame) = frame else {
                             break;
                         };
                         if closed_for_task.load(Ordering::Acquire) {
@@ -452,6 +466,7 @@ impl PeerSession {
             _factory: factory.clone(),
             tap_source,
             closed,
+            close_tx,
             dc_chat,
             dc_ctrl_reliable,
             dc_ctrl_realtime,
@@ -471,7 +486,7 @@ impl PeerSession {
         dc: &DataChannel,
         peer_id: &str,
         label: &'static str,
-        tx: mpsc::UnboundedSender<InboundMediaEvent>,
+        tx: crate::inbound::PeerIngress,
     ) {
         let peer = peer_id.to_owned();
         dc.on_state_change(Some(Box::new(move |state| {
@@ -488,55 +503,90 @@ impl PeerSession {
         dc: &DataChannel,
         peer_id: &str,
         chat_session: Arc<Mutex<ChatDcSession>>,
-        tx: mpsc::UnboundedSender<InboundMediaEvent>,
+        tx: crate::inbound::PeerIngress,
     ) {
         Self::wire_open_event(dc, peer_id, DC_LABEL_CHAT, tx.clone());
         let peer = peer_id.to_owned();
         let dc_for_ack = dc.clone();
         dc.on_message(Some(Box::new(move |buf| {
+            if !tx.is_current() {
+                return;
+            }
             let now = now_unix_ms();
-            let dispatch = {
+            let (action, duplicate_ack) = {
                 let Ok(mut guard) = chat_session.lock() else {
                     return;
                 };
-                guard.on_incoming_frame(&peer, buf.data, buf.binary, now)
+                let Ok(res) = guard.on_incoming_frame(&peer, buf.data, buf.binary, now) else {
+                    return;
+                };
+                match res.action.as_ref() {
+                    Some(ChatInboundAction::Text { msg_id, .. }) => {
+                        guard.defer_receipt(&peer, msg_id)
+                    }
+                    Some(ChatInboundAction::Image(img)) => guard.defer_receipt(&peer, &img.msg_id),
+                    _ => {}
+                }
+                let duplicate_ack = if res.action.is_none() {
+                    res.reply_ack_json.filter(|ack| {
+                        match serde_json::from_str::<ChatDcJsonMsg>(ack) {
+                            Ok(ChatDcJsonMsg::Ack { msg_id, .. }) => {
+                                !guard.receipt_pending(&msg_id)
+                            }
+                            _ => false,
+                        }
+                    })
+                } else {
+                    None
+                };
+                (res.action, duplicate_ack)
             };
-
-            match dispatch {
-                Ok(res) => {
-                    if let Some(ack_json) = res.reply_ack_json {
-                        let _ = dc_for_ack.send(ack_json.as_bytes(), false);
-                    }
-                    if let Some(action) = res.action {
-                        let event = match action {
-                            ChatInboundAction::Text {
-                                peer_id,
-                                msg_id,
-                                sent_at_ms,
-                                body,
-                            } => InboundMediaEvent::ChatText {
-                                peer_id,
-                                msg_id,
-                                sent_at_ms,
-                                body,
-                            },
-                            ChatInboundAction::Image(img) => InboundMediaEvent::ChatImage(img),
-                            ChatInboundAction::Ack {
-                                peer_id,
-                                msg_id,
-                                ok,
-                            } => InboundMediaEvent::ChatAck {
-                                peer_id,
-                                msg_id,
-                                ok,
-                            },
-                        };
-                        let _ = tx.send(event);
-                    }
+            if let Some(ack) = duplicate_ack {
+                if tx.is_current() {
+                    let _ = dc_for_ack.send(ack.as_bytes(), false);
                 }
-                Err(err) => {
-                    warn!(peer = %peer, error = %err, "dropped invalid chat DC frame");
+            }
+            match action {
+                Some(ChatInboundAction::Text {
+                    peer_id,
+                    msg_id,
+                    sent_at_ms,
+                    body,
+                }) => {
+                    let id = msg_id.clone();
+                    let _ = tx.send_chat(
+                        InboundMediaEvent::ChatText {
+                            peer_id,
+                            msg_id,
+                            sent_at_ms,
+                            body,
+                        },
+                        dc_for_ack.clone(),
+                        Arc::clone(&chat_session),
+                        id,
+                    );
                 }
+                Some(ChatInboundAction::Image(img)) => {
+                    let id = img.msg_id.clone();
+                    let _ = tx.send_chat(
+                        InboundMediaEvent::ChatImage(img),
+                        dc_for_ack.clone(),
+                        Arc::clone(&chat_session),
+                        id,
+                    );
+                }
+                Some(ChatInboundAction::Ack {
+                    peer_id,
+                    msg_id,
+                    ok,
+                }) => {
+                    let _ = tx.send(InboundMediaEvent::ChatAck {
+                        peer_id,
+                        msg_id,
+                        ok,
+                    });
+                }
+                None => {}
             }
         })));
     }
@@ -554,13 +604,13 @@ impl PeerSession {
         video_sender: Arc<Mutex<Option<RtpSender>>>,
         viewer_max_preset: Arc<Mutex<Option<QualityPresetId>>>,
         last_allocation: Arc<Mutex<Option<ViewerBitrateAllocation>>>,
-        tx: mpsc::UnboundedSender<InboundMediaEvent>,
+        tx: crate::inbound::PeerIngress,
     ) {
         Self::wire_open_event(dc, peer_id, DC_LABEL_CTRL_RELIABLE, tx.clone());
         let peer = peer_id.to_owned();
         let last_keyframe_request_ms = AtomicU64::new(0);
         dc.on_message(Some(Box::new(move |buf| {
-            if buf.binary || buf.data.len() > 4096 {
+            if !tx.is_current() || buf.binary || buf.data.len() > 4096 {
                 return;
             }
             // Immediate authenticated peer-to-peer keyframe message (works even before the
@@ -638,11 +688,7 @@ impl PeerSession {
         })));
     }
 
-    fn wire_ctrl_realtime_dc(
-        dc: &DataChannel,
-        peer_id: &str,
-        tx: mpsc::UnboundedSender<InboundMediaEvent>,
-    ) {
+    fn wire_ctrl_realtime_dc(dc: &DataChannel, peer_id: &str, tx: crate::inbound::PeerIngress) {
         Self::wire_open_event(dc, peer_id, DC_LABEL_CTRL_REALTIME, tx.clone());
         let peer = peer_id.to_owned();
         dc.on_message(Some(Box::new(move |buf| {
@@ -655,9 +701,8 @@ impl PeerSession {
         })));
     }
 
-    fn wire_file_dc(dc: &DataChannel, peer_id: &str, tx: mpsc::UnboundedSender<InboundMediaEvent>) {
+    fn wire_file_dc(dc: &DataChannel, peer_id: &str, tx: crate::inbound::PeerIngress) {
         Self::wire_open_event(dc, peer_id, DC_LABEL_FILE, tx.clone());
-        let peer = peer_id.to_owned();
         dc.on_message(Some(Box::new(move |buf| {
             if buf.data.is_empty()
                 || buf.data.len()
@@ -666,10 +711,7 @@ impl PeerSession {
             {
                 return;
             }
-            let _ = tx.send(InboundMediaEvent::FileChunk {
-                peer_id: peer.clone(),
-                bytes: buf.data.to_vec(),
-            });
+            let _ = tx.send_file(buf.data);
         })));
     }
 
@@ -1346,6 +1388,7 @@ impl PeerSession {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.close_tx.send_replace(true);
         self.dc_chat.close();
         self.dc_ctrl_reliable.close();
         self.dc_ctrl_realtime.close();

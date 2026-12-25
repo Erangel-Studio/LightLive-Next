@@ -660,6 +660,7 @@ pub struct ChatDcSession {
     pub delivery: OutboundDeliveryTracker,
     seen_set: HashSet<String>,
     seen_order: VecDeque<String>,
+    pending_receipts: HashMap<String, PeerId>,
 }
 
 impl ChatDcSession {
@@ -682,6 +683,26 @@ impl ChatDcSession {
         }
     }
 
+    pub(crate) fn defer_receipt(&mut self, peer_id: &str, msg_id: &str) {
+        self.pending_receipts
+            .insert(msg_id.to_owned(), peer_id.to_owned());
+    }
+
+    pub(crate) fn receipt_pending(&self, msg_id: &str) -> bool {
+        self.pending_receipts.contains_key(msg_id)
+    }
+
+    pub(crate) fn finish_receipt(&mut self, peer_id: &str, msg_id: &str, ok: bool) {
+        if self.pending_receipts.get(msg_id).map(String::as_str) != Some(peer_id) {
+            return;
+        }
+        self.pending_receipts.remove(msg_id);
+        if !ok {
+            self.seen_set.remove(msg_id);
+            self.seen_order.retain(|id| id != msg_id);
+        }
+    }
+
     /// Processes a raw frame from `peer_id`'s `chat` DataChannel.
     pub fn on_incoming_frame(
         &mut self,
@@ -690,6 +711,14 @@ impl ChatDcSession {
         binary: bool,
         now_ms: u64,
     ) -> Result<ChatDcDispatchResult, LlError> {
+        let cap = if binary {
+            ll_proto::CHAT_IMG_CHUNK_HEADER_LEN + CHAT_IMG_MAX_CHUNK_PAYLOAD
+        } else {
+            MAX_CHAT_TEXT_CHARS * 12 + 512
+        };
+        if data.is_empty() || data.len() > cap {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         if binary {
             let completed = self.reassembler.on_chunk(peer_id, data, now_ms)?;
             if let Some(img) = completed {
@@ -719,6 +748,18 @@ impl ChatDcSession {
             LlError::with_detail(ErrorCode::InvalidState, format!("invalid chat JSON: {e}"))
         })?;
 
+        let id = match &parsed {
+            ChatDcJsonMsg::Text { msg_id, .. }
+            | ChatDcJsonMsg::ImgMeta { msg_id, .. }
+            | ChatDcJsonMsg::Ack { msg_id, .. } => msg_id,
+        };
+        if id.len() != 36
+            || Uuid::parse_str(id)
+                .ok()
+                .is_none_or(|uuid| uuid.to_string() != *id)
+        {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         match parsed {
             ChatDcJsonMsg::Text {
                 msg_id,
@@ -782,6 +823,8 @@ impl ChatDcSession {
             ChatDcJsonMsg::Ack { msg_id, ok } => {
                 if ok {
                     self.delivery.mark_ack(&msg_id, peer_id);
+                } else {
+                    self.delivery.mark_send_failed(&msg_id, peer_id);
                 }
                 Ok(ChatDcDispatchResult {
                     action: Some(ChatInboundAction::Ack {
@@ -797,6 +840,15 @@ impl ChatDcSession {
 
     pub fn remove_peer(&mut self, peer_id: &str) {
         self.reassembler.remove_peer(peer_id);
+        let pending: Vec<_> = self
+            .pending_receipts
+            .iter()
+            .filter(|(_, peer)| peer.as_str() == peer_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in pending {
+            self.finish_receipt(peer_id, &id, false);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -804,11 +856,46 @@ impl ChatDcSession {
         self.delivery.clear();
         self.seen_set.clear();
         self.seen_order.clear();
+        self.pending_receipts.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ingress_caps_and_unconsumed_chat_receipt_can_retry() {
+        let mut chat = ChatDcSession::default();
+        let id = new_msg_id_v7();
+        let text = encode_text_message(&id, 1, "bounded").unwrap();
+        let first = chat
+            .on_incoming_frame("peer", text.as_bytes(), false, 1)
+            .unwrap();
+        assert!(first.action.is_some());
+        chat.defer_receipt("peer", &id);
+        assert!(chat.receipt_pending(&id));
+        let duplicate = chat
+            .on_incoming_frame("peer", text.as_bytes(), false, 2)
+            .unwrap();
+        assert!(duplicate.action.is_none());
+        // The channel suppresses this duplicate ACK while the actual receipt is pending.
+        chat.finish_receipt("peer", &id, false);
+        assert!(!chat.receipt_pending(&id));
+        assert!(chat
+            .on_incoming_frame("peer", text.as_bytes(), false, 3)
+            .unwrap()
+            .action
+            .is_some());
+        let malformed = br#"{"t":"text","msgId":"not-a-uuid","sentAtMs":1,"body":"x"}"#;
+        assert!(chat.on_incoming_frame("peer", malformed, false, 4).is_err());
+        let giant = vec![b' '; MAX_CHAT_TEXT_CHARS * 12 + 513];
+        assert!(chat.on_incoming_frame("peer", &giant, false, 4).is_err());
+        let giant_binary =
+            vec![0; ll_proto::CHAT_IMG_CHUNK_HEADER_LEN + CHAT_IMG_MAX_CHUNK_PAYLOAD + 1];
+        assert!(chat
+            .on_incoming_frame("peer", &giant_binary, true, 4)
+            .is_err());
+    }
+
     #[test]
     fn delivery_history_is_bounded_even_without_acks() {
         let mut state = OutboundDeliveryTracker::new();

@@ -12,6 +12,7 @@ pub mod chat_dc;
 pub mod engine;
 pub mod file_transfer;
 pub mod latency;
+pub mod inbound;
 pub mod peer;
 pub mod ping_probe;
 pub mod signaling_client;

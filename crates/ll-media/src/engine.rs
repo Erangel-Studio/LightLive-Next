@@ -28,8 +28,8 @@ use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
 use crate::chat_dc::{encode_text_message, prepare_image_transfer, ChatDcSession};
 use crate::latency::{EncoderCapabilities, EncoderFallbackChain, LowLatencyConfig};
 use crate::peer::{
-    now_unix_ms, IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession,
-    PeerSessionParams, RemoteAudioCallback, RoomMediaAuth,
+    now_unix_ms, IceCandidatePayload, OutboundSignal, PeerSession, PeerSessionParams,
+    RemoteAudioCallback, RoomMediaAuth,
 };
 use crate::video::{needs_turn_refresh, VideoTapHandle};
 
@@ -48,6 +48,7 @@ struct RuntimeState {
     ice_servers: Vec<IceServer>,
     turn_expires_at_ms: u64,
     auth: Option<RoomMediaAuth>,
+    inbound_generation: (u64, u64),
     share_preset: QualityPresetId,
     video_source: Option<NativeVideoSource>,
 }
@@ -74,8 +75,8 @@ pub struct MediaEngine {
     source_resolution: Arc<StdMutex<Option<VideoResolution>>>,
     outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     outbound_signal_rx: StdMutex<Option<mpsc::UnboundedReceiver<OutboundSignal>>>,
-    inbound_event_tx: mpsc::UnboundedSender<InboundMediaEvent>,
-    inbound_event_rx: StdMutex<Option<mpsc::UnboundedReceiver<InboundMediaEvent>>>,
+    inbound_queue: crate::inbound::InboundQueue,
+    inbound_event_rx: StdMutex<Option<crate::inbound::InboundMediaReceiver>>,
     keyframe_requests: Arc<AtomicU64>,
 }
 
@@ -110,7 +111,7 @@ impl MediaEngine {
             0,
         );
         let (outbound_signal_tx, outbound_signal_rx) = mpsc::unbounded_channel();
-        let (inbound_event_tx, inbound_event_rx) = mpsc::unbounded_channel();
+        let (inbound_queue, inbound_event_rx) = crate::inbound::InboundQueue::new();
 
         Self {
             video_tap,
@@ -126,6 +127,7 @@ impl MediaEngine {
                 ice_servers: config.ice_servers,
                 turn_expires_at_ms: config.turn_expires_at_ms,
                 auth: config.auth,
+                inbound_generation: inbound_queue.generation(),
                 share_preset: config.share_preset,
                 video_source: None,
             })),
@@ -139,7 +141,7 @@ impl MediaEngine {
             source_resolution: Arc::new(StdMutex::new(None)),
             outbound_signal_tx,
             outbound_signal_rx: StdMutex::new(Some(outbound_signal_rx)),
-            inbound_event_tx,
+            inbound_queue,
             inbound_event_rx: StdMutex::new(Some(inbound_event_rx)),
             keyframe_requests: Arc::new(AtomicU64::new(0)),
         }
@@ -167,7 +169,7 @@ impl MediaEngine {
     }
 
     /// Takes the inbound media event receiver (decoded chat, remote control, connection states).
-    pub fn take_inbound_events(&self) -> Option<mpsc::UnboundedReceiver<InboundMediaEvent>> {
+    pub fn take_inbound_events(&self) -> Option<crate::inbound::InboundMediaReceiver> {
         self.inbound_event_rx
             .lock()
             .ok()
@@ -175,8 +177,14 @@ impl MediaEngine {
     }
 
     /// Updates room cryptographic identity (`roomId`, `selfPeerId`, `room_auth_key`) used for `dtlsProof`.
+    pub fn set_inbound_host_generation(&self, generation: u64) {
+        self.inbound_queue.set_host_generation(generation);
+    }
+
     pub fn set_room_auth(&self, auth: Option<RoomMediaAuth>) {
         if let Ok(mut rt) = self.runtime.write() {
+            self.inbound_queue.invalidate();
+            rt.inbound_generation = self.inbound_queue.generation();
             rt.auth = auth;
         }
     }
@@ -787,9 +795,14 @@ impl MediaEnginePort for MediaEngine {
 
     async fn connect_peer(&self, peer_id: &PeerId, polite: bool) -> Result<(), LlError> {
         let rtc_config = self.build_rtc_config();
-        let (auth, share_preset, video_source) = {
+        let (auth, share_preset, video_source, inbound_generation) = {
             let rt = self.runtime.read().expect("runtime rwlock poisoned");
-            (rt.auth.clone(), rt.share_preset, rt.video_source.clone())
+            (
+                rt.auth.clone(),
+                rt.share_preset,
+                rt.video_source.clone(),
+                rt.inbound_generation,
+            )
         };
 
         if auth.is_none() {
@@ -803,6 +816,9 @@ impl MediaEnginePort for MediaEngine {
         // Cleanly close previous session if reconnecting same peer_id.
         let next_epoch = if let Some(prev) = peers.remove(peer_id) {
             prev.close();
+            if let Ok(mut chat) = self.chat_session.lock() {
+                chat.remove_peer(peer_id);
+            }
             prev.media_epoch.saturating_add(1)
         } else {
             1
@@ -838,7 +854,8 @@ impl MediaEnginePort for MediaEngine {
                 share_epoch: Arc::clone(&self.share_epoch),
                 source_resolution: Arc::clone(&self.source_resolution),
                 outbound_signal_tx: self.outbound_signal_tx.clone(),
-                inbound_event_tx: self.inbound_event_tx.clone(),
+                inbound_queue: self.inbound_queue.clone(),
+                inbound_generation,
             },
         )?;
 
@@ -1160,6 +1177,7 @@ impl MediaEnginePort for MediaEngine {
     }
 
     async fn shutdown_all(&self) {
+        self.inbound_queue.invalidate();
         self.video_tap.set_callback(None);
         self.set_share_owner(0, None);
         self.set_share_audio_active(false);
@@ -1186,6 +1204,7 @@ impl MediaEnginePort for MediaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer::InboundMediaEvent;
     use std::time::Duration;
 
     use libwebrtc::video_frame::{I420Buffer, VideoRotation};
