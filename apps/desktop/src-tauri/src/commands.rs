@@ -2084,6 +2084,8 @@ pub async fn ctrl_set_focus(
     smart_cross_os_map: Option<bool>,
 ) -> Result<AppUiSnapshot, LlError> {
     if runtime.real_media.is_some() {
+        if focused && relative_mouse {return Err(LlError::with_detail(ErrorCode::InvalidState,"相对锁鼠标尚未通过真实验收"));}
+        let generation=*runtime.room_generation.borrow();
         let snapshot=runtime.ui_snapshot();
         let control=snapshot.coord.as_ref().map(|c|&c.control).filter(|c| c.controller_peer_id.is_some() && c.controller_peer_id==snapshot.self_peer_id)
             .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
@@ -2101,6 +2103,13 @@ pub async fn ctrl_set_focus(
             let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);
             if let Ok(mut session)=runtime.session.write() {let _=session.set_control_focus(false,false);}
             runtime.emit_current_snapshot(); return Err(err);
+        }
+        let current=runtime.ui_snapshot();
+        if *runtime.room_generation.borrow()!=generation || !current.coord.as_ref().is_some_and(|c|c.control.control_epoch==control.control_epoch
+            && c.control.status==ControlCoordStatus::Active && c.control.controller_peer_id==current.self_peer_id) {
+            let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);
+            let _=runtime.media.send_ctrl_reliable(host,&CtrlReliableMsg::FocusState{control_epoch:control.control_epoch,focused:false,relative_mouse:false}).await;
+            return Err(LlError::new(ErrorCode::InvalidState));
         }
     }
     let snap = {

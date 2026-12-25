@@ -205,6 +205,9 @@ pub fn run() {
                 return;
             }
             match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(runtime)=app.try_state::<Arc<AppRuntime>>() { runtime.controller_blur(); }
+                }
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if let Some(wv) = app.get_webview_window("main") {
                         if let Ok(actual) = wv.is_fullscreen() {

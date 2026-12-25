@@ -400,7 +400,7 @@ pub struct AppRuntime {
     pub native_speaker: Arc<Mutex<Option<ll_audio::NativeSpeakerPlayback>>>,
     pub input: Arc<dyn InputInjectorPort>,
     pub power_monitor: Mutex<Option<ll_input::SessionPowerMonitor>>,
-    pub pending_local_grant: Mutex<Option<crate::remote_safety::LocalGrantConsent>>,
+    pub pending_local_grant: Mutex<Option<(u64,crate::remote_safety::LocalGrantConsent)>>,
     pub grant_generation: AtomicU64,
     pub pill_ready: AtomicBool,
 
@@ -816,22 +816,23 @@ impl AppRuntime {
             let host=session.self_peer_id.clone().ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
             session.guard.update_pill_rect(Some(rect));
             session.local_control.mini_pill_visible = true;
-            *pending = Some(crate::remote_safety::LocalGrantConsent {
+            *pending = Some((generation,crate::remote_safety::LocalGrantConsent {
                 host_peer_id:host,controller_peer_id:controller,granted_scope:scope,locked_display:source.bounds,
                 source_display_id:display_id.to_owned(),share_epoch,expected_epoch,
-            });
+            }));
         }
 
         Ok(())
     }
 
     pub fn has_pending_local_grant(&self, expected_epoch:u32) -> bool {
-        self.pending_local_grant.lock().map(|p|p.as_ref().is_some_and(|p|p.expected_epoch==expected_epoch)).unwrap_or(false)
+        self.pending_local_grant.lock().map(|p|p.as_ref().is_some_and(|(generation,p)|*generation==self.grant_generation.load(Ordering::Acquire)&&p.expected_epoch==expected_epoch)).unwrap_or(false)
     }
 
     pub fn on_control_pill_rect(&self, rect: Option<DisplayBounds>) {
-        let pending_display=self.pending_local_grant.lock().ok().and_then(|p|p.as_ref().map(|p|p.locked_display));
+        let pending_display=self.pending_local_grant.lock().ok().and_then(|p|p.as_ref().map(|(_,p)|p.locked_display));
         let mut revoked=false;
+        let mut invalid_pending=false;
         let mut epoch=0;
         {
             if let Ok(mut session)=self.session.write() {
@@ -843,6 +844,8 @@ impl AppRuntime {
                 });
                 if let Some(_)=display {
                     if !valid {
+                        invalid_pending=pending_display.is_some();
+                        self.grant_generation.fetch_add(1,Ordering::SeqCst);
                         session.guard.update_pill_rect(None);
                         session.local_control.mini_pill_visible=false;
                         if session.guard.status!=ll_room::GuardStatus::Idle {
@@ -854,7 +857,7 @@ impl AppRuntime {
                 }
             }
         }
-        if pending_display.is_some() && rect.is_none() || revoked {
+        if invalid_pending || revoked {
             self.clear_local_grant();
             if revoked { self.notify_remote_revoked(epoch,"pill_invalid"); }
         }
@@ -866,17 +869,18 @@ impl AppRuntime {
         let mut revoke = false;
         let mut hide = false;
         let mut error = None;
+        let mut reset_controller_cursor=false;
         let eligible = self.can_host_control();
         let pending = self.pending_local_grant.lock().ok().and_then(|mut slot| {
-            if slot.as_ref().is_some_and(|p| snapshot.control.control_epoch >= p.expected_epoch) {
+            if slot.as_ref().is_some_and(|(_,p)| snapshot.control.control_epoch >= p.expected_epoch) {
                 slot.take()
             } else {None}
         });
         let epoch = snapshot.control.control_epoch;
         if let Ok(mut session) = self.session.write() {
             let local_host = snapshot.control.host_peer_id.is_some() && snapshot.control.host_peer_id == session.self_peer_id;
-            if let Some(consent) = pending {
-                let result = if eligible { crate::remote_safety::activate_confirmed_grant(&mut session,self.input.as_ref(),consent,&snapshot, Self::now_ms()) }
+            if let Some((generation,consent)) = pending {
+                let result = if eligible && self.grant_generation.load(Ordering::Acquire)==generation { crate::remote_safety::activate_confirmed_grant(&mut session,self.input.as_ref(),consent,&snapshot, Self::now_ms()) }
                     else { Err(LlError::new(ErrorCode::CtrlHotkeyConflict)) };
                 if let Err(err) = result { error = Some(err); revoke=local_host; hide=true; }
             } else {
@@ -889,12 +893,43 @@ impl AppRuntime {
                     revoke=true; hide=true;
                 }
             }
+            let stale_controller=session.local_control.view_mode==ll_proto::ControlViewMode::L3bActive &&
+                session.coord.as_ref().is_none_or(|old|old.control.control_epoch!=snapshot.control.control_epoch || snapshot.control.status!=ControlCoordStatus::Active
+                    ||snapshot.control.controller_peer_id!=session.self_peer_id);
+            if stale_controller { let _=session.set_control_focus(false,false); reset_controller_cursor=true; }
             session.apply_coord_snapshot(snapshot);
             if revoke { session.local_control.view_mode=ll_proto::ControlViewMode::None; }
         }
+        if reset_controller_cursor { if let Ok(handle)=self.app_handle.read() {if let Some(app)=handle.as_ref() {
+            use tauri::Manager;
+            if let Some(win)=app.get_webview_window("main"){let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);}
+        }}}
         if hide { self.hide_control_pill(); }
         if let Some(err) = error { self.emit_custom_event("ll://signaling_error",err); }
         if revoke { let _=self.send_signaling_checked("ctrl_revoke",json!({"controlEpoch":epoch,"reason":"local_safety_gate","nextLevel":"L2"})); }
+    }
+
+    pub fn controller_blur(self:&Arc<Self>) {
+        let target=self.session.write().ok().and_then(|mut s| {
+            let c=s.coord.as_ref()?;
+            if c.control.controller_peer_id!=s.self_peer_id || s.local_control.view_mode!=ll_proto::ControlViewMode::L3bActive {return None;}
+            let target=(c.control.host_peer_id.clone()?,c.control.control_epoch);
+            let _=s.set_control_focus(false,false);
+            Some(target)
+        });
+        if let Some((host,epoch))=target {
+            if let Ok(handle)=self.app_handle.read() {if let Some(app)=handle.as_ref() {
+                use tauri::Manager;
+                if let Some(window)=app.get_webview_window("main") {let _=window.set_cursor_grab(false);let _=window.set_cursor_visible(true);}
+            }}
+            self.emit_current_snapshot();
+            let rt=Arc::clone(self);
+            tauri::async_runtime::spawn(async move {
+                if rt.media.send_ctrl_reliable(&host,&CtrlReliableMsg::FocusState{control_epoch:epoch,focused:false,relative_mouse:false}).await.is_err() {
+                    let _=rt.send_signaling_checked("ctrl_revoke",json!({"controlEpoch":epoch,"reason":"focus_lost","nextLevel":"L2"}));
+                }
+            });
+        }
     }
 
     pub fn emergency_remote_stop(&self) {
