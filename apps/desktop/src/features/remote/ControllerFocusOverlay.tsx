@@ -16,7 +16,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
-import { ipcClient } from "../../ipc/client";
+import { ipcClient, isTauriRuntime } from "../../ipc/client";
 import { CONTROL_SCOPE_KM, extractErrorMessage, type CtrlInputEvent } from "../../ipc/types";
 import { WebCodecsCanvas } from "../../renderer/WebCodecsCanvas";
 import { useAppStore } from "../../store/useAppStore";
@@ -36,6 +36,8 @@ export function ControllerFocusOverlay({
   inFullscreen = false,
 }: ControllerFocusOverlayProps) {
   const snapshot = useAppStore((s) => s.snapshot);
+  const nativeRestricted = isTauriRuntime();
+  const videoFrameAvailable = useAppStore((s) => s.videoFrameAvailable);
   const selfPlatform = useAppStore((s) => s.platform);
   const decoderStallNotice = useAppStore((s) => s.decoderStallNotice);
   const setDecoderStallNotice = useAppStore((s) => s.setDecoderStallNotice);
@@ -123,6 +125,7 @@ export function ControllerFocusOverlay({
 
   const enterFocus = useCallback(async () => {
     if (!isController || isPausedByHost) return;
+    if (nativeRestricted && !videoFrameAvailable) { showToast("等待有效共享画面，暂不能聚焦控制", "warn"); return; }
     inputBlocked.current = false;
     setDecoderStallNotice(false);
     try {
@@ -138,13 +141,15 @@ export function ControllerFocusOverlay({
   }, [
     isController,
     isPausedByHost,
+    nativeRestricted,
+    videoFrameAvailable,
     setDecoderStallNotice,
     smartCrossOsMap,
     showToast,
   ]);
 
   const handleToggleRelativeMouse = async () => {
-    if (!isFocused || inputBlocked.current) return;
+    if (!isFocused || inputBlocked.current || nativeRestricted) return;
     if (relativeMouseLocked || lockRequested.current) {
       await releaseFocus();
       return;
@@ -259,7 +264,7 @@ export function ControllerFocusOverlay({
   };
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isFocused) return;
+    if (!isFocused || (nativeRestricted && heldPointers.current.size > 0)) return;
     if (relativeMouseLocked) {
       if (e.movementX !== 0 || e.movementY !== 0) {
         sendInput({
@@ -327,7 +332,7 @@ export function ControllerFocusOverlay({
     if (!previous || !held) return;
     held.delete(e.button);
     if (held.size === 0) heldPointers.current.delete(e.pointerId);
-    const pt = getVideoRectCoords(e.clientX, e.clientY) ?? previous;
+    const pt = nativeRestricted ? previous : getVideoRectCoords(e.clientX, e.clientY) ?? previous;
     sendInput({
       kind: "mouseBtn", controlEpoch, seq: nextSeq(), down: false,
       button: mapDomMouseButton(e.button), xNorm: pt.xNorm, yNorm: pt.yNorm,
@@ -549,7 +554,7 @@ export function ControllerFocusOverlay({
               style={{ color: "var(--ll-control-accent)" }}
               aria-hidden="true"
             />
-            <span>正在控制 {hostName} · 按 Esc 释放聚焦</span>
+            <span>正在控制 {hostName} · 按 Esc 释放聚焦{nativeRestricted ? " · 支持点按，拖动未开放" : ""}</span>
           </div>
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
@@ -557,8 +562,9 @@ export function ControllerFocusOverlay({
               type="button"
               className={`ll-btn sm${relativeMouseLocked ? " control" : ""}`}
               aria-pressed={relativeMouseLocked}
+              disabled={nativeRestricted}
               onClick={() => void handleToggleRelativeMouse()}
-              title="游戏第一人称视角相对鼠标锁定"
+              title={nativeRestricted ? "相对鼠标锁定尚未通过平台验收" : "游戏第一人称视角相对鼠标锁定"}
             >
               <Gamepad2 size={14} strokeWidth={1.75} aria-hidden="true" />
               <span>游戏视角锁鼠标</span>
