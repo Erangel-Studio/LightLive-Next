@@ -13,7 +13,7 @@
 5. **技术选型与系统架构**：[docs/05-Architecture.md](docs/05-Architecture.md)（评审中）
    - *门禁：核心底层风险 PoC 验证（4 项真机探针，详见架构文档 § 8）*
 6. **核心模块与协议详细设计（AI 编码契约）**：[docs/06-Detailed-Design.md](docs/06-Detailed-Design.md)（评审中）
-7. **迭代计划**（待产出）
+7. **迭代计划（AI 并发波次版）**：[docs/07-Iteration-Plan.md](docs/07-Iteration-Plan.md)（评审中）
 8. **开发任务清单**（待产出）
 9. **验收标准**（待产出）
 10. **测试计划**（待产出）
