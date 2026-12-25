@@ -479,6 +479,7 @@ pub struct AppRuntime {
     local_sender_gate: Mutex<(u64, bool, usize)>,
     pub room_generation: tokio::sync::watch::Sender<u64>,
     pub room_reset: tokio::sync::Notify,
+    pub room_reset_generation: AtomicU64,
     pub video_channel_op: Mutex<()>,
     pub video_channel_generation: AtomicU32,
     pub video_channel_sent: AtomicU64,
@@ -693,6 +694,7 @@ impl AppRuntime {
             local_sender_gate: Mutex::new((0, false, 0)),
             room_generation: tokio::sync::watch::channel(0).0,
             room_reset: tokio::sync::Notify::new(),
+            room_reset_generation: AtomicU64::new(0),
             video_channel_op: Mutex::new(()),
             video_channel_generation: AtomicU32::new(0),
             video_channel_sent: AtomicU64::new(0),
@@ -907,6 +909,17 @@ impl AppRuntime {
         let _sync = self.room_sync_gate.lock().ok()?;
         if *self.room_generation.borrow() != generation { return None; }
         Some(apply())
+    }
+
+    /// Reconnect only the room whose current transport failed. A stale Notify
+    /// permit from a departed room must not reset a newly joined room.
+    pub fn request_room_reset(&self, generation: u64) -> bool {
+        self.with_current_room_sync(generation, || {
+            if self.ui_snapshot().phase != RoomPhase::Active { return false; }
+            self.room_reset_generation.store(generation, Ordering::Release);
+            self.room_reset.notify_one();
+            true
+        }).unwrap_or(false)
     }
 
     pub fn close_signaling(&self) {

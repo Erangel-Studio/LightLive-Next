@@ -470,7 +470,10 @@ async fn join_room_locked(
                 tokio::select! {
                     biased;
                     _ = generation.changed() => break,
-                    _ = rt_bg.room_reset.notified() => SignalingEvent::Disconnected { reason: "manual reset".into() },
+                    _ = rt_bg.room_reset.notified() => {
+                        if rt_bg.room_reset_generation.load(Ordering::Acquire) != expected_generation { continue; }
+                        SignalingEvent::Disconnected { reason: "local reset".into() }
+                    },
                     ev = sig_event_rx.recv() => ev.unwrap_or(SignalingEvent::Disconnected { reason: "driver ended".into() }),
                 }
             };
@@ -718,7 +721,8 @@ pub async fn room_reset_reconnect(
     if !runtime.has_live_signaling() {
         return Err(LlError::new(ErrorCode::SignalingTimeout));
     }
-    runtime.room_reset.notify_one();
+    let generation=*runtime.room_generation.borrow();
+    if !runtime.request_room_reset(generation) {return Err(LlError::new(ErrorCode::InvalidState));}
     runtime.record_event("info", "room.reset_reconnect", None);
     let snap = runtime.ui_snapshot();
     emit_snapshot(&app, &snap);
@@ -3183,6 +3187,22 @@ mod tests {
         assert!(apply_room_state_sync(&rt,generation,*snapshot,&reason).is_some());
         assert_eq!(rt.ui_snapshot().coord.unwrap().state_epoch,next.state_epoch);
         assert!(matches!(pending.pop_front(),Some(SignalingEvent::Disconnected{..})));
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_reset_permit_cannot_target_new_room() {
+        let (rt,dir)=test_runtime("reset-generation");
+        let old=rt.begin_room_operation();
+        room_join_impl(&rt,"TEAM-ABC".into(),None).await.unwrap();
+        assert!(rt.request_room_reset(old));
+        rt.shutdown_all().await;
+        let new=rt.begin_room_operation();
+        room_join_impl(&rt,"TEAM-NEW".into(),None).await.unwrap();
+        assert!(!rt.request_room_reset(old));
+        assert_ne!(rt.room_reset_generation.load(Ordering::Acquire),new);
+        assert!(rt.request_room_reset(new));
+        assert_eq!(rt.room_reset_generation.load(Ordering::Acquire),new);
         let _=std::fs::remove_dir_all(dir);
     }
 
