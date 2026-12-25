@@ -23,7 +23,7 @@ use ll_proto::{
 use ll_room::{ChatStore, RevokeReason};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -1816,25 +1816,70 @@ pub async fn share_set_viewer_preset(
     Ok(snap)
 }
 
+/// Raw IPC body avoids decimal JSON-array expansion on every compressed frame.
+fn send_video_packet(channel:&Channel<Response>, packet:&ll_proto::VideoFramePacket) -> tauri::Result<()> {
+    channel.send(Response::new(packet.encode()))
+}
+
+fn video_attach_channel_impl(runtime:&Arc<AppRuntime>, share_epoch:ShareEpoch, on_frame:Channel<Response>) -> Result<u32,LlError> {
+    let _lock=runtime.video_channel_op.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
+    runtime.validate_video_epoch(share_epoch)?;
+    let room_generation=*runtime.room_generation.borrow();
+    let subscription=runtime.video_channel_generation.fetch_add(1,Ordering::AcqRel).wrapping_add(1);
+    runtime.video_channel_sent.store(0,Ordering::Release);
+    runtime.video_channel_failed.store(0,Ordering::Release);
+    let weak=Arc::downgrade(runtime);
+    runtime.media.set_encoded_video_callback(Some(Arc::new(move |pkt| {
+        let Some(rt)=weak.upgrade() else{return;};
+        if rt.video_channel_generation.load(Ordering::Acquire)!=subscription
+            || *rt.room_generation.borrow()!=room_generation || pkt.share_epoch!=share_epoch
+            || rt.validate_video_epoch(share_epoch).is_err() {return;}
+        match send_video_packet(&on_frame,&pkt) {
+            Ok(()) => {
+                let sent=rt.video_channel_sent.fetch_add(1,Ordering::Relaxed)+1;
+                if sent==1 {eprintln!("[LightLive] video IPC first packet sent (epoch={share_epoch})");}
+            }
+            Err(_) => {
+                let failures=rt.video_channel_failed.fetch_add(1,Ordering::Relaxed)+1;
+                if failures==1 {eprintln!("[LightLive] video IPC delivery failed");}
+            }
+        }
+    })));
+    Ok(subscription)
+}
+
 #[tauri::command]
 pub async fn video_attach_channel(
     runtime: State<'_, Arc<AppRuntime>>,
-    on_frame: Channel<Vec<u8>>,
-) -> Result<(), LlError> {
-    runtime
-        .media
-        .set_encoded_video_callback(Some(Arc::new(move |pkt| {
-            let _ = on_frame.send(pkt.encode());
-        })));
-    Ok(())
+    share_epoch: ShareEpoch,
+    on_frame: Channel<Response>,
+) -> Result<u32, LlError> {
+    video_attach_channel_impl(&runtime,share_epoch,on_frame)
+}
+
+#[tauri::command]
+pub fn video_detach_channel(runtime:State<'_,Arc<AppRuntime>>, subscription:u32) {
+    runtime.detach_video_channel(Some(subscription));
+}
+
+#[tauri::command]
+pub fn video_channel_stats(runtime:State<'_,Arc<AppRuntime>>) -> serde_json::Value {
+    json!({"subscription":runtime.video_channel_generation.load(Ordering::Acquire),
+        "sent":runtime.video_channel_sent.load(Ordering::Relaxed),
+        "failed":runtime.video_channel_failed.load(Ordering::Relaxed)})
+}
+
+pub async fn video_request_keyframe_impl(runtime:&AppRuntime, share_epoch:ShareEpoch) -> Result<(),LlError> {
+    runtime.validate_video_epoch(share_epoch)?;
+    runtime.media.request_keyframe().await
 }
 
 #[tauri::command]
 pub async fn video_request_keyframe(
     runtime: State<'_, Arc<AppRuntime>>,
-    _share_epoch: ShareEpoch,
+    share_epoch: ShareEpoch,
 ) -> Result<(), LlError> {
-    runtime.media.request_keyframe().await
+    video_request_keyframe_impl(&runtime,share_epoch).await
 }
 
 // ============================================================================
@@ -2953,6 +2998,48 @@ mod tests {
         assert_ne!(*rt.room_generation.borrow(), before);
         assert!(rt.raw_room_key.read().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_channel_transports_raw_binary_not_json() {
+        let captured=Arc::new(std::sync::Mutex::new(None));
+        let out=captured.clone();
+        let channel=Channel::<Response>::new(move |body| {
+            *out.lock().unwrap()=Some(body);
+            Ok(())
+        });
+        let packet=ll_proto::VideoFramePacket {
+            codec:ll_proto::VIDEO_CODEC_H264_ANNEXB, flags:ll_proto::VIDEO_FLAG_KEYFRAME,
+            share_epoch:7,width:640,height:360,timestamp_us:42,
+            payload:vec![0,0,0,1,0x65,0xff,0x80],
+        };
+        send_video_packet(&channel,&packet).unwrap();
+        let body=captured.lock().unwrap().take().unwrap();
+        match body {
+            tauri::ipc::InvokeResponseBody::Raw(bytes)=>assert_eq!(ll_proto::VideoFramePacket::decode(&bytes),Some(packet)),
+            _=>panic!("video frame must be a raw IPC payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn video_channel_attachment_and_keyframe_are_epoch_scoped() {
+        let (rt,dir)=test_runtime("video-channel-epoch");
+        let rt=Arc::new(rt);
+        room_join_impl(&rt,"TEAM-ABC".into(),Some("Alice".into())).await.unwrap();
+        let snap=share_start_impl(&rt,QualityPresetId::Office1080p30,ShareSourceKind::Display,"display-1".into(),false,None).await.unwrap();
+        let epoch=snap.coord.unwrap().share.share_epoch;
+        assert!(video_request_keyframe_impl(&rt,epoch+1).await.is_err());
+        assert!(video_request_keyframe_impl(&rt,epoch).await.is_ok());
+        let make_channel=|| Channel::<Response>::new(|_|Ok(()));
+        assert!(video_attach_channel_impl(&rt,epoch+1,make_channel()).is_err());
+        let first=video_attach_channel_impl(&rt,epoch,make_channel()).unwrap();
+        let second=video_attach_channel_impl(&rt,epoch,make_channel()).unwrap();
+        assert_ne!(first,second);
+        rt.detach_video_channel(Some(first));
+        assert_eq!(rt.video_channel_generation.load(Ordering::Acquire),second);
+        rt.detach_video_channel(Some(second));
+        assert_ne!(rt.video_channel_generation.load(Ordering::Acquire),second);
+        let _=std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -64,6 +64,18 @@ function generateLocalRandomKey(): string {
 type SnapshotListener = (snapshot: AppUiSnapshot) => void;
 type AudioLevelsListener = (levels: AudioLevelsPayload) => void;
 type MediaStatsListener = (stats: MediaStatsPayload) => void;
+/** Tauri raw IPC responses arrive as ArrayBuffer (or a typed-array view).
+ * Accept old JSON arrays only when every byte is valid. Never coerce objects or
+ * numbers into empty/zero-filled frames. Exported for boundary regression tests. */
+export function normalizeVideoChannelPacket(raw: unknown): Uint8Array | null {
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (Array.isArray(raw) && raw.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return Uint8Array.from(raw);
+  }
+  return null;
+}
+
 type VideoPacketListener = (packet: Uint8Array) => void;
 
 class MockDesktopBackend {
@@ -979,18 +991,22 @@ export const ipcClient = {
     await invoke("share_set_viewer_preset", { maxPresetId });
   },
 
-  async attachVideoChannel(onPacket: VideoPacketListener): Promise<UnlistenFn> {
+  async attachVideoChannel(onPacket: VideoPacketListener, shareEpoch: number, onMalformed?: () => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) {
       return mockBackend.attachVideo(onPacket);
     }
-    const channel = new Channel<number[] | Uint8Array>();
+    const channel = new Channel<unknown>();
     channel.onmessage = (raw) => {
-      const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-      onPacket(bytes);
+      const bytes = normalizeVideoChannelPacket(raw);
+      if (bytes) onPacket(bytes);
+      else onMalformed?.();
     };
-    await invoke("video_attach_channel", { onFrame: channel });
+    const subscription = await invoke<number>("video_attach_channel", { shareEpoch, onFrame: channel });
     return () => {
       channel.onmessage = () => {};
+      void invoke("video_detach_channel", { subscription }).catch(() => {
+        console.warn("Video IPC detach failed");
+      });
     };
   },
 

@@ -410,6 +410,10 @@ pub struct AppRuntime {
     local_sender_gate: Mutex<(u64, bool, usize)>,
     pub room_generation: tokio::sync::watch::Sender<u64>,
     pub room_reset: tokio::sync::Notify,
+    pub video_channel_op: Mutex<()>,
+    pub video_channel_generation: AtomicU32,
+    pub video_channel_sent: AtomicU64,
+    pub video_channel_failed: AtomicU64,
     pub app_handle: RwLock<Option<AppHandle>>,
     pub mic_muted: Arc<AtomicBool>,
     pub peer_speaking_until_ms: Arc<Mutex<BTreeMap<PeerId, u64>>>,
@@ -619,6 +623,10 @@ impl AppRuntime {
             local_sender_gate: Mutex::new((0, false, 0)),
             room_generation: tokio::sync::watch::channel(0).0,
             room_reset: tokio::sync::Notify::new(),
+            video_channel_op: Mutex::new(()),
+            video_channel_generation: AtomicU32::new(0),
+            video_channel_sent: AtomicU64::new(0),
+            video_channel_failed: AtomicU64::new(0),
             app_handle: RwLock::new(None),
             mic_muted: Arc::new(AtomicBool::new(true)),
             peer_speaking_until_ms: Arc::new(Mutex::new(BTreeMap::new())),
@@ -723,6 +731,23 @@ impl AppRuntime {
             .read()
             .map(|s| s.ui_snapshot())
             .unwrap_or_default()
+    }
+
+    pub fn validate_video_epoch(&self, share_epoch:ll_proto::ShareEpoch) -> Result<(),LlError> {
+        let session=self.session.read().map_err(|_|LlError::new(ErrorCode::Internal))?;
+        if share_epoch==0 || session.phase!=RoomPhase::Active || !session.coord.as_ref().is_some_and(|c|
+            c.share.status==ShareCoordStatus::Active && c.share.share_epoch==share_epoch && c.share.sharer_peer_id.is_some()) {
+            return Err(LlError::with_detail(ErrorCode::InvalidState,"video share epoch is not active"));
+        }
+        Ok(())
+    }
+
+    pub fn detach_video_channel(&self, expected:Option<u32>) {
+        let Ok(_lock)=self.video_channel_op.lock() else{return;};
+        let generation=self.video_channel_generation.load(Ordering::Acquire);
+        if expected.is_some_and(|id| id!=generation) {return;}
+        self.video_channel_generation.fetch_add(1,Ordering::AcqRel);
+        self.media.set_encoded_video_callback(None);
     }
 
     pub fn set_app_handle(&self, handle: AppHandle) {
@@ -1702,6 +1727,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     }
 
     pub async fn shutdown_room_locked(&self) {
+        self.detach_video_channel(None);
         self.stop_live_audio_io();
         self.leave_signaling();
         self.stop_local_share().await;

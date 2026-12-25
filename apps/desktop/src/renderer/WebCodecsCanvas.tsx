@@ -24,8 +24,10 @@ export function WebCodecsCanvas({
   className = "ll-video-canvas",
 }: WebCodecsCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const telemetryRef = useRef<HTMLDivElement | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [waitingTooLong, setWaitingTooLong] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
 
   const expectedEpochRef = useRef(shareEpoch);
   expectedEpochRef.current = shareEpoch;
@@ -39,6 +41,19 @@ export function WebCodecsCanvas({
   useEffect(() => {
     setHasFrame(false);
     setWaitingTooLong(false);
+    setFailure(null);
+    const counters = { packets: 0, malformed: 0, stale: 0, accepted: 0, keyframes: 0, submitted: 0, rendered: 0, errors: 0, pli: 0, pliFailed: 0 };
+    const publishTelemetry = (stage: string) => {
+      const node = telemetryRef.current;
+      if (!node || disposed) return;
+      for (const [key, count] of Object.entries(counters)) node.dataset["video" + key[0].toUpperCase() + key.slice(1)] = String(count);
+      node.dataset.videoStage = stage;
+    };
+    const fail = (stage: string, label: string) => {
+      counters.errors += 1;
+      publishTelemetry(stage);
+      if (!disposed) setFailure(label);
+    };
     const startedAt = Date.now();
     const updateFrameState = (available: boolean) => {
       if (!disposed) {
@@ -69,11 +84,21 @@ export function WebCodecsCanvas({
     };
 
     let disposed = false;
+    publishTelemetry("attaching");
+    if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
+      fail("webcodecs-unavailable", "当前系统 WebView 不支持视频解码");
+    }
     const requestKeyframe = (minimumInterval = PLI_THROTTLE_MS) => {
       const now = Date.now();
       if (disposed || expectedEpochRef.current !== shareEpoch || now - decoderRef.lastPliAtMs < minimumInterval) return;
       decoderRef.lastPliAtMs = now;
-      void ipcClient.videoRequestKeyframe(shareEpoch).catch(() => {});
+      counters.pli += 1;
+      publishTelemetry("keyframe-request");
+      void ipcClient.videoRequestKeyframe(shareEpoch).catch(() => {
+        if (disposed) return;
+        counters.pliFailed += 1;
+        fail("keyframe-request-failed", "关键帧请求失败 · 正在重试");
+      });
     };
 
     const closeDecoder = () => {
@@ -91,6 +116,7 @@ export function WebCodecsCanvas({
 
     const ensureDecoder = (codecStr: string, width: number, height: number, forceReconfigure: boolean) => {
       if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
+        fail("webcodecs-unavailable", "当前系统 WebView 不支持视频解码");
         return null;
       }
 
@@ -132,11 +158,15 @@ export function WebCodecsCanvas({
                 ctx.drawImage(frame, 0, 0, target.width, target.height);
               }
               if (!target) return;
+              counters.rendered += 1;
+              publishTelemetry("rendered");
+              setFailure(null);
               decoderRef.lastDecodedFrameAtMs = Date.now();
               decoderRef.stallReported = false;
               updateFrameState(true);
               setWaitingTooLong(false);
             } catch {
+              fail("canvas-draw-error", "画面绘制失败 · 正在重试");
               updateFrameState(false);
               setWaitingTooLong(true);
             } finally {
@@ -145,6 +175,7 @@ export function WebCodecsCanvas({
             }
           },
           error: () => {
+            fail("decoder-error", "视频解码失败 · 正在等待新关键帧");
             decoderRef.awaitingKeyframe = true;
             updateFrameState(false);
             requestKeyframe();
@@ -161,6 +192,7 @@ export function WebCodecsCanvas({
         optimizeForLatency: true,
       });
 
+      publishTelemetry("configured");
       decoderRef.codec = codecStr;
       decoderRef.width = width;
       decoderRef.height = height;
@@ -169,11 +201,23 @@ export function WebCodecsCanvas({
 
     const handlePacket = (raw: Uint8Array) => {
       if (disposed) return;
+      counters.packets += 1;
       const pkt = parseVideoFramePacket(raw);
-      if (!pkt) return;
+      if (!pkt) {
+        counters.malformed += 1;
+        publishTelemetry("invalid-packet");
+        return;
+      }
 
       // Never render packets for a future owner/epoch before authoritative state.
-      if (pkt.shareEpoch !== shareEpoch || expectedEpochRef.current !== shareEpoch) return;
+      if (pkt.shareEpoch !== shareEpoch || expectedEpochRef.current !== shareEpoch) {
+        counters.stale += 1;
+        publishTelemetry("stale-packet");
+        return;
+      }
+      counters.accepted += 1;
+      if (pkt.isKeyframe) counters.keyframes += 1;
+      publishTelemetry(pkt.isKeyframe ? "keyframe-received" : "delta-received");
 
       if (decoderRef.awaitingKeyframe && !pkt.isKeyframe) {
         return;
@@ -188,6 +232,8 @@ export function WebCodecsCanvas({
       }
 
       if (!codecStr) {
+        fail("codec-missing", "关键帧缺少视频配置 · 正在重试");
+        requestKeyframe();
         return;
       }
 
@@ -195,6 +241,7 @@ export function WebCodecsCanvas({
       try {
         decoder = ensureDecoder(codecStr, pkt.width, pkt.height, pkt.configReset);
       } catch {
+        fail("decoder-configure-error", "当前视频格式无法解码 · 正在重试");
         decoderRef.awaitingKeyframe = true;
         updateFrameState(false);
         requestKeyframe();
@@ -217,25 +264,35 @@ export function WebCodecsCanvas({
           data: pkt.payload,
         });
         decoder.decode(chunk);
+        counters.submitted += 1;
+        publishTelemetry("decode-submitted");
         if (pkt.isKeyframe) {
           decoderRef.awaitingKeyframe = false;
         }
       } catch {
+        fail("decode-submit-error", "视频解码输入失败 · 正在重试");
         decoderRef.awaitingKeyframe = true;
         requestKeyframe();
       }
     };
 
     let unlisten: (() => void) | null = null;
-    void ipcClient.attachVideoChannel(handlePacket).then((fn) => {
+    void ipcClient.attachVideoChannel(handlePacket, shareEpoch, () => {
+      counters.malformed += 1;
+      fail("invalid-ipc-body", "视频传输格式异常");
+    }).then((fn) => {
       if (disposed) {
         fn();
       } else {
         unlisten = fn;
+        publishTelemetry("attached");
         // Request an immediate keyframe on attach in case the initial IDR arrived before mount.
         requestKeyframe();
       }
-    }).catch(() => { if (!disposed) setWaitingTooLong(true); });
+    }).catch(() => { if (!disposed) {
+      fail("attach-error", "视频通道连接失败");
+      setWaitingTooLong(true);
+    } });
 
     // Periodic keyframe nudge while awaiting first IDR, plus 2,000 ms decoder stall detector
     const stallTimer = setInterval(() => {
@@ -269,7 +326,7 @@ export function WebCodecsCanvas({
   }, [shareEpoch]);
 
   return (
-    <div style={{ position: "relative", width: "100%", height: "100%" }}>
+    <div ref={telemetryRef} data-testid="video-renderer" style={{ position: "relative", width: "100%", height: "100%" }}>
       <canvas
         ref={canvasRef}
         className={className}
@@ -291,7 +348,7 @@ export function WebCodecsCanvas({
           }}
         >
           <span className="ll-dot ll-pulse-dot" />
-          <span style={{ fontSize: "var(--ll-text-sm)" }}>{waitingTooLong ? "暂无有效画面 · 请检查共享权限与连接" : "正在等待共享首帧…"}</span>
+          <span style={{ fontSize: "var(--ll-text-sm)" }}>{failure ?? (waitingTooLong ? "暂无有效画面 · 请检查共享权限与连接" : "正在等待共享首帧…")}</span>
         </div>
       )}
     </div>

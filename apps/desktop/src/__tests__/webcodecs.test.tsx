@@ -1,6 +1,6 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ipcClient } from "../ipc/client";
+import { ipcClient, normalizeVideoChannelPacket } from "../ipc/client";
 import { WebCodecsCanvas } from "../renderer/WebCodecsCanvas";
 import {
   encodeVideoFramePacket,
@@ -87,10 +87,25 @@ describe("WebCodecsCanvas renderer invariants", () => {
     globalThis.EncodedVideoChunk = origEncodedVideoChunk;
   });
 
+  it("receives Tauri raw ArrayBuffer/view and rejects invalid IPC bodies", () => {
+    const packet=encodeVideoFramePacket({
+      codec:VIDEO_CODEC_H264_ANNEXB, flags:VIDEO_FLAG_KEYFRAME, shareEpoch:5, width:640, height:360, timestampUs:42,
+      payload:new Uint8Array([0,0,0,1,0x65,0xff]),
+    });
+    expect(normalizeVideoChannelPacket(packet.buffer)).toEqual(packet);
+    const container=new Uint8Array(packet.byteLength+8);
+    container.set(packet,4);
+    expect(normalizeVideoChannelPacket(new DataView(container.buffer,4,packet.byteLength))).toEqual(packet);
+    expect(normalizeVideoChannelPacket(Array.from(packet))).toEqual(packet);
+    expect(normalizeVideoChannelPacket({data:Array.from(packet)})).toBeNull();
+    expect(normalizeVideoChannelPacket([256,NaN])).toBeNull();
+  });
+
   it("configures Annex-B decoder without description, drops stale epoch & backpressured deltas, closes frames, and detects 2s stall", async () => {
-    render(<WebCodecsCanvas shareEpoch={5} isControlFocused={true} />);
+    const { getByTestId } = render(<WebCodecsCanvas shareEpoch={5} isControlFocused={true} />);
     await vi.advanceTimersByTimeAsync(0);
     expect(packetHandler).not.toBeNull();
+    expect(ipcClient.attachVideoChannel).toHaveBeenCalledWith(expect.any(Function),5,expect.any(Function));
 
     const sps4k = new Uint8Array([
       0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x33,
@@ -163,6 +178,10 @@ describe("WebCodecsCanvas renderer invariants", () => {
       } as unknown as VideoFrame);
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(getByTestId("video-renderer").dataset.videoPackets).toBe("4");
+    expect(getByTestId("video-renderer").dataset.videoStale).toBe("2");
+    expect(getByTestId("video-renderer").dataset.videoSubmitted).toBe("1");
+    expect(getByTestId("video-renderer").dataset.videoRendered).toBe("1");
 
     const requestsBeforeErrors = vi.mocked(ipcClient.videoRequestKeyframe).mock.calls.length;
     act(() => { for (let i = 0; i < 10; i++) mockErrorCb!(new DOMException("decode")); });
