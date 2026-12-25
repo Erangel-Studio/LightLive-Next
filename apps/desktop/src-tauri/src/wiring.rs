@@ -776,7 +776,7 @@ impl AppRuntime {
         gate.1 = false;
         gate.0 = gate.0.wrapping_add(1);
         let mut generation = 0;
-        self.room_generation.send_modify(|g| { *g=g.wrapping_add(1); generation=*g; });
+        self.room_generation.send_modify(|g| { *g = g.wrapping_add(1); generation = *g; });
         generation
     }
 
