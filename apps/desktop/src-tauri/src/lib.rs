@@ -13,6 +13,7 @@ pub mod remote_pill;
 pub mod remote_safety;
 pub mod settings;
 pub mod wiring;
+mod v3;
 
 use std::sync::Arc;
 
@@ -110,6 +111,7 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    #[allow(unused_mut)]
     let mut builder = builder.plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
@@ -168,6 +170,7 @@ pub fn run() {
             runtime.pill_ready.store(pill.is_ok(), std::sync::atomic::Ordering::Release);
 
             runtime.start_stats_emitter();
+            v3::start(&runtime);
 
             if let Some(window) = app.get_webview_window("main") {
                 restore_window_bounds(&window, &runtime);
@@ -195,9 +198,7 @@ pub fn run() {
                     app.try_state::<Arc<AppRuntime>>(),
                 ) {
                     remote_pill::handle_mini_pill_window_event(&wv, event, |bounds| {
-                        if let Ok(mut sess) = runtime.session.write() {
-                            sess.guard.update_pill_rect(bounds);
-                        }
+                        runtime.on_control_pill_rect(bounds);
                     });
                 }
                 return;
@@ -206,6 +207,9 @@ pub fn run() {
                 return;
             }
             match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(runtime)=app.try_state::<Arc<AppRuntime>>() { runtime.controller_blur(); }
+                }
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if let Some(wv) = app.get_webview_window("main") {
                         if let Ok(actual) = wv.is_fullscreen() {
@@ -291,8 +295,17 @@ pub fn run() {
             commands::updater_install,
             commands::gamepad_get_slots,
             commands::gamepad_revoke_slot,
-            commands::tools_set_file_transfer_enabled,
-            commands::tools_ping_disconnect,
+            v3::tools_v3_status,
+            v3::tools_set_file_transfer_enabled,
+            v3::tools_file_offer,
+            v3::tools_file_decide,
+            v3::tools_file_save,
+            v3::tools_ping_request,
+            v3::tools_ping_decide,
+            v3::tools_ping_disconnect,
+            v3::crash_consent,
+            v3::crash_set_consent,
+            v3::crash_preview,
             commands::crash_list_reports,
             commands::crash_clear_reports,
             commands::invite_list,
