@@ -265,6 +265,10 @@ mod tests {
             .unwrap();
         assert!(turn["iceServers"].is_array());
         assert!(turn["expiresAtMs"].as_u64().unwrap() > 0);
+        assert_eq!(turn["relayAvailable"], false);
+        assert!(turn["iceServers"].as_array().unwrap().iter().all(|server| {
+            server.get("credential").is_none() && server.get("username").is_none()
+        }));
 
         // 2. Connect Client A & Client B via real WebSocket to RoomCoordinatorDO
         let ws_url = format!("ws://127.0.0.1:{port}/v1/rooms/{}/ws", derived.room_id);
@@ -274,6 +278,26 @@ mod tests {
         ws_send(&mut ws_a, "hello", hello_payload("Alice")).await;
         let welcome_a = ws_recv_until_type(&mut ws_a, "welcome").await;
         let peer_a = welcome_a.payload["selfPeerId"].as_str().unwrap().to_owned();
+        let resume_token_a = welcome_a.payload["resumeToken"].as_str().unwrap();
+        let turn_url = format!("http://127.0.0.1:{port}/v1/turn-credentials");
+        let unauthorized = http
+            .post(&turn_url)
+            .bearer_auth("00000000000000000000000000000000")
+            .json(&json!({"roomId": derived.room_id, "peerId": peer_a}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), reqwest::StatusCode::FORBIDDEN);
+        let authorized = http
+            .post(&turn_url)
+            .bearer_auth(resume_token_a)
+            .json(&json!({"roomId": derived.room_id, "peerId": peer_a}))
+            .send()
+            .await
+            .unwrap();
+        assert!(authorized.status().is_success());
+        let local_ice: Value = authorized.json().await.unwrap();
+        assert!(local_ice["iceServers"].is_array());
         let snap_a0: RoomCoordSnapshot =
             serde_json::from_value(welcome_a.payload["snapshot"].clone()).unwrap();
 
@@ -339,6 +363,29 @@ mod tests {
         let mut out_a = engine_a.take_outbound_signals().unwrap();
         let mut out_b = engine_b.take_outbound_signals().unwrap();
         let mut in_b = engine_b.take_inbound_events().unwrap();
+        // A truly encoded synthetic capture source, not a screen or microphone.
+        // Set it up before SDP; feed frames only once the coordinator grants share ownership.
+        let width = 640u32;
+        let height = 360u32;
+        engine_a
+            .start_screen_video(width, height, QualityPresetId::Game720p60)
+            .await
+            .expect("start synthetic video source");
+        let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(8);
+        engine_b.set_encoded_video_callback(Some(Arc::new(move |packet| {
+            let _ = video_tx.try_send(packet);
+        })));
+        let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel(8);
+        let expected_peer_a = peer_a.clone();
+        engine_b.set_remote_audio_callback(Some(Arc::new(move |peer, pcm, rate, channels| {
+            if peer == &expected_peer_a
+                && rate == 48_000
+                && channels == 1
+                && pcm.iter().any(|sample| sample.unsigned_abs() > 100)
+            {
+                let _ = audio_tx.try_send(());
+            }
+        })));
 
         engine_a
             .connect_peer(&peer_b, is_polite_peer(&peer_a, &peer_b))
@@ -450,6 +497,67 @@ mod tests {
             Some(peer_a.as_str())
         );
         let epoch1 = snap_share.share.share_epoch;
+
+        engine_a.set_share_owner(epoch1, Some(&peer_a));
+        engine_b.set_share_owner(epoch1, Some(&peer_a));
+        // Real libwebrtc encode + DTLS/SRTP + receive tap over live local wire.
+        // Never capture actual desktop/microphone: deterministic color bars and tone.
+        let mut bgra = vec![0u8; width as usize * height as usize * 4];
+        for (i, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+            let x = i % width as usize;
+            pixel.copy_from_slice(if x < width as usize / 2 {
+                &[50, 180, 20, 255]
+            } else {
+                &[220, 30, 200, 255]
+            });
+        }
+        let tone: Vec<i16> = (0..480)
+            .map(|i| ((i as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * 6_000.0) as i16)
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut got_video = false;
+        let mut got_audio = false;
+        let mut frame_index = 0u64;
+        while tokio::time::Instant::now() < deadline && !(got_video && got_audio) {
+            assert!(engine_a.push_bgra_video_frame(width, height, &bgra, frame_index * 33_333));
+            assert!(engine_a.push_mic_audio_frame(&tone).await);
+            frame_index += 1;
+            while let Ok(packet) = video_rx.try_recv() {
+                assert_eq!(packet.share_epoch, epoch1);
+                if packet.width == width as u16
+                    && packet.height == height as u16
+                    && packet.codec == ll_proto::VIDEO_CODEC_H264_ANNEXB
+                    && !packet.payload.is_empty()
+                    && packet.flags & ll_proto::VIDEO_FLAG_KEYFRAME != 0
+                {
+                    got_video = true;
+                }
+            }
+            got_audio |= audio_rx.try_recv().is_ok();
+            tokio::select! {
+                Some(sig) = out_a.recv() => forward_signal(&mut ws_a, sig).await,
+                Some(sig) = out_b.recv() => forward_signal(&mut ws_b, sig).await,
+                Some(Ok(Message::Text(txt))) = ws_a.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        apply_inbound_rtc_signal(&engine_a, &env).await;
+                    }
+                }
+                Some(Ok(Message::Text(txt))) = ws_b.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        apply_inbound_rtc_signal(&engine_b, &env).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        assert!(
+            got_video,
+            "authorized sender must deliver a genuine H264 keyframe"
+        );
+        assert!(
+            got_audio,
+            "receiver must hear nonzero decoded synthetic PCM"
+        );
 
         sess_a.apply_coord_snapshot(snap_share);
         assert_eq!(
