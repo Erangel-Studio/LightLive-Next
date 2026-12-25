@@ -45,7 +45,9 @@
     },
     "macOS": {
       "minimumSystemVersion": "13.0",
-      "frameworks": []
+      "frameworks": [],
+      "entitlements": "Entitlements.plist",
+      "hardenedRuntime": true
     }
   }
 }

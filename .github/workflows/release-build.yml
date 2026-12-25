@@ -218,13 +218,37 @@ jobs:
         shell: bash
         env:
           LL_UPDATE_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL }}
+          # Optional existing formal signing configuration. Never override an
+          # explicitly configured certificate identity with an ad-hoc signature.
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
+          set -euo pipefail
+          # Missing Actions secrets expand to empty strings; don't pass an
+          # empty certificate to the signing tool as if it were configured.
+          if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+          fi
+          if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            unset APPLE_SIGNING_IDENTITY
+          fi
+          if [[ -z "${APPLE_SIGNING_IDENTITY:-}" && -z "${APPLE_CERTIFICATE:-}" ]]; then
+            export APPLE_SIGNING_IDENTITY="-"
+          fi
+          SIGNATURE_KIND=certificate
+          if [[ "${APPLE_SIGNING_IDENTITY:-}" == "-" && -z "${APPLE_CERTIFICATE:-}" ]]; then
+            SIGNATURE_KIND=adhoc
+          fi
           pnpm --filter desktop tauri build --target ${{ matrix.target }} --bundles app
           OUT_DIR="dist-artifacts/macos-aarch64"
           mkdir -p "${OUT_DIR}"
           APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/LightLive.app"
           test -d "${APP_PATH}"
           VERSION="${{ needs.release-preflight.outputs.version }}"
+          # Fail closed before generating distributable artifacts. The app
+          # must carry the microphone entitlement and signed usage strings.
+          bash apps/desktop/src-tauri/scripts/verify-macos-bundle.sh "${APP_PATH}" "${VERSION}" "${SIGNATURE_KIND}"
 
           # 1. Create distributable .app.zip
           ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${OUT_DIR}/LightLive-${VERSION}-macOS-arm64.app.zip"
