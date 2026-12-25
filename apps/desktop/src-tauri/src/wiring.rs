@@ -440,12 +440,7 @@ impl AppRuntime {
         } else {
             Arc::new(MockVideoCapture::default())
         };
-        let (media, real_media, outbound_signal_rx, inbound_media_rx): (
-            Arc<dyn MediaEnginePort>,
-            Option<Arc<MediaEngine>>,
-            Option<SharedOutboundSignalRx>,
-            Option<SharedInboundMediaRx>,
-        ) = if enable_os_hooks {
+        let (media, real_media, outbound_signal_rx, inbound_media_rx) = if enable_os_hooks {
             let engine = Arc::new(MediaEngine::new(MediaEngineConfig::default()));
             let out_rx = engine
                 .take_outbound_signals()
@@ -456,7 +451,8 @@ impl AppRuntime {
             let port: Arc<dyn MediaEnginePort> = engine.clone();
             (port, Some(engine), out_rx, in_rx)
         } else {
-            (Arc::new(MockMediaEngine::default()), None, None, None)
+            let port: Arc<dyn MediaEnginePort> = Arc::new(MockMediaEngine::default());
+            (port, None, None, None)
         };
         let signaling_base_url = if enable_os_hooks {
             Some(
