@@ -6,6 +6,7 @@ import {
   extractErrorMessage,
   getPresetSpec,
   type CaptureSourceInfo,
+  type MacAppAudioSource,
 } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
 
@@ -14,6 +15,8 @@ export function SourcePickerModal() {
   const mode = useAppStore((s) => s.sourcePickerMode);
   const swapId = useAppStore((s) => s.sourcePickerSwapId);
   const selectedPreset = useAppStore((s) => s.selectedPreset);
+  const platform = useAppStore((s) => s.platform);
+  const isMac = platform === "macos";
   const canShareAudio = useAppStore((s) => s.snapshot.coord?.peers.find((p) => p.peerId === s.snapshot.selfPeerId)?.capabilities.canShareAudio === true);
   const closeModal = useAppStore((s) => s.closeModal);
   const showToast = useAppStore((s) => s.showToast);
@@ -21,6 +24,8 @@ export function SourcePickerModal() {
   const [sources, setSources] = useState<CaptureSourceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
   const [withAudio, setWithAudio] = useState<boolean>(false);
+  const [macApps, setMacApps] = useState<MacAppAudioSource[]>([]);
+  const [macAppPid, setMacAppPid] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const submitLock = useRef(false);
   const [loading, setLoading] = useState(true);
@@ -35,6 +40,9 @@ export function SourcePickerModal() {
     setLoading(true);
     setWithAudio(false);
     setLoadError(null);
+    setMacApps([]);
+    setMacAppPid("");
+    if (isMac && canShareAudio) void ipcClient.audioListDevices().then((list) => { if (active) setMacApps(list.macApps); }).catch(() => { if (active) setMacApps([]); });
     void ipcClient.shareListSources().then((list) => {
       if (!active) return;
       setSources(list);
@@ -50,13 +58,15 @@ export function SourcePickerModal() {
       setSelectedId("");
       setLoading(true);
     };
-  }, [open, refresh, mode, swapId]);
+  }, [open, refresh, mode, swapId, isMac, canShareAudio]);
 
   const selectedSource = loading || loadError ? null : sources.find((s) => s.id === selectedId) ?? null;
+  const audioAvailable = canShareAudio && (!isMac || macApps.length > 0);
+  const audioSelected = withAudio && audioAvailable && (!isMac || macApps.some((app) => String(app.pid) === macAppPid));
   const presetSpec = getPresetSpec(selectedPreset);
 
   const handleConfirm = async () => {
-    if (!selectedSource || submitLock.current || (mode === "swap_commit" && isTauriRuntime())) return;
+    if (!selectedSource || (withAudio && !audioSelected) || submitLock.current || (mode === "swap_commit" && isTauriRuntime())) return;
     submitLock.current = true;
     setSubmitting(true);
     try {
@@ -64,7 +74,8 @@ export function SourcePickerModal() {
         await ipcClient.shareSwitchSource({
           sourceKind: selectedSource.kind,
           sourceId: selectedSource.id,
-          withAudio: withAudio && canShareAudio,
+          withAudio: audioSelected,
+          macAppPid: audioSelected && isMac ? Number(macAppPid) : null,
         });
         showToast("已切换共享画面", "success");
       } else if (mode === "swap_commit" && swapId) {
@@ -73,7 +84,8 @@ export function SourcePickerModal() {
           presetId: selectedPreset,
           sourceKind: selectedSource.kind,
           sourceId: selectedSource.id,
-          withAudio: withAudio && canShareAudio,
+          withAudio: audioSelected,
+          macAppPid: audioSelected && isMac ? Number(macAppPid) : null,
         });
         showToast("已开始共享你的画面", "success");
       } else {
@@ -81,7 +93,8 @@ export function SourcePickerModal() {
           presetId: selectedPreset,
           sourceKind: selectedSource.kind,
           sourceId: selectedSource.id,
-          withAudio: withAudio && canShareAudio,
+          withAudio: audioSelected,
+          macAppPid: audioSelected && isMac ? Number(macAppPid) : null,
         });
         showToast("屏幕共享已开启", "success");
       }
@@ -190,12 +203,19 @@ export function SourcePickerModal() {
             <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "var(--ll-text-base)", cursor: "pointer" }}>
               <input
                 type="checkbox"
-                checked={withAudio && canShareAudio}
-                disabled={!canShareAudio || submitting}
+                checked={withAudio && audioAvailable}
+                disabled={!audioAvailable || submitting}
                 onChange={(e) => setWithAudio(e.target.checked)}
               />
-              <span>{canShareAudio ? "同时共享画面声音" : "本机共享画面声音暂不可用"}</span>
+              <span>{audioAvailable ? "同时共享画面声音" : "本机共享画面声音暂不可用"}</span>
             </label>
+            {withAudio && audioAvailable && isMac && <div className="ll-field">
+              <label className="ll-field-label" htmlFor="source-share-app">选择要捕获声音的应用</label>
+              <select id="source-share-app" className="ll-select" value={macAppPid} onChange={(e) => setMacAppPid(e.target.value)} disabled={submitting}>
+                <option value="">请选择应用</option>
+                {macApps.map((app) => <option key={app.pid} value={String(app.pid)}>{app.name}</option>)}
+              </select>
+            </div>}
           </div>
 
           <div className="ll-modal-footer">
@@ -210,7 +230,7 @@ export function SourcePickerModal() {
             <button
               type="button"
               className="ll-btn primary"
-              disabled={!selectedSource || submitting || loading || (mode === "swap_commit" && isTauriRuntime())}
+              disabled={!selectedSource || (withAudio && !audioSelected) || submitting || loading || (mode === "swap_commit" && isTauriRuntime())}
               onClick={() => void handleConfirm()}
             >
               {mode === "switch" ? "确认切换" : "开始共享"}

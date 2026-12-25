@@ -39,6 +39,8 @@ export function FullscreenStage() {
   const share = snapshot.coord?.share;
   const control = snapshot.coord?.control;
   const peers = snapshot.coord?.peers ?? [];
+  const hostKmEligible = !isTauriRuntime() || Boolean(snapshot.phase === "active" && share?.status === "active" &&
+    share.sourceKind === "display" && share.sourceDisplayId && peers.find((p) => p.peerId === share.sharerPeerId)?.capabilities.canBeControlledKm);
   const isSharer = share?.sharerPeerId === snapshot.selfPeerId;
   const isControlFocused = snapshot.localControl.viewMode === "l3b_active";
   const isSelfController =
@@ -149,7 +151,7 @@ export function FullscreenStage() {
   };
 
   const handleRequestControl = async () => {
-    if (!share?.sharerPeerId || isTauriRuntime()) return;
+    if (!share?.sharerPeerId || !hostKmEligible) return;
     try {
       await ipcClient.ctrlRequest({
         targetPeerId: share.sharerPeerId,
@@ -300,7 +302,7 @@ export function FullscreenStage() {
           <button
             type="button"
             className="ll-btn sm control-soft"
-            disabled={isTauriRuntime()} title="远程控制安全闭环未通过验收"
+            disabled={!hostKmEligible} title="需对方共享整屏并具备键鼠权限"
             onClick={() => void handleRequestControl()}
           >
             <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />

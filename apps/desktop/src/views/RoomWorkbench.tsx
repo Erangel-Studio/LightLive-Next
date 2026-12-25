@@ -98,6 +98,8 @@ export function RoomWorkbench() {
   const isSharing = share?.status === "active";
   const isSharer = isSharing && share?.sharerPeerId === snapshot.selfPeerId;
   const isSolo = peers.length <= 1;
+  const hostKmEligible = !isTauriRuntime() || Boolean(share?.status === "active" && share.sourceKind === "display" && share.sourceDisplayId &&
+    peers.find((p) => p.peerId === share.sharerPeerId)?.capabilities.canBeControlledKm);
   const isReconnecting = snapshot.phase === "reconnecting";
   const isControlActive = control?.status === "active" || control?.status === "paused";
   const isSelfController =
@@ -294,7 +296,7 @@ export function RoomWorkbench() {
   };
 
   const handleRequestSharerControl = async () => {
-    if (!share?.sharerPeerId || isTauriRuntime()) return;
+    if (!share?.sharerPeerId || !hostKmEligible || isReconnecting) return;
     try {
       await ipcClient.ctrlRequest({
         targetPeerId: share.sharerPeerId,
@@ -581,7 +583,7 @@ export function RoomWorkbench() {
                       <button
                         type="button"
                         className="ll-btn sm control"
-                        disabled={isTauriRuntime() || peers.length <= 1 || isControlActive} title="远程控制安全闭环未通过验收"
+                        disabled={!hostKmEligible || isReconnecting || peers.length <= 1 || isControlActive} title="需共享整屏并具备键鼠权限"
                         onClick={() => openModal("host_grant")}
                       >
                         <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -614,7 +616,7 @@ export function RoomWorkbench() {
                           <button
                             type="button"
                             className="ll-btn sm control-soft"
-                            disabled={isTauriRuntime()} title="远程控制安全闭环未通过验收"
+                            disabled={!hostKmEligible || isReconnecting} title="需对方共享整屏并具备键鼠权限"
                             onClick={() => void handleRequestSharerControl()}
                           >
                             <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />

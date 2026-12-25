@@ -80,7 +80,7 @@ export function PeerCard({
     (!isShareActive || isTargetSharer);
 
   const canRequestNow =
-    !isTauriRuntime() && peer.capabilities.canBeControlledKm && !hasOtherPendingReq && !busy;
+    (!isTauriRuntime() || (snapshot.phase === "active" && isTargetSharer && share?.sourceKind === "display" && Boolean(share.sourceDisplayId))) && peer.capabilities.canBeControlledKm && !hasOtherPendingReq && !busy;
 
   const handleRequestControl = async () => {
     if (!canRequestNow) return;
@@ -175,7 +175,7 @@ export function PeerCard({
                 onClick={() => void handleRequestControl()}
                 aria-label={`请求远程控制 ${peer.nickname}`}
                 title={
-                  isTauriRuntime() ? "远程控制安全闭环未通过验收" : peer.capabilities.canBeControlledKm
+                  canRequestNow
                     ? "请求远程控制"
                     : "对方暂未就绪远程控制权限"
                 }
@@ -246,7 +246,7 @@ export function PeerCard({
               disabled={!canRequestNow}
               onClick={() => void handleRequestControl()}
               title={
-                isTauriRuntime() ? "远程控制安全闭环未通过验收" : peer.capabilities.canBeControlledKm
+                canRequestNow
                   ? "向对方发起远程控制申请"
                   : "对方暂未开启远程控制权限"
               }

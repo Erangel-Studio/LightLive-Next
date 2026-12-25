@@ -47,11 +47,14 @@ export function RemoteApprovalModal() {
       ? share.sourceDisplayId
       : null;
 
+  const canNativeApprove = !isTauriRuntime() || Boolean(snapshot.phase === "active" && existingDisplayId && share?.sharerPeerId === selfPeerId &&
+    snapshot.coord?.peers.find((p) => p.peerId === selfPeerId)?.capabilities.canBeControlledKm);
+
   // Reset scope checkboxes (strictly bounded by requestedScope) when a new request arrives
   useEffect(() => {
     if (!isIncomingForSelf || !pending) return;
     setAllowKm((pending.requestedScope & CONTROL_SCOPE_KM) !== 0);
-    setAllowGamepad((pending.requestedScope & CONTROL_SCOPE_GAMEPAD) !== 0);
+    setAllowGamepad(!isTauriRuntime() && (pending.requestedScope & CONTROL_SCOPE_GAMEPAD) !== 0);
     setBlockFuture(false);
     setSubmitting(false);
     setNowMs(Date.now());
@@ -82,8 +85,8 @@ export function RemoteApprovalModal() {
   // Load displays when host isn't already sharing a full display
   useEffect(() => {
     if (!isIncomingForSelf) return;
-    if (existingDisplayId) {
-      setSelectedDisplayId(existingDisplayId);
+    if (existingDisplayId || isTauriRuntime()) {
+      setSelectedDisplayId(existingDisplayId ?? "");
       return;
     }
     let cancelled = false;
@@ -92,8 +95,8 @@ export function RemoteApprovalModal() {
       const displayList = sources.filter((src) => src.kind === "display");
       setDisplays(displayList);
       const primary = displayList.find((d) => d.isPrimary) ?? displayList[0];
-      setSelectedDisplayId(primary?.id ?? "display-1");
-    });
+      setSelectedDisplayId(primary?.id ?? "");
+    }).catch((err) => { if (!cancelled) showToast(extractErrorMessage(err), "warn"); });
     return () => {
       cancelled = true;
     };
@@ -120,7 +123,7 @@ export function RemoteApprovalModal() {
   // Structurally impossible to escalate beyond requestedScope
   const effectiveScope =
     ((allowKm && kmRequested ? CONTROL_SCOPE_KM : 0) |
-      (allowGamepad && gamepadRequested ? CONTROL_SCOPE_GAMEPAD : 0)) &
+      (!isTauriRuntime() && allowGamepad && gamepadRequested ? CONTROL_SCOPE_GAMEPAD : 0)) &
     requestedScope;
 
   const isDowngradedToShareOnly = effectiveScope === CONTROL_SCOPE_NONE;
@@ -161,7 +164,7 @@ export function RemoteApprovalModal() {
   };
 
   const handleApprove = async () => {
-    if (isTauriRuntime()) return;
+    if (!canNativeApprove || remainingSec <= 0 || submitting) return;
     if (isDowngradedToShareOnly) {
       await handleDowngradeShareOnly();
       return;
@@ -287,8 +290,8 @@ export function RemoteApprovalModal() {
               >
                 <input
                   type="checkbox"
-                  checked={gamepadRequested && allowGamepad}
-                  disabled={!gamepadRequested || submitting}
+                  checked={!isTauriRuntime() && gamepadRequested && allowGamepad}
+                  disabled={isTauriRuntime() || !gamepadRequested || submitting}
                   onChange={(e) => {
                     if (!gamepadRequested) return;
                     setAllowGamepad(e.target.checked);
@@ -378,7 +381,7 @@ export function RemoteApprovalModal() {
               type="button"
               className="ll-btn control"
               disabled={
-                submitting || isTauriRuntime() ||
+                submitting || !canNativeApprove || remainingSec <= 0 || (isTauriRuntime() && isDowngradedToShareOnly) ||
                 (!isDowngradedToShareOnly &&
                   (effectiveScope & CONTROL_SCOPE_KM) !== 0 &&
                   !activeDisplayId)
