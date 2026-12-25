@@ -63,6 +63,8 @@ function clearToastTimer() {
   }
 }
 
+export interface ChatSenderLabel { nickname: string; isSelf: boolean }
+
 export interface AppStoreState {
   // Authoritative read-only projections from Rust core
   snapshot: AppUiSnapshot;
@@ -91,6 +93,7 @@ export interface AppStoreState {
   selectedPreset: QualityPresetId;
   unreadChatCount: number;
   chatDraft: string;
+  chatSenderLabels: ReadonlyMap<string, ChatSenderLabel>;
   chatSending: boolean;
   localPreviewExpanded: boolean;
   decoderStallNotice: boolean;
@@ -198,6 +201,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   selectedPreset: "office_1080p30",
   unreadChatCount: 0,
   chatDraft: "",
+  chatSenderLabels: new Map(),
   chatSending: false,
   localPreviewExpanded: false,
   decoderStallNotice: false,
@@ -257,7 +261,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       void ipcClient.windowSetFullscreen(false).catch((err) => get().showToast(String(err), "warn"));
     }
 
-    const roomChanged = prev.snapshot.imgBaseUrl !== next.imgBaseUrl || prev.snapshot.selfPeerId !== next.selfPeerId;
+    // A signaling peer ID can legitimately change after a disconnect. The image
+    // nonce is the room-session boundary, and must never carry labels to another room.
+    const roomSessionChanged = next.phase === "lobby" || prev.snapshot.imgBaseUrl !== next.imgBaseUrl;
+    const peerIdentityChanged = prev.snapshot.selfPeerId !== next.selfPeerId;
+    const roomChanged = roomSessionChanged || peerIdentityChanged;
+    const labels = new Map<string, ChatSenderLabel>();
+    if (next.phase !== "lobby") {
+      const currentPeers = next.coord?.peers ?? [];
+      if (!roomSessionChanged && next.imgBaseUrl !== null) {
+        for (const msg of next.chat.messages) {
+          const label = prev.chatSenderLabels.get(msg.senderPeerId);
+          if (label) labels.set(msg.senderPeerId, label);
+        }
+      }
+      for (const peer of currentPeers) {
+        labels.set(peer.peerId, { nickname: peer.nickname, isSelf: peer.peerId === next.selfPeerId });
+      }
+    }
     const phaseChanged = prev.snapshot.phase !== next.phase;
     const shareChanged = prev.snapshot.coord?.share.shareEpoch !== next.coord?.share.shareEpoch;
     const clearStats = roomChanged || phaseChanged || shareChanged || next.phase !== "active";
@@ -294,7 +315,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ? false
           : prev.decoderStallNotice,
       unreadChatCount: nextUnread,
-      chatDraft: next.phase === "lobby" ? "" : prev.chatDraft,
+      chatDraft: roomSessionChanged ? "" : prev.chatDraft,
+      chatSenderLabels: labels,
       chatSending: next.phase === "lobby" || roomChanged ? false : prev.chatSending,
     });
   },
@@ -529,6 +551,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       selectedPreset: "office_1080p30",
       unreadChatCount: 0,
       chatDraft: "",
+  chatSenderLabels: new Map(),
       chatSending: false,
       localPreviewExpanded: false,
       decoderStallNotice: false,

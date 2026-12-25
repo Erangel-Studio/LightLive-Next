@@ -167,6 +167,33 @@ describe("V1 Views smoke tests", () => {
     send.mockRestore();
   });
 
+  it("retains same-room historical chat names and own marker after a fresh peer identity, without leaking across rooms", () => {
+    const initial = buildRoomSnapshot({});
+    initial.chat.messages = [
+      { msgId: "old-self", senderPeerId: "peer-self", sentAtMs: 1, kind: "text", text: "my marker", status: "sent" },
+      { msgId: "old-peer", senderPeerId: "peer-friend", sentAtMs: 2, kind: "text", text: "friend marker", status: "sent" },
+    ];
+    useAppStore.getState().setSnapshot(initial);
+    render(<ChatPanel />);
+    expect(screen.getByText("本机用户（我）")).toBeInTheDocument();
+    expect(screen.getByText("好友阿明")).toBeInTheDocument();
+    act(() => useAppStore.getState().setChatDraft("保留草稿"));
+    act(() => useAppStore.getState().setSnapshot({ ...initial, phase: "reconnecting" }));
+    const resumed = { ...initial, selfPeerId: "peer-self-new", coord: { ...initial.coord!, peers: initial.coord!.peers.map((p) => ({...p, peerId: p.peerId + "-new"})) } };
+    act(() => useAppStore.getState().setSnapshot(resumed));
+    expect(screen.getByText("本机用户（我）")).toBeInTheDocument();
+    expect(screen.getByText("好友阿明")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "聊天消息输入框" })).toHaveValue("保留草稿");
+    // A new room nonce cannot read any of the previous room's sender labels.
+    act(() => useAppStore.getState().setSnapshot({ ...resumed, imgBaseUrl: "ll-img://localhost/different-room" }));
+    expect(screen.queryByText("本机用户（我）")).not.toBeInTheDocument();
+    expect(screen.queryByText("好友阿明")).not.toBeInTheDocument();
+    expect(screen.getAllByText("房间成员")).toHaveLength(2);
+    expect(screen.getByRole("textbox", { name: "聊天消息输入框" })).toHaveValue("");
+    act(() => useAppStore.getState().setSnapshot(structuredClone(INITIAL_UI_SNAPSHOT)));
+    expect(useAppStore.getState().chatSenderLabels.size).toBe(0);
+  });
+
   it("does not reuse stale share sources after a failed enumeration", async () => {
     const list = vi.spyOn(ipcClient, "shareListSources")
       .mockResolvedValueOnce([{ id: "synthetic", name: "测试窗口", kind: "window", isPrimary: false, bounds: {x: 0, y: 0, width: 800, height: 600, coordSpace: "mac_global_pt"}, scaleFactorPct: 100, thumbDataUrl: null }])

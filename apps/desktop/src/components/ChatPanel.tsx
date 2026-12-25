@@ -7,7 +7,6 @@ import {
 } from "lucide-react";
 import {
   useEffect,
-  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -74,6 +73,7 @@ export interface ChatPanelProps {
 
 export function ChatPanel({ headerRight }: ChatPanelProps) {
   const snapshot = useAppStore((s) => s.snapshot);
+  const senderLabels = useAppStore((s) => s.chatSenderLabels);
   const setLightboxMsgId = useAppStore((s) => s.setLightboxMsgId);
   const showToast = useAppStore((s) => s.showToast);
 
@@ -92,14 +92,6 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
   const prevMsgCountRef = useRef(snapshot.chat.messages.length);
 
   const peers = snapshot.coord?.peers ?? [];
-  const peerMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of peers) {
-      map.set(p.peerId, p.nickname);
-    }
-    return map;
-  }, [peers]);
-
   const isSolo = peers.length < 2;
   const isReconnecting = snapshot.phase === "reconnecting";
   const canCompose = snapshot.chat.canSend && !isSolo && !isReconnecting;
@@ -251,8 +243,9 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
           </div>
         ) : (
           snapshot.chat.messages.map((msg) => {
-            const isSelf = msg.senderPeerId === snapshot.selfPeerId;
-            const senderName = peerMap.get(msg.senderPeerId) ?? "房间成员";
+            const label = senderLabels.get(msg.senderPeerId);
+            const isSelf = label?.isSelf ?? msg.senderPeerId === snapshot.selfPeerId;
+            const senderName = label?.nickname ?? "房间成员";
             const thumbSrc = imgBase ? `${imgBase}/${msg.msgId}/thumb` : "";
 
             return (
