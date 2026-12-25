@@ -14,9 +14,9 @@
    - Rust 内部字段使用 `snake_case`；所有跨边界 JSON（Tauri IPC、WebSocket 信令、本地配置）统一使用 `#[serde(rename_all = "camelCase")]`。
    - 所有时间戳统一为 UTC 毫秒整数（`u64`，`*_ms`）；所有超时与间隔参数显式标注单位（`ms` / `sec`）。
    - 所有二进制线缆协议（Tauri 视频通道、`ctrl-realtime` SCTP 数据通道）统一采用 **Little-Endian（小端序）** 定长帧头 + 紧邻载荷，禁止在高频链路使用 JSON。
-2. **单调纪元防串包（Monotonic Epochs）**：
-   - `stateEpoch: u64`：房间协调状态全局版本号（Durable Object 递增），每次房间级变更 +1。
-   - `shareEpoch: u64`：每开启一次新共享或换人共享 +1，用于淘汰迟到的旧画面帧与旧画质指令。
+2. **单调纪元防串包（Monotonic Epochs，全栈统一 `u32`）**：
+   - `stateEpoch: u32`：房间协调状态全局版本号（Durable Object 递增），每次房间级变更 +1。
+   - `shareEpoch: u32`：每开启一次新共享或换人共享 +1，用于淘汰迟到的旧画面帧与旧画质指令（与 24 字节视频帧头位宽完全一致）。
    - `controlEpoch: u32`：每次授权生效、暂停、急停、撤销或抢占 +1，用于 `O(1)` 拦截在途旧远控包。
    - `mediaEpoch: u32`：每次 PeerConnection 重协商或 ICE Restart +1，用于隔离过期 SDP/ICE 候选。
 3. **单一真相源原则（Single Source of Truth）**：
@@ -159,7 +159,7 @@ flowchart BT
 | 端点 | 方法 / 协议 | 用途与限制 |
 | --- | --- | --- |
 | `/v1/health` | `GET` | 存活探测，返回 `{ "ok": true, "protoVersion": 1 }` |
-| `/v1/turn-credentials` | `POST` | 请求体 `{ "roomId": "<43-char>" }`；单 IP 限流 10 次/分钟；调用 Cloudflare Realtime TURN API 签发 **TTL = 3600s** 短效 `iceServers` 列表 |
+| `/v1/turn-credentials` | `POST` | 请求体 `{ "roomId": "<43-char>" }`；单 IP 限流 10 次/分钟；调用 Cloudflare Realtime TURN API 签发 **TTL = 3600s** 短效 `iceServers` 与 `expiresAtMs`。<br>**长通话自动续签铁律**：客户端在新建 `PeerConnection` 或 ICE Restart 前检查 `now_ms >= expiresAtMs - 300_000`（提前 5 分钟），长挂房每 50 分钟后台静默续签，防止开黑 >1 小时后第 3 人进房或重连报 401。 |
 | `/v1/rooms/:roomId/ws` | `GET` (Upgrade WS) | 校验 `roomId` 格式（43 位 base64url）后直转 `env.ROOM_DO.get(idFromName(roomId))` |
 
 ### 4.2 Durable Object Hibernation 持久化策略（$0 免费额度核心）
@@ -170,6 +170,7 @@ flowchart BT
    ```ts
    interface PeerAttachment {
      peerId: string;           // 服务端分配的 12 位随机 ID
+     resumeToken: string;      // 128-bit 随机令牌（仅存连接 Attachment 与本人内存，不广播给他人）
      avatarSlot: 0 | 1 | 2;    // 固定分配未占用槽位（对齐 04-DESIGN.md 3 组头像色）
      nickname: string;         // 展示名（空则分配「成员 A/B/C」，长度 ≤ 24 字符）
      platform: "windows" | "macos";
@@ -247,8 +248,8 @@ type WsEnvelope = {
 
 | 方向 | `type` | 关键 `payload` 字段 | 服务端权威规则 |
 | --- | --- | --- | --- |
-| C→S | `hello` | `{ nickname, platform, capabilities, resumePeerId? }` | 人数已达 3 人拒发 `LL_E_ROOM_FULL`；否则分配 `peerId` 与空闲 `avatarSlot` |
-| S→C | `welcome` | `{ selfPeerId, snapshot: RoomCoordSnapshot }` | 立即向新成员下发权威快照，并向其余成员广播 `state_sync` |
+| C→S | `hello` | `{ nickname, platform, capabilities, resumePeerId?, resumeToken? }` | 人数已达 3 人拒发 `LL_E_ROOM_FULL`；重连携带 `{ resumePeerId, resumeToken }` 且令牌匹配时原地复用槽位并踢掉旧僵死连接；否则分配新 `peerId`、128-bit `resumeToken` 与空闲 `avatarSlot` |
+| S→C | `welcome` | `{ selfPeerId, resumeToken, snapshot: RoomCoordSnapshot }` | 立即向新成员下发权威快照与重连令牌，并向其余成员广播 `state_sync` |
 | S→C | `state_sync` | `{ snapshot: RoomCoordSnapshot, reason: string }` | 任何成员进出、语音态、共享/换人、远控授权/撤销均递增 `stateEpoch` 并全房广播 |
 | C↔S | `rtc_signal` | `{ toPeerId, fromPeerId, mediaEpoch, kind: "offer"\|"answer"\|"ice", data, dtlsProof? }` | 仅点对点转发，服务端不解析内容；`offer`/`answer` 必带 § 3.1 `dtlsProof`，接收端验签不通过立即丢弃 |
 | C→S | `voice_state` | `{ muted: boolean, processingDegraded?: string[] }` | 更新发送者 `PeerAttachment.voiceMuted` 并广播 `state_sync` |
@@ -269,7 +270,7 @@ type WsEnvelope = {
 
 > **DO 定时器与断网僵死连接兜底**：
 > 1. 每次写入 `pendingSwap` 或 `pendingRequest` 时同步调用 `ctx.storage.setAlarm(expiresAtMs)`；DO 即使休眠也会在 30 秒到期时被精准唤醒并清理过期申请、广播 `state_sync`。
-> 2. 若分享者因 Wi-Fi 骤断未发出 TCP FIN（导致 DO 尚未收到 `webSocketClose`）：当该成员重连并携带 `resumePeerId` 时，DO 立即踢掉其旧僵死 WebSocket；若该成员彻底失联，观看端通过 `libwebrtc` ICE 断开监测（约 5s）发现失联后，可触发 `share_takeover_coord` 唤醒 DO 核查并清理幽灵共享位。
+> 2. 若分享者因 Wi-Fi 骤断未发出 TCP FIN（导致 DO 尚未收到 `webSocketClose`）：当该成员重连并携带合法 `{ resumePeerId, resumeToken }` 时，DO 验明正身后立即踢掉其旧僵死 WebSocket；若该成员彻底失联，观看端通过 `libwebrtc` ICE 断开监测（约 5s）发现失联后，可触发 `share_takeover_coord` 唤醒 DO 核查并清理幽灵共享位。
 
 ---
 
@@ -318,8 +319,8 @@ type WsEnvelope = {
   ```
 - **图片分片传输（最大 `10,485,760` 字节，仅允许 `image/png | image/jpeg | image/webp | image/gif`）**：
   1. `img_meta`（JSON）：`{ "t": "imgMeta", "msgId": "uuid-v7", "sentAtMs": ..., "mime": "image/png", "byteLen": 812345, "width": 1920, "height": 1080, "chunkCount": 50, "sha256": "<hex>" }`
-  2. `img_chunk`（二进制帧）：`[0x49u8 ('I')] [msgId_16B] [chunkIdx: u16 LE] [chunkBytes...]`（每片 ≤ 16 KiB）
-  3. 接收端收齐 `chunkCount` 片后核对 `byteLen` 与 `sha256`，校验通过生成最大边 `480px` 缩略图并写入内存 `ChatStore`（总原图+缩略图内存超 `150 MiB` 时按最旧消息淘汰原图并释放句柄）。
+  2. `img_chunk`（二进制帧）：`[0x49u8 ('I')] [msgId_16B] [chunkIdx: u16 LE] [chunkBytes...]`（`msgId_16B` 为 RFC 9562 Big-Endian 16 字节原始 UUID v7；每片 ≤ 16 KiB）
+  3. **防残留泄漏与优雅降级**：接收端单队友最多允许 **3 张并发在途重组**，超过 **30s** 未收齐自动丢弃回收；收齐 `chunkCount` 片后核对 `byteLen` 与 `sha256`，校验通过生成最大边 `480px` 缩略图并写入内存 `ChatStore`。当总原图+缩略图内存超 `150 MiB` 时，按最旧消息淘汰原图并将 `ChatMsgMeta.fullAvailable` 置为 `false`；用户点击已淘汰原图消息的大图预览时，`/full` 端点自动回退返回 `/thumb` 并轻提示「原图已为节省内存自动释放，当前展示缩略图」，绝不 404 裂图。
 - **送达回执、幂等去重与单人态规则**：
   - 接收端收到 `text` 或 `imgMeta` 后，必须按 `msgId` 做**幂等去重**（已存在直接回 `ack` 不重复入列表），完成后返回 `{ "t": "ack", "msgId": "uuid-v7", "ok": true }`。
   - 发送端为每条消息维护 `pendingPeers: HashSet<PeerId>`；5s 内未收到全部目标成员 `ack` 时，将未确认子集记为 `failedPeers` 并在消息旁标红，点击「重试」仅向 `failedPeers` 补发。
@@ -396,7 +397,15 @@ Offset  Size  Type   Field
     };
     chat: {
       canSend: boolean;                      // 在线且 peerCount >= 2 时为 true
-      messages: ChatMsgMeta[];               // 仅元数据（≤200 条），图片引用 `${imgBaseUrl}/${msgId}/thumb`
+      messages: Array<{
+        msgId: string;
+        senderPeerId: string;
+        sentAtMs: number;
+        kind: "text" | "image";
+        text?: string;
+        image?: { width: number; height: number; fullAvailable: boolean }; // 引用 `${imgBaseUrl}/${msgId}/thumb|full`
+        status: "sending" | "sent" | "failed";
+      }>;                                    // 仅元数据（≤200 条）
     };
     updater: {
       status: "idle" | "unconfigured" | "checking" | "available" | "downloading" | "ready" | "error";
@@ -431,7 +440,9 @@ Offset  Size  Type   Field
 ```
 
 **WebView `WebCodecs VideoDecoder` 渲染铁律**：
-1. **统一 Annex-B 避免跨引擎坑**：Rust 侧统一输出 **Annex-B（`00 00 00 01` 起始码，且每个 IDR 关键帧前必带内联 SPS/PPS/VPS）**，前端 `VideoDecoder.configure()` **不传 `description` 字段**，确保 Windows `WebView2` 与 macOS `WKWebView` 行为 100% 一致；同时开启 `hardwareAcceleration: "prefer-hardware"` 与 `optimizeForLatency: true`。
+1. **统一 Annex-B + 动态解析 RFC 6381 `codec` 字符串（规避 4K 报错与中途黑屏）**：
+   - Rust 侧统一输出 **Annex-B（`00 00 00 01` 起始码，且每个 IDR 关键帧前必带内联 SPS/PPS/VPS）**，前端 `VideoDecoder.configure()` **不传 `description` 字段**，确保 Windows `WebView2` 与 macOS `WKWebView` 行为一致；同时开启 `hardwareAcceleration: "prefer-hardware"` 与 `optimizeForLatency: true`。
+   - 前端收到关键帧时，从 Annex-B 的 SPS NAL 前 3 字节解析精确 `avc1.PPCCLL`（如 4K60 High L5.1 → `avc1.640033`；HEVC 解析 profile/tier/level 为 `hvc1.*`）；每当 `flags.config_reset == 1`、`(width, height)` 变化或解析出的 `codec` 字符串变化时，**先重新调用 `decoder.configure(...)` 并同步调整 `<canvas>` 分辨率，再喂入该关键帧**。
 2. 初始化或 `share_epoch` 变更时，处于 `awaitingKeyframe = true`，丢弃一切非关键帧直到收到首个 `is_keyframe = 1`。
 3. **背压防累积延迟**：若 `decoder.decodeQueueSize > 2`，立即丢弃队列外非关键帧并调用 `video_request_keyframe(shareEpoch)` 触发发送端 PLI/FIR 关键帧，绝不允许解码队列积压抬高延迟。
 4. **零泄漏上屏**：`output(frame)` 回调中通过 `ctx.drawImage(frame, 0, 0)` 绘制到匹配分辨率的 `<canvas>` 后，必须在 `finally` 块中立刻调用 `frame.close()` 归还 GPU 纹理。
@@ -473,6 +484,7 @@ Offset  Size  Type   Field
 | | `ctrl_pause` / `ctrl_resume` | 无 | 仅被控方有效；暂停立刻释键并拒收输入 |
 | | `ctrl_revoke_only` | 无 | 双方可调：仅撤控释键回退 L2（保留画面） |
 | | `ctrl_stop_all` | 无 | 被控方可调：撤控释键 + 停共享一步回退 L1 |
+| | `ctrl_dismiss_emergency_banner` | 无 | 用户在急停防呆红条主动点击「保持共享画面」后清零 `emergencyStillSharingBanner`（严禁前端定时自动隐藏） |
 | | `ctrl_report_decoder_stall` | `{ stalledMs: number }` | 连续 2s 解码停滞自动退回 L3a（注：34px 胶囊 `pill_rect` 由 `src-tauri` 原生窗口事件直报 `RemoteGuard`，不走前端 IPC） |
 | **排障与更新** | `diag_export_sanitized` | `{ mode: "clipboard"\|"saveFile" }` | 生成强脱敏 JSON 报告 |
 | | `perm_check_all` / `perm_open_settings` | `{ kind: "mic"\|"screen"\|"accessibility" }` | 权限状态自检与一键直达系统隐私页 |
@@ -490,16 +502,16 @@ Offset  Size  Type   Field
 | `Connecting` | 收到 `welcome` | — | 启语音接收（默认闭麦）、开聊天通道、1 人显等待引导 | `Active(L1)` |
 | `Active(L1)` | 开麦 / 闭麦（`M`） | 非远控 L3b 聚焦态 | 开麦按需申权限；激活/释放防休眠 | `Active(L1)` |
 | `Active(L1)` | 分享者确认选屏 | `share == idle` | 启动采屏与视频轨、激活防休眠、禁止展开密钥明文 | `Active(L2)` |
-| `Active(L1)` | 成员申请远控并获被控方批准（整屏） | 热键注册成功 & 整屏确认 | 原子启动共享 + `controlEpoch++` + 启 2s 看门狗 + 锁单屏 | `Active(L3a)` |
+| `Active(L1)` | 成员申请远控并获被控方批准（整屏） | 热键注册成功 & 整屏确认 | 原子启动共享 + `controlEpoch++` + 启两段式看门狗（5s 宽限→2s 硬看门狗）+ 锁单屏 | `Active(L3a)` |
 | `Active(L1)` | 成员申请远控，被控方降权为仅观看 | 选屏确认 | 仅启动共享，不开启输入权限 | `Active(L2)` |
-| `Active(L2)` | 分享者主动授权 / 批准远控申请 | 热键注册成功 & 整屏确认（仅手柄免整屏） | `controlEpoch++` + 启 2s 看门狗 + 锁单屏（若含键鼠） | `Active(L3a)` |
+| `Active(L2)` | 分享者主动授权 / 批准远控申请 | 热键注册成功 & 整屏确认（仅手柄免整屏） | `controlEpoch++` + 启两段式看门狗（5s 宽限→2s 硬看门狗）+ 锁单屏（若含键鼠） | `Active(L3a)` |
 | `Active(L2)` | 分享者切换共享画面 | 用户确认新源 | 无缝替换采集源；取消选屏则保持原流不变 | `Active(L2)` |
 | `Active(L2)` | 批准「换我共享屏幕」且新人确认选屏 | `pendingSwap.approved` | 停旧流 → 启新流（观看者全屏内无缝过渡不踢出） | `Active(L2)` |
 | `Active(L2)` | 分享者点「停止共享」/ 断网 / 锁屏 | — | 停采集 → 释放防休眠 → 观看者自动退出沉浸全屏 | `Active(L1)` |
 | `Active(L3a)` | 控制方主动点击视频画面 | 未处于暂停态 | 屏蔽本机 `M`/`F`、按需锁相对鼠标、屏蔽全屏底条移鼠唤出 | `Active(L3b)` |
 | `Active(L3b)` | 控制方窗口失焦 / 按 `Esc` / 2s 解码停滞 | — | 释放相对鼠标、通知被控端释键、恢复本机快捷键（全屏下留全屏） | `Active(L3a)` |
 | `Active(L3a/b)` | 被控方点击「暂停操作」 | 仅被控方本机 | `controlEpoch++` → 精准释放 `PressedStateTracker` → 丢弃后续输入 | `Active(L3Paused)` |
-| `Active(L3Paused)` | 被控方点击「恢复操作」 | 仅被控方本机 | `controlEpoch++` → 通知控制方回到待聚焦（不自动恢复聚焦） | `Active(L3a)` |
+| `Active(L3Paused)` | 被控方点击「恢复操作」 | 仅被控方本机 | `controlEpoch++` → 重置看门狗（`activated_at_ms = now_ms`, `first_heartbeat_seen = false`, `last_heartbeat_ms = now_ms`）→ 通知控制方回到待聚焦（不自动恢复聚焦） | `Active(L3a)` |
 | `Active(L3*)` | **全局急停热键**（`Ctrl+Alt/Opt+Shift+F10`） | 任何窗口/全屏前台 | `controlEpoch++` → **≤20ms 释键** → 隐藏 34px 胶囊 → **显示不可自动隐藏的红色防呆条“当前仍在共享屏幕”+ 一键停共享** | `Active(L2)` |
 | `Active(L3*)` | 仅结束控制 / 收回控制权 / **控制方失联 ≥ 2s** | — | `controlEpoch++` → 零卡键释放 → 隐藏胶囊 → 保留画面与语音 | `Active(L2)` |
 | `Active(L3*)` | 分享者切换画面 / 同意换他人共享 | 选新源前或 commit 前 | 先 `controlEpoch++` 撤控释键 → 再执行换源或换人 | `Active(L2)` |
@@ -517,7 +529,9 @@ pub struct RemoteGuardState {
     pub granted_scope: ControlScopeMask, // bit0: KM, bit1: Gamepad
     pub locked_display: Option<DisplayBounds>, // Win: WinVirtualPx | Mac: MacGlobalPt
     pub pill_rect: Option<DisplayBounds>,      // 由 src-tauri 辅助窗原生事件直接写入（同坐标系，不经 WebView）
-    pub last_heartbeat_ms: u64,                // 2,000 ms 看门狗（任意有效输入包均可刷新）
+    pub activated_at_ms: u64,                  // 本纪元进入 Active 时刻（首包前享 5,000 ms 建联宽限）
+    pub first_heartbeat_seen: bool,            // 收到首包后切为严格 2,000 ms 硬看门狗
+    pub last_heartbeat_ms: u64,                // 任意有效输入包均可刷新
     pub pressed: PressedStateTracker,          // 仅追踪远端按下的物理键位与鼠标键
     pub cooldowns: HashMap<PeerId, u64>,       // 拒绝后 60,000 ms 同人冷却
     pub blocked_peers: HashSet<PeerId>,        // 「本次入房不再接收申请」
@@ -532,8 +546,12 @@ pub struct RemoteGuardState {
      - **Windows（`win_virtual_px` 物理像素）**：先钳制到目标显示器 `[left, right - 1] × [top, bottom - 1]`，再按整个虚拟桌面包围盒 `(SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN)` 归一化为 `0..=65535` 传给 `SendInput(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)`，正确支持左侧/上方负坐标副屏与混合 DPI。
      - **macOS（`mac_global_pt` 全局逻辑点）**：直接按 `CGDisplayBounds(displayId)` 的全局逻辑点边界线性映射并钳制后传给 `CGEventCreateMouseEvent`（绝不使用 2x Retina 物理像素），彻底避免双屏坐标飘移与越界点击副屏。
 5. **34px 置顶胶囊免疫远端点击与防孤立松键**：`pill_rect` 由 `src-tauri` 原生窗口事件按与 `locked_display` 完全一致的坐标系直接写入；当 `pill_rect` 存在时，取向外扩边 `4px` 的防护矩形 `guard_pill = pill_rect.inflate(4)`。若映射后的坐标落入 `guard_pill`，**强制拒绝一切 `MouseDown / MouseUp / Wheel` 注入**，杜绝协助方误点/强点被控方的“暂停 / 恢复 / 结束控制”。同时，若某鼠标按键或键盘键位不在 `PressedStateTracker` 记录中，收到对应 `Up` 事件直接丢弃，防止胶囊区被拒后拖出产生孤立松键。
-6. **零卡键精准清理**：`PressedStateTracker` 仅记录经本会话实际注入成功的 `KeyDown` 扫描码与 `MouseDown` 掩码；在暂停、急停、撤权、失联或退出时，仅对集合内的元素补发 `KeyUp` / `MouseUp` 并清空集合（不误触被控方本地按住的按键）。
-7. **失联永不自愈**：`now_ms - last_heartbeat_ms >= 2000` 触发 `Revoke(HeartbeatTimeout)`；任何断网、锁屏、休眠、暂停后的状态，绝不因网络恢复自动重新开放输入。
+6. **零卡键精准清理与 Win 扩展键 / UIPI 诚实提示**：
+   - `PressedStateTracker` 仅记录经本会话实际注入成功的 `KeyDown` 扫描码与 `MouseDown` 掩码；在暂停、急停、撤权、失联或退出时，仅对集合内的元素补发 `KeyUp` / `MouseUp` 并清空集合（不误触被控方本地按住的按键）。
+   - Windows `SendInput` 注入方向键、`Home/End/PageUp/PageDown/Insert/Delete`、右 `Ctrl/Alt`、`Meta`、小键盘 `/` 与 `Enter` 时，**必须**附加 `KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY`；若因 Windows UIPI（前台为管理员权限窗 / UAC 桌面）导致注入返回 0，立即向双方发送节流轻提示 `LL_E_CTRL_ELEVATED_WINDOW`（每 5s 最多一次），绝不静默失效。
+7. **两段式看门狗与失联永不自愈**：
+   - 刚授权进入 `L3a` 且 `first_heartbeat_seen == false` 时，给予 **`5,000 ms` 建联宽限期**（避免 TURN 中继建链稍慢被误杀）；
+   - 一旦收到首个有效 `PING`（`first_heartbeat_seen = true`，且控制方须收到画面且通道就绪才允许进入 `L3b`），严格执行 **`now_ms - last_heartbeat_ms >= 2,000 ms` 触发 `Revoke(HeartbeatTimeout)`**；任何断网、锁屏、休眠、暂停后的状态，绝不因网络恢复自动重新开放输入。
 
 ### 7.3 前端 4 级 `Esc` 退栈优先级表
 
@@ -579,7 +597,7 @@ pub struct RemoteGuardState {
   }
 }
 ```
-- **窗口恢复裁剪规则**：启动读取 `windowBounds` 后，校验其中心点是否落入当前在线任意显示器的工作区；若外接显示器已拔除或超界，自动裁剪尺寸到 `max(960×640, workArea)` 并居中显示；最小化/最大化/全屏态退出时不覆盖 `windowBounds`。
+- **窗口恢复裁剪规则**：启动读取 `windowBounds` 后，校验其中心点是否落入当前在线任意显示器的工作区；若外接显示器已拔除或超界，按 `clamp(savedSize, min = 960×640, max = workArea)` 裁剪尺寸（若 `workArea` 本身小于 `960×640` 则取 `workArea`）并居中显示；最小化/最大化/全屏态退出时不覆盖 `windowBounds`。
 
 ### 8.2 标准化错误码与人话中文映射表（摘录核心全集）
 
@@ -604,6 +622,7 @@ pub struct RemoteGuardState {
 | `LL_E_CTRL_WINDOW_ONLY_DENY` | Warn | 仅共享单个窗口时不支持键鼠控制，请改为共享完整显示器 | 重选完整屏幕 |
 | `LL_E_CTRL_HOTKEY_CONFLICT` | Error | 全局急停热键被其他软件占用，为保障安全已拒绝开启远程控制（仍可继续观看画面） | 保持共享观看 |
 | `LL_E_CTRL_ACCESSIBILITY_DENIED` | Warn | 需要开启系统「辅助功能」权限才可允许他人远程操作键鼠 | 前往系统设置 |
+| `LL_E_CTRL_ELEVATED_WINDOW` | Info | 当前窗口需要管理员权限，远程暂无法操作，请由机主本机处理 | 机主本机操作 |
 | `LL_E_CTRL_HOST_ONLY` | Warn | 远程操作已暂停，仅被控方本机可恢复 | 无 |
 | `LL_E_CHAT_TEXT_TOO_LONG` | Warn | 单条消息最多 2000 字 | 就近提示 |
 | `LL_E_CHAT_IMAGE_TOO_LARGE` | Warn | 单张图片不能超过 10 MB | 就近提示 |
