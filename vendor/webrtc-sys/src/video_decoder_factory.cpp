@@ -71,7 +71,8 @@ bool IsInternalH264DecoderAvailable() {
 }  // namespace
 
 VideoDecoderFactory::VideoDecoderFactory()
-    : internal_h264_decoder_works_(IsInternalH264DecoderAvailable()) {
+    : internal_h264_decoder_works_(IsInternalH264DecoderAvailable()),
+      tap_source_(take_next_decoder_tap_source()) {
 #ifdef __APPLE__
   factories_.push_back(livekit_ffi::CreateObjCVideoDecoderFactory());
 #endif
@@ -143,7 +144,7 @@ VideoDecoderFactory::CodecSupport VideoDecoderFactory::QueryCodecSupport(
 std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
     const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
   if (is_encoded_video_tap_enabled()) {
-    if (auto tap = create_encoded_tap_video_decoder(format)) {
+    if (auto tap = create_encoded_tap_video_decoder(format, tap_source_)) {
       return tap;
     }
   }

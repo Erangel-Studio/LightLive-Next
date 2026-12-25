@@ -35,6 +35,8 @@ pub const FILE_ASSEMBLY_TTL_MS: u64 = 60_000;
 
 /// Maximum concurrent incomplete inbound transfers allowed per remote peer.
 pub const MAX_CONCURRENT_INBOUND_FILES_PER_PEER: usize = 2;
+const MAX_RETAINED_INBOUND_FILES_PER_PEER: usize = 4;
+const MAX_RETAINED_INBOUND_FILES_TOTAL: usize = 8;
 
 /// Maximum character length of a wire-safe sanitized filename.
 pub const MAX_SANITIZED_FILENAME_CHARS: usize = 120;
@@ -48,8 +50,7 @@ pub const DANGEROUS_EXECUTABLE_EXTENSIONS: &[&str] = &[
 pub const CHAT_ONLY_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 
 /// Chat-only image MIME types rejected when `non_image_only` mode is enabled.
-pub const CHAT_ONLY_IMAGE_MIMES: &[&str] =
-    &["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub const CHAT_ONLY_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 /// Control JSON messages exchanged on the reliable `file` SCTP DataChannel (`DC_ID_FILE = 3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,10 +372,7 @@ pub fn sanitize_outbound_filename_with_id(
             let dot_ext = format!(".{ext_str}");
             let ext_chars = dot_ext.chars().count();
             if ext_chars >= MAX_SANITIZED_FILENAME_CHARS {
-                return dot_ext
-                    .chars()
-                    .take(MAX_SANITIZED_FILENAME_CHARS)
-                    .collect();
+                return dot_ext.chars().take(MAX_SANITIZED_FILENAME_CHARS).collect();
             }
             let max_stem_chars = MAX_SANITIZED_FILENAME_CHARS - ext_chars;
             let truncated_stem: String = stem_owned.chars().take(max_stem_chars).collect();
@@ -403,7 +401,10 @@ pub fn sanitize_outbound_filename_with_id(
 
 fn parse_transfer_uuid(transfer_id: &str) -> Result<[u8; 16], LlError> {
     let parsed = Uuid::parse_str(transfer_id.trim()).map_err(|e| {
-        LlError::with_detail(ErrorCode::InvalidState, format!("invalid transferId UUID: {e}"))
+        LlError::with_detail(
+            ErrorCode::InvalidState,
+            format!("invalid transferId UUID: {e}"),
+        )
     })?;
     Ok(*parsed.as_bytes())
 }
@@ -551,9 +552,8 @@ impl FileTransferSession {
         let sha256 = sha256_hex(bytes);
 
         let total_chunks_usize = bytes.len().div_ceil(FILE_CHUNK_SIZE);
-        let total_chunks = u32::try_from(total_chunks_usize).map_err(|_| {
-            LlError::with_detail(ErrorCode::InvalidState, "chunk count overflow")
-        })?;
+        let total_chunks = u32::try_from(total_chunks_usize)
+            .map_err(|_| LlError::with_detail(ErrorCode::InvalidState, "chunk count overflow"))?;
 
         let mut chunks = Vec::with_capacity(total_chunks_usize);
         for (idx, slice) in bytes.chunks(FILE_CHUNK_SIZE).enumerate() {
@@ -661,6 +661,17 @@ impl FileTransferSession {
             ));
         }
 
+        // Received files awaiting an explicit save also consume memory. Reject new
+        // offers rather than silently deleting already delivered user content.
+        if self.inbound.len() >= MAX_RETAINED_INBOUND_FILES_TOTAL
+            || self.inbound.keys().filter(|(p, _)| p == peer_id).count()
+                >= MAX_RETAINED_INBOUND_FILES_PER_PEER
+        {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "received-file buffer is full; save or dismiss existing transfers",
+            ));
+        }
         let active_for_peer = self
             .inbound
             .iter()
@@ -953,14 +964,24 @@ mod tests {
         // > 10 MiB rejected
         let oversized = vec![0x41u8; MAX_FILE_TRANSFER_BYTES + 1];
         let err = session
-            .prepare_outbound_file("peer-b", "big.zip", &oversized, OutboundFileOptions::default())
+            .prepare_outbound_file(
+                "peer-b",
+                "big.zip",
+                &oversized,
+                OutboundFileOptions::default(),
+            )
             .expect_err(">10 MiB rejected");
         assert_eq!(err.code, ErrorCode::InvalidState);
 
         // Exactly 10 MiB allowed
         let exact_max = vec![0x42u8; MAX_FILE_TRANSFER_BYTES];
         let prepared = session
-            .prepare_outbound_file("peer-b", "max.sav", &exact_max, OutboundFileOptions::default())
+            .prepare_outbound_file(
+                "peer-b",
+                "max.sav",
+                &exact_max,
+                OutboundFileOptions::default(),
+            )
             .expect("10 MiB allowed");
         assert_eq!(prepared.byte_len, MAX_FILE_TRANSFER_BYTES);
         assert_eq!(prepared.total_chunks, 640);

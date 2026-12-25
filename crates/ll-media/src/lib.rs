@@ -58,10 +58,10 @@ pub use ping_probe::{
     PING_PROBE_PACKET_LEN, PING_STATS_WINDOW_SIZE,
 };
 pub use signaling_client::{
-    build_room_ws_url, connect_and_drive_signaling, fetch_turn_credentials,
-    normalize_http_base_url, parse_turn_credentials_json, SignalingConnectParams, SignalingEvent,
-    SignalingHandle, DEFAULT_SIGNALING_BASE_URL, SIGNALING_CONNECT_TIMEOUT,
-    SIGNALING_HEARTBEAT_INTERVAL,
+    build_room_ws_url, connect_and_drive_signaling, connect_and_drive_signaling_with_resume,
+    fetch_turn_credentials, normalize_http_base_url, parse_turn_credentials_json,
+    SignalingConnectParams, SignalingEvent, SignalingHandle, DEFAULT_SIGNALING_BASE_URL,
+    SIGNALING_CONNECT_TIMEOUT, SIGNALING_HEARTBEAT_INTERVAL,
 };
 pub use video::{
     compute_fair_viewer_bitrates, effective_viewer_preset, extract_sdp_dtls_fingerprint,
