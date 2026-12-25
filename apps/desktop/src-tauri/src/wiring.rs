@@ -1188,15 +1188,19 @@ impl AppRuntime {
                             continue;
                         }
                         if rt.real_media.is_some() && !rt.can_accept_native_input() { if rt.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active).unwrap_or(false) {rt.emergency_remote_stop();} continue; }
-                        if let Err(err) = crate::remote_safety::handle_reliable_locked(
-                            &rt.session, rt.input.as_ref(), &peer_id, &msg, Self::now_ms()) {
+                        let result = if rt.real_media.is_some() {
+                            crate::remote_safety::handle_native_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,Self::now_ms())
+                        } else {crate::remote_safety::handle_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,Self::now_ms())};
+                        if let Err(err) = result {
                             rt.emit_custom_event("ll://signaling_error",err);
                             rt.emergency_remote_stop();
                         }
                     }
                     InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
                         if rt.real_media.is_some() && !rt.can_accept_native_input() { if rt.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active).unwrap_or(false) {rt.emergency_remote_stop();} continue; }
-                        match crate::remote_safety::handle_realtime_locked(&rt.session, rt.input.as_ref(), &peer_id, &packet, Self::now_ms()) {
+                        let result=if rt.real_media.is_some() {crate::remote_safety::handle_native_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,Self::now_ms())}
+                            else {crate::remote_safety::handle_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,Self::now_ms())};
+                        match result {
                             Ok(Some(GuardAction::Pong {control_epoch, seq, sent_ts_ms})) => {
                                 let pong = CtrlRealtimePacket {flags:0, control_epoch, seq,
                                     payload:ll_proto::CtrlRealtimePayload::Pong{sent_ts_ms}};
