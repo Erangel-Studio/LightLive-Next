@@ -6,10 +6,20 @@
 //! for the real `ll-audio` / `ll-capture` / `ll-media` backends in [`AppRuntime::new_with_defaults`].
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::task::{Context,Poll,Waker};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Native WebRTC sources use zero-sized queues. A pending future is dropped;
+/// never retain an old PCM operation beyond its authorization critical section.
+fn poll_native_once<F: Future>(future:F) -> Option<F::Output> {
+    let mut future=std::pin::pin!(future);
+    let mut cx=Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut cx) { Poll::Ready(value)=>Some(value),Poll::Pending=>None }
+}
 
 use async_trait::async_trait;
 use ll_proto::ports::{
@@ -396,6 +406,8 @@ pub struct AppRuntime {
     pub signaling_base_url: Option<String>,
     pub signaling: RwLock<Option<Arc<SignalingHandle>>>,
     pub room_op: AsyncMutex<()>,
+    // Serializes native sender authorization and room/capture cancellation.
+    local_sender_gate: Mutex<(u64, bool)>,
     pub room_generation: tokio::sync::watch::Sender<u64>,
     pub room_reset: tokio::sync::Notify,
     pub app_handle: RwLock<Option<AppHandle>>,
@@ -586,6 +598,7 @@ impl AppRuntime {
             signaling_base_url: None,
             signaling: RwLock::new(None),
             room_op: AsyncMutex::new(()),
+            local_sender_gate: Mutex::new((0, false)),
             room_generation: tokio::sync::watch::channel(0).0,
             room_reset: tokio::sync::Notify::new(),
             app_handle: RwLock::new(None),
@@ -758,8 +771,23 @@ impl AppRuntime {
         if self.send_signaling(msg_type, payload) { Ok(()) } else { Err(LlError::new(ErrorCode::SignalingTimeout)) }
     }
 
+    pub fn begin_room_operation(&self) -> u64 {
+        let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
+        gate.1 = false;
+        gate.0 = gate.0.wrapping_add(1);
+        let mut generation = 0;
+        self.room_generation.send_modify(|g| { *g=g.wrapping_add(1); generation=*g; });
+        generation
+    }
+
     pub fn invalidate_room_operation(&self) {
+        let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
+        gate.1=true;
+        gate.0=gate.0.wrapping_add(1);
         self.room_generation.send_modify(|g| *g = g.wrapping_add(1));
+        self.close_local_sender_locked();
+        self.mic_generation.fetch_add(1,Ordering::SeqCst);
+        self.mic_muted.store(true,Ordering::Release);
     }
 
     pub fn close_signaling(&self) {
@@ -976,22 +1004,28 @@ impl AppRuntime {
         let weak = Arc::downgrade(self);
         let monitor = ll_input::SessionPowerMonitor::start(Arc::new(move |_| {
             let Some(rt) = weak.upgrade() else { return; };
+            let generation = {
+                let mut gate=rt.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
+                gate.0=gate.0.wrapping_add(1);
+                gate.1=true;
+                rt.close_local_sender_locked();
+                *rt.room_generation.borrow()
+            };
             rt.emergency_remote_stop();
-            let snap = rt.ui_snapshot();
-            if let Some(coord) = snap.coord.filter(|c| c.share.status == ShareCoordStatus::Active && c.share.sharer_peer_id == snap.self_peer_id) {
-                if let Some(engine) = &rt.real_media {
-                    engine.set_local_share_allowed(false);
-                    engine.set_share_audio_active(false);
+            tauri::async_runtime::spawn(async move {
+                let _op = rt.room_op.lock().await;
+                if *rt.room_generation.borrow() != generation { return; }
+                let snap=rt.ui_snapshot();
+                rt.stop_local_share().await;
+                if let Some(coord)=snap.coord.filter(|c|c.share.status==ShareCoordStatus::Active && c.share.sharer_peer_id==snap.self_peer_id) {
+                    let _=rt.send_signaling_checked("share_stop",json!({"shareEpoch":coord.share.share_epoch,"reason":"host_lock_sleep"}));
                 }
-                let generation = *rt.room_generation.borrow();
-                tauri::async_runtime::spawn(async move {
-                    let _op = rt.room_op.lock().await;
-                    if *rt.room_generation.borrow() != generation { return; }
-                    rt.stop_local_share().await;
-                    let _ = rt.send_signaling_checked("share_stop",json!({"shareEpoch":coord.share.share_epoch,"reason":"host_lock_sleep"}));
-                    rt.emit_current_snapshot();
-                });
-            }
+                {
+                    let mut gate=rt.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
+                    if *rt.room_generation.borrow()==generation {gate.1=false;}
+                }
+                rt.emit_current_snapshot();
+            });
         }));
         match monitor {
             Ok(monitor) => { if let Ok(mut slot) = self.power_monitor.lock() { *slot = Some(monitor); } }
@@ -1033,11 +1067,53 @@ impl AppRuntime {
     }
 
     pub fn cut_local_sender(&self) {
+        let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
+        gate.0=gate.0.wrapping_add(1);
+        self.close_local_sender_locked();
+    }
+
+    fn close_local_sender_locked(&self) {
         self.share_audio_generation.fetch_add(1,Ordering::SeqCst);
         if let Some(engine)=&self.real_media {
             engine.set_local_share_allowed(false);
             engine.set_share_audio_active(false);
         }
+    }
+
+    pub fn begin_share_transition(&self) -> Result<(u64,u64), LlError> {
+        let mut gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
+        if gate.1 || !self.session.read().is_ok_and(|s|s.phase==RoomPhase::Active) { return Err(LlError::new(ErrorCode::InvalidState)); }
+        gate.0=gate.0.wrapping_add(1);
+        self.close_local_sender_locked();
+        Ok((*self.room_generation.borrow(),gate.0))
+    }
+
+    pub fn reset_share_pipeline(&self, token:(u64,u64)) -> Result<(),LlError> {
+        let gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
+        if gate.1 || gate.0!=token.1 || *self.room_generation.borrow()!=token.0 {return Err(LlError::new(ErrorCode::InvalidState));}
+        self.close_local_sender_locked();
+        Ok(())
+    }
+
+    pub fn share_transition_current(&self, token:(u64,u64)) -> bool {
+        self.local_sender_gate.lock().is_ok_and(|gate| !gate.1 && gate.0==token.1 && *self.room_generation.borrow()==token.0)
+    }
+
+    // Only this function may open the sender. Cancellation and exact authority
+    // are checked in the same synchronous critical section as opening it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_share_if_current(&self, token:(u64,u64), epoch:u32, min_state_epoch:u32, kind:ShareSourceKind, source_id:&str, width:u32, height:u32, with_audio:bool) -> bool {
+        let Ok(gate)=self.local_sender_gate.lock() else{return false;};
+        if gate.1 || gate.0!=token.1 || *self.room_generation.borrow()!=token.0 {return false;}
+        let Ok(session)=self.session.read() else{return false;};
+        let Some(coord)=session.coord.as_ref() else{return false;};
+        if session.phase!=RoomPhase::Active || coord.state_epoch<min_state_epoch || coord.share.share_epoch!=epoch
+            || coord.share.status!=ShareCoordStatus::Active || coord.share.sharer_peer_id!=session.self_peer_id
+            || coord.share.source_kind!=Some(kind)
+            || coord.share.source_display_id.as_deref()!=if kind==ShareSourceKind::Display {Some(source_id)}else{None}
+            || coord.share.display_width!=width || coord.share.display_height!=height || coord.share.has_audio!=with_audio
+            || (with_audio && self.native_audio.as_ref().is_some_and(|p|!p.is_share_audio_active())) {return false;}
+        self.real_media.as_ref().is_none_or(|m| m.set_local_share_allowed_at_epoch(epoch))
     }
 
     pub async fn stop_local_share(&self) {
@@ -1088,12 +1164,13 @@ impl AppRuntime {
             tauri::async_runtime::spawn(async move {
                 while let Some((generation,audio_generation,pcm)) = rx.recv().await {
                     let Some(rt) = weak.upgrade() else { break; };
-                    if *rt.room_generation.borrow()!=generation || rt.share_audio_generation.load(Ordering::Acquire)!=audio_generation {continue;}
+                    let Ok(gate)=rt.local_sender_gate.lock() else{continue;};
+                    if gate.1 || *rt.room_generation.borrow()!=generation || rt.share_audio_generation.load(Ordering::Acquire)!=audio_generation {continue;}
                     let snapshot = rt.ui_snapshot();
                     if snapshot.phase != RoomPhase::Active { continue; }
                     let gain = snapshot.local_voice.send_share_gain;
                     let pcm: Vec<i16> = pcm.iter().map(|s| (f32::from(*s) * gain).clamp(-32768.0,32767.0) as i16).collect();
-                    let _ = media.push_share_audio_frame(&pcm).await;
+                    let _ = poll_native_once(media.push_share_audio_frame(&pcm));
                 }
             });
             let weak = Arc::downgrade(self);
@@ -1112,16 +1189,15 @@ impl AppRuntime {
                                 let snap=rt.ui_snapshot();
                                 let Some(coord)=snap.coord.as_ref().filter(|c|c.share.sharer_peer_id==snap.self_peer_id && c.share.has_audio) else{return;};
                                 let Some(source)=rt.real_capture.as_ref().and_then(|capture|capture.active_source()) else{return;};
-                                rt.cut_local_sender();
+                                let Ok(token)=rt.begin_share_transition() else{return;};
                                 let _=rt.audio.stop_share_audio().await;
                                 let sent=rt.send_signaling_checked("share_source_change",json!({
                                     "sourceKind":source.kind,"sourceDisplayId":if source.kind==ShareSourceKind::Display {Some(source.id.clone())}else{None},
                                     "displayWidth":coord.share.display_width,"displayHeight":coord.share.display_height,"hasAudio":false
                                 })).is_ok();
-                                let accepted=sent && crate::commands::wait_for_share_ack(&rt,generation,coord.share.share_epoch.saturating_add(1),
+                                let accepted=sent && crate::commands::wait_for_share_ack(&rt,token,coord.share.share_epoch.saturating_add(1),
                                     coord.state_epoch,source.kind,&source.id,coord.share.display_width,coord.share.display_height,false).await;
                                 if accepted {
-                                    if let Some(media)=&rt.real_media{media.set_local_share_allowed(true);}
                                     if let Ok(mut pid)=rt.share_audio_pid.lock(){*pid=None;}
                                     rt.emit_current_snapshot();
                                 } else {
@@ -1368,9 +1444,10 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
             tauri::async_runtime::spawn(async move {
                 while let Some(pcm) = mic_rx.recv().await {
                     let Some(rt) = weak_send.upgrade() else { break; };
-                    if *rt.room_generation.borrow()!=generation || rt.mic_generation.load(Ordering::Acquire)!=mic_generation {break;}
+                    let Ok(gate)=rt.local_sender_gate.lock() else{break;};
+                    if gate.1 || *rt.room_generation.borrow()!=generation || rt.mic_generation.load(Ordering::Acquire)!=mic_generation {break;}
                     if !muted.load(Ordering::Acquire) {
-                        let _ = engine.push_mic_audio_frame(&pcm).await;
+                        let _ = poll_native_once(engine.push_mic_audio_frame(&pcm));
                     }
                 }
             });
@@ -1388,9 +1465,14 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                     rt.emit_custom_event(EVENT_AUDIO_LEVELS, json!({"selfRms":rms,"selfSpeaking":rms>=0.004,"peerSpeaking":peers}));
                 }
             })).map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("mic start: {e}")))?;
-            let mut slot = self.native_mic.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
-            self.mic_generation.store(mic_generation,Ordering::Release);
-            *slot = Some(cap);
+            let previous={
+                let gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
+                if gate.1 || *self.room_generation.borrow()!=generation || self.mic_generation.load(Ordering::Acquire).wrapping_add(1)!=mic_generation {return Err(LlError::new(ErrorCode::InvalidState));}
+                let mut slot=self.native_mic.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
+                self.mic_generation.store(mic_generation,Ordering::Release);
+                slot.replace(cap)
+            };
+            drop(previous);
         }
         Ok(())
     }
@@ -1407,8 +1489,11 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     }
 
     pub fn stop_live_mic(&self) {
-        self.mic_generation.fetch_add(1,Ordering::SeqCst);
-        self.mic_muted.store(true, Ordering::Release);
+        {
+            let _gate=self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
+            self.mic_generation.fetch_add(1,Ordering::SeqCst);
+            self.mic_muted.store(true, Ordering::Release);
+        }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Ok(mut slot) = self.native_mic.lock() { *slot = None; }
     }
