@@ -71,6 +71,10 @@ jobs:
       - name: Install JS workspace deps (for wrangler E2E smoke)
         run: pnpm install --frozen-lockfile
 
+      - name: Worker WebSocket integration (Windows / Node 22)
+        if: matrix.os == 'windows-latest'
+        run: pnpm --filter signaling exec vitest run --configLoader runner
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
