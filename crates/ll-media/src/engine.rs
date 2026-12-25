@@ -9,29 +9,29 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use libwebrtc::audio_frame::AudioFrame;
-use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::audio_source::native::NativeAudioSource;
+use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::peer_connection_factory::{
     ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
 };
 use libwebrtc::video_frame::VideoFrame;
-use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
+use libwebrtc::video_source::VideoResolution;
 use ll_proto::{
-    CtrlRealtimePacket, CtrlReliableMsg, EncodedVideoCallback, ErrorCode, LlError, MAX_ROOM_PEERS,
-    MediaEnginePort, MediaEpoch, MediaStatsSummary, PeerId, QualityPresetId, ShareEpoch,
+    CtrlRealtimePacket, CtrlReliableMsg, EncodedVideoCallback, ErrorCode, LlError, MediaEnginePort,
+    MediaEpoch, MediaStatsSummary, PeerId, QualityPresetId, ShareEpoch, MAX_ROOM_PEERS,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{mpsc, Mutex};
 use tracing::debug;
 
 use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
-use crate::chat_dc::{ChatDcSession, encode_text_message, prepare_image_transfer};
+use crate::chat_dc::{encode_text_message, prepare_image_transfer, ChatDcSession};
 use crate::latency::{EncoderCapabilities, EncoderFallbackChain, LowLatencyConfig};
 use crate::peer::{
-    IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession, PeerSessionParams,
-    RemoteAudioCallback, RoomMediaAuth, now_unix_ms,
+    now_unix_ms, IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession,
+    PeerSessionParams, RemoteAudioCallback, RoomMediaAuth,
 };
-use crate::video::{VideoTapHandle, needs_turn_refresh};
+use crate::video::{needs_turn_refresh, VideoTapHandle};
 
 const MAX_REMOTE_PEERS: usize = MAX_ROOM_PEERS - 1; // Full-mesh up to 3 room members = 2 remote PCs
 
@@ -1142,8 +1142,8 @@ mod tests {
 
     use libwebrtc::video_frame::{I420Buffer, VideoRotation};
     use ll_proto::{
-        CtrlRealtimePayload, VIDEO_CODEC_H264_ANNEXB, VIDEO_FLAG_CONFIG_RESET, VIDEO_FLAG_KEYFRAME,
-        VideoFramePacket,
+        CtrlRealtimePayload, VideoFramePacket, VIDEO_CODEC_H264_ANNEXB, VIDEO_FLAG_CONFIG_RESET,
+        VIDEO_FLAG_KEYFRAME,
     };
 
     use crate::chat_dc::new_msg_id_v7;
@@ -1705,6 +1705,34 @@ mod tests {
         assert!(v > 0 && s > 0, "voice frames {v}, share frames {s}");
     }
     #[tokio::test]
+    async fn native_video_sender_detach_and_restart_are_safe() {
+        let engine = MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("VideoDetachRoomKey7", "peer_a")),
+            ..Default::default()
+        });
+        let remote = "peer_b".to_owned();
+        // A real native peer/session (no hardware capture). Attach must create
+        // an RTP sender, so stopping exercises C++ SetTrack(nullptr), not just
+        // the no-peers / no-sender branch.
+        engine.connect_peer(&remote, true).await.unwrap();
+        for epoch in 1..=2 {
+            engine.set_share_owner(epoch, Some(&"peer_a".to_owned()));
+            engine
+                .start_screen_video(640, 360, QualityPresetId::Game720p60)
+                .await
+                .expect("attach native video track");
+            engine.set_local_share_allowed(true);
+            let stop = engine.stop_screen_video().await;
+            assert!(stop.is_ok(), "stop native video sender: {stop:?}");
+            assert!(engine.runtime.read().unwrap().video_source.is_none());
+            // Repeated stop is idempotent and a subsequent start attaches a
+            // fresh sender without reviving the previous capture source.
+            engine.stop_screen_video().await.unwrap();
+        }
+        engine.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn loopback_h264_annexb_video_frame_packet_emitted() {
         let auth_a = make_auth("VideoTapRoomKey7", "peer_a");
         let auth_b = make_auth("VideoTapRoomKey7", "peer_b");
@@ -1941,13 +1969,11 @@ mod tests {
             share_epoch: 4,
             max_preset_id: QualityPresetId::Saver720p30,
         };
-        assert!(
-            engine
-                .handle_inbound_ctrl_reliable(&viewer_b, &stale)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(engine
+            .handle_inbound_ctrl_reliable(&viewer_b, &stale)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(
             engine.effective_viewer_preset_for(&viewer_b),
             QualityPresetId::High1440p60
