@@ -16,7 +16,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
-import { ipcClient, isTauriRuntime } from "../../ipc/client";
+import { ipcClient } from "../../ipc/client";
 import { CONTROL_SCOPE_KM, extractErrorMessage, type CtrlInputEvent } from "../../ipc/types";
 import { WebCodecsCanvas } from "../../renderer/WebCodecsCanvas";
 import { useAppStore } from "../../store/useAppStore";
@@ -55,7 +55,7 @@ export function ControllerFocusOverlay({
   const selfPeerId = snapshot.selfPeerId;
 
   const isController = Boolean(
-    snapshot.phase === "active" && !isTauriRuntime() && selfPeerId &&
+    snapshot.phase === "active" && selfPeerId &&
       control && (control.grantedScope & CONTROL_SCOPE_KM) !== 0 && share?.shareEpoch === shareEpoch &&
       control.controllerPeerId === selfPeerId &&
       (control.status === "active" || control.status === "paused"),

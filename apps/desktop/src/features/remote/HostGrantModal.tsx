@@ -41,7 +41,8 @@ export function HostGrantModal() {
   const [selectedDisplayId, setSelectedDisplayId] = useState<string>("");
   const [submitting, setSubmitting] = useState(false);
 
-  const canGamepad = Boolean(selfPeer?.capabilities.canBeControlledGamepad);
+  const canGamepad = !isTauriRuntime() && Boolean(selfPeer?.capabilities.canBeControlledGamepad);
+  const canNativeGrant = !isTauriRuntime() || Boolean(snapshot.phase === "active" && existingDisplayId && share?.sharerPeerId === selfPeerId && selfPeer?.capabilities.canBeControlledKm);
   const hotkey = getEmergencyHotkeyLabel(platform);
 
   useEffect(() => {
@@ -51,8 +52,8 @@ export function HostGrantModal() {
     setGrantGamepad(false);
     setSubmitting(false);
 
-    if (existingDisplayId) {
-      setSelectedDisplayId(existingDisplayId);
+    if (existingDisplayId || isTauriRuntime()) {
+      setSelectedDisplayId(existingDisplayId ?? "");
       setDisplays([]);
       return;
     }
@@ -64,7 +65,7 @@ export function HostGrantModal() {
       setDisplays(list);
       const primary = list.find((d) => d.isPrimary) ?? list[0];
       setSelectedDisplayId(primary?.id ?? "");
-    });
+    }).catch((err) => { if (!cancelled) showToast(extractErrorMessage(err), "warn"); });
     return () => {
       cancelled = true;
     };
@@ -78,7 +79,7 @@ export function HostGrantModal() {
   const needsFullDisplay = (grantedScope & CONTROL_SCOPE_KM) !== 0 && !existingDisplayId;
 
   const handleConfirm = async () => {
-    if (!targetPeerId || grantedScope === 0 || isTauriRuntime()) return;
+    if (!targetPeerId || grantedScope === 0 || !canNativeGrant || submitting) return;
     setSubmitting(true);
     try {
       if (needsFullDisplay && displayId) {
@@ -255,7 +256,7 @@ export function HostGrantModal() {
               type="button"
               className="ll-btn control"
               disabled={
-                submitting || isTauriRuntime() ||
+                submitting || !canNativeGrant ||
                 !targetPeerId ||
                 grantedScope === 0 ||
                 ((grantedScope & CONTROL_SCOPE_KM) !== 0 && !displayId)

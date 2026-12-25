@@ -27,7 +27,8 @@ export function ShareDetailsModal() {
 
   const handleExport = async (mode: "clipboard" | "saveFile") => {
     try {
-      await ipcClient.diagExportSanitized(mode);
+      const result = await ipcClient.diagExportSanitized(mode);
+      if (result === null) return;
       showToast(
         mode === "clipboard"
           ? "脱敏诊断信息已复制到剪贴板"

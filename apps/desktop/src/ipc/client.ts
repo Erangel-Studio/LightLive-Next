@@ -923,6 +923,7 @@ export const ipcClient = {
     sourceKind: ShareSourceKind;
     sourceId: string;
     withAudio: boolean;
+    macAppPid?: number | null;
   }): Promise<void> {
     if (!isTauriRuntime()) {
       return mockBackend.startShare({
@@ -954,6 +955,7 @@ export const ipcClient = {
     sourceKind: ShareSourceKind;
     sourceId: string;
     withAudio: boolean;
+    macAppPid?: number | null;
   }): Promise<void> {
     if (!isTauriRuntime()) return mockBackend.startShare(params);
     await invoke("share_swap_commit", params);
@@ -1084,21 +1086,13 @@ export const ipcClient = {
   },
 
   // --- Diagnostics, Permissions & Updater ---
-  async diagExportSanitized(mode: "clipboard" | "saveFile"): Promise<string> {
-    if (!isTauriRuntime()) {
-      const report = await mockBackend.exportSanitizedDiag();
-      if (mode === "clipboard" && typeof navigator !== "undefined" && navigator.clipboard) {
-        await navigator.clipboard.writeText(report).catch(() => {});
-      }
-      return report;
-    }
-    const res = await invoke<{ json: string; savedPath?: string | null }>(
-      "diag_export_sanitized",
-      { mode },
-    );
-    if (mode === "clipboard" && typeof navigator !== "undefined" && navigator.clipboard) {
-      await navigator.clipboard.writeText(res.json).catch(() => {});
-    }
+  async diagExportSanitized(mode: "clipboard" | "saveFile"): Promise<string | null> {
+    const res = isTauriRuntime()
+      ? await invoke<{ json: string; savedPath?: string | null }>("diag_export_sanitized", { mode })
+      : { json: await mockBackend.exportSanitizedDiag(), savedPath: null };
+    if (mode === "saveFile") return res.savedPath ?? null;
+    if (typeof navigator === "undefined" || !navigator.clipboard) throw new Error("Clipboard unavailable");
+    await navigator.clipboard.writeText(res.json);
     return res.json;
   },
 
