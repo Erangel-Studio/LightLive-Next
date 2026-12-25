@@ -139,10 +139,16 @@ fn decode_utf16_nul(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_owned()
 }
 
-fn parse_device_id(id: Option<&str>, prefix: &str) -> u32 {
-    id.and_then(|s| s.strip_prefix(prefix))
-        .and_then(|num| num.parse::<u32>().ok())
-        .unwrap_or(WAVE_MAPPER)
+fn parse_device_id(id: Option<&str>, prefix: &str, default_id: &str) -> Result<u32, String> {
+    match id {
+        None => Ok(WAVE_MAPPER),
+        Some(id) if id == default_id => Ok(WAVE_MAPPER),
+        Some(id) => id
+            .strip_prefix(prefix)
+            .and_then(|num| num.parse::<u32>().ok())
+            .filter(|&n| n != WAVE_MAPPER)
+            .ok_or_else(|| "Invalid or stale Windows audio device ID".to_owned()),
+    }
 }
 
 /// Enumerates real Windows microphone input devices (system default first).
@@ -235,7 +241,7 @@ pub struct WinMicCapture {
 
 impl WinMicCapture {
     pub fn start(device_id: Option<&str>, on_frame: MicPcmCallback) -> Result<Self, String> {
-        let dev_idx = parse_device_id(device_id, "winmm-in-");
+        let dev_idx = parse_device_id(device_id, "winmm-in-", "wasapi-default-capture")?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
@@ -243,93 +249,114 @@ impl WinMicCapture {
 
         let handle = thread::Builder::new()
             .name("ll-win-mic".to_owned())
-            .spawn(move || {
-                unsafe {
-                    let event = CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
-                    if event.is_null() {
-                        let _ = ready_tx.send(Err("CreateEventW failed for mic".to_owned()));
-                        return;
+            .spawn(move || unsafe {
+                let event = CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
+                if event.is_null() {
+                    let _ = ready_tx.send(Err("CreateEventW failed for mic".to_owned()));
+                    return;
+                }
+                let fmt = pcm_48k_mono_format();
+                let mut hwi: Hwavein = std::ptr::null_mut();
+                let open_res = waveInOpen(
+                    std::ptr::addr_of_mut!(hwi),
+                    dev_idx,
+                    std::ptr::addr_of!(fmt),
+                    event as usize,
+                    0,
+                    CALLBACK_EVENT,
+                );
+                if open_res != MMSYSERR_NOERROR || hwi.is_null() {
+                    CloseHandle(event);
+                    let _ = ready_tx.send(Err(format!("waveInOpen failed: code {open_res}")));
+                    return;
+                }
+
+                let byte_len = (AUDIO_FRAME_SAMPLES * 2) as u32;
+                let mut buffers: Vec<Vec<i16>> = (0..CAPTURE_BUFFER_COUNT)
+                    .map(|_| vec![0i16; AUDIO_FRAME_SAMPLES])
+                    .collect();
+                let mut headers: Vec<WaveHdr> = buffers
+                    .iter_mut()
+                    .map(|b| WaveHdr {
+                        lp_data: b.as_mut_ptr() as *mut u8,
+                        dw_buffer_length: byte_len,
+                        dw_bytes_recorded: 0,
+                        dw_user: 0,
+                        dw_flags: 0,
+                        dw_loops: 0,
+                        lp_next: std::ptr::null_mut(),
+                        reserved: 0,
+                    })
+                    .collect();
+
+                let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+                let mut prepared = 0usize;
+                let mut initialization_error = None;
+                for hdr in &mut headers {
+                    let prep = waveInPrepareHeader(hwi, hdr, hdr_size);
+                    if prep != MMSYSERR_NOERROR {
+                        initialization_error = Some(prep);
+                        break;
                     }
-                    let fmt = pcm_48k_mono_format();
-                    let mut hwi: Hwavein = std::ptr::null_mut();
-                    let open_res = waveInOpen(
-                        std::ptr::addr_of_mut!(hwi),
-                        dev_idx,
-                        std::ptr::addr_of!(fmt),
-                        event as usize,
-                        0,
-                        CALLBACK_EVENT,
-                    );
-                    if open_res != MMSYSERR_NOERROR || hwi.is_null() {
-                        CloseHandle(event);
-                        let _ = ready_tx.send(Err(format!("waveInOpen failed: code {open_res}")));
-                        return;
+                    prepared += 1;
+                    let add = waveInAddBuffer(hwi, hdr, hdr_size);
+                    if add != MMSYSERR_NOERROR {
+                        initialization_error = Some(add);
+                        break;
                     }
-
-                    let byte_len = (AUDIO_FRAME_SAMPLES * 2) as u32;
-                    let mut buffers: Vec<Vec<i16>> = (0..CAPTURE_BUFFER_COUNT)
-                        .map(|_| vec![0i16; AUDIO_FRAME_SAMPLES])
-                        .collect();
-                    let mut headers: Vec<WaveHdr> = buffers
-                        .iter_mut()
-                        .map(|b| WaveHdr {
-                            lp_data: b.as_mut_ptr() as *mut u8,
-                            dw_buffer_length: byte_len,
-                            dw_bytes_recorded: 0,
-                            dw_user: 0,
-                            dw_flags: 0,
-                            dw_loops: 0,
-                            lp_next: std::ptr::null_mut(),
-                            reserved: 0,
-                        })
-                        .collect();
-
-                    let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
-                    for hdr in &mut headers {
-                        waveInPrepareHeader(hwi, hdr, hdr_size);
-                        waveInAddBuffer(hwi, hdr, hdr_size);
+                }
+                if let Some(error) = initialization_error {
+                    waveInReset(hwi);
+                    for hdr in headers.iter_mut().take(prepared) {
+                        waveInUnprepareHeader(hwi, hdr, hdr_size);
                     }
+                    waveInClose(hwi);
+                    CloseHandle(event);
+                    let _ = ready_tx.send(Err(format!(
+                        "waveInPrepareHeader/AddBuffer failed: code {error}"
+                    )));
+                    return;
+                }
 
-                    let start_res = waveInStart(hwi);
-                    if start_res != MMSYSERR_NOERROR {
-                        waveInReset(hwi);
-                        for hdr in &mut headers {
-                            waveInUnprepareHeader(hwi, hdr, hdr_size);
-                        }
-                        waveInClose(hwi);
-                        CloseHandle(event);
-                        let _ = ready_tx.send(Err(format!("waveInStart failed: code {start_res}")));
-                        return;
-                    }
-
-                    let _ = ready_tx.send(Ok(()));
-
-                    while !stop_thread.load(Ordering::Acquire) {
-                        WaitForSingleObject(event, WAIT_TIMEOUT_MS);
-                        if stop_thread.load(Ordering::Acquire) {
-                            break;
-                        }
-                        for (idx, hdr) in headers.iter_mut().enumerate() {
-                            if (hdr.dw_flags & WHDR_DONE) != 0 {
-                                let samples = (hdr.dw_bytes_recorded as usize / 2)
-                                    .min(AUDIO_FRAME_SAMPLES);
-                                if samples == AUDIO_FRAME_SAMPLES {
-                                    on_frame(&buffers[idx]);
-                                }
-                                hdr.dw_bytes_recorded = 0;
-                                waveInAddBuffer(hwi, hdr, hdr_size);
-                            }
-                        }
-                    }
-
-                    waveInStop(hwi);
+                let start_res = waveInStart(hwi);
+                if start_res != MMSYSERR_NOERROR {
                     waveInReset(hwi);
                     for hdr in &mut headers {
                         waveInUnprepareHeader(hwi, hdr, hdr_size);
                     }
                     waveInClose(hwi);
                     CloseHandle(event);
+                    let _ = ready_tx.send(Err(format!("waveInStart failed: code {start_res}")));
+                    return;
                 }
+
+                let _ = ready_tx.send(Ok(()));
+
+                while !stop_thread.load(Ordering::Acquire) {
+                    WaitForSingleObject(event, WAIT_TIMEOUT_MS);
+                    if stop_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    for (idx, hdr) in headers.iter_mut().enumerate() {
+                        if (hdr.dw_flags & WHDR_DONE) != 0 {
+                            let samples =
+                                (hdr.dw_bytes_recorded as usize / 2).min(AUDIO_FRAME_SAMPLES);
+                            if samples == AUDIO_FRAME_SAMPLES {
+                                on_frame(&buffers[idx]);
+                            }
+                            hdr.dw_bytes_recorded = 0;
+                            waveInAddBuffer(hwi, hdr, hdr_size);
+                        }
+                    }
+                }
+
+                waveInStop(hwi);
+                waveInReset(hwi);
+                for hdr in &mut headers {
+                    waveInUnprepareHeader(hwi, hdr, hdr_size);
+                }
+                waveInClose(hwi);
+                CloseHandle(event);
             })
             .map_err(|e| format!("spawn mic thread: {e}"))?;
 
@@ -368,7 +395,7 @@ pub struct WinSpeakerPlayback {
 
 impl WinSpeakerPlayback {
     pub fn start(device_id: Option<&str>) -> Result<Self, String> {
-        let dev_idx = parse_device_id(device_id, "winmm-out-");
+        let dev_idx = parse_device_id(device_id, "winmm-out-", "wasapi-default-render")?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(16);
@@ -515,5 +542,39 @@ impl Drop for WinSpeakerPlayback {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn malformed_device_never_opens_default() {
+        assert_eq!(
+            parse_device_id(None, "winmm-in-", "wasapi-default-capture"),
+            Ok(WAVE_MAPPER)
+        );
+        assert_eq!(
+            parse_device_id(
+                Some("wasapi-default-capture"),
+                "winmm-in-",
+                "wasapi-default-capture"
+            ),
+            Ok(WAVE_MAPPER)
+        );
+        assert_eq!(
+            parse_device_id(Some("winmm-in-42"), "winmm-in-", "wasapi-default-capture"),
+            Ok(42)
+        );
+        assert!(
+            parse_device_id(Some("winmm-out-42"), "winmm-in-", "wasapi-default-capture").is_err()
+        );
+        assert!(parse_device_id(Some("garbage"), "winmm-in-", "wasapi-default-capture").is_err());
+        assert!(parse_device_id(
+            Some("winmm-in-4294967295"),
+            "winmm-in-",
+            "wasapi-default-capture"
+        )
+        .is_err());
     }
 }

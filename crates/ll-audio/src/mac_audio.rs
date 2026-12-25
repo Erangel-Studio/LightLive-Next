@@ -7,9 +7,13 @@
 //! - CoreAudio device-change notification listener hooks for Bluetooth/USB hot-plug
 //! - Atomic output-device switch rollback preserving previous device on error
 
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::mac_io::{self, MacShareCapture, PcmCallback};
 
 use ll_proto::ports::{AudioDeviceInfo, AudioDeviceList, MacAppAudioSource};
 use ll_proto::{ErrorCode, LlError, MicPermState};
@@ -36,8 +40,7 @@ type AudioObjectPropertyListenerProc = unsafe extern "C" fn(
 const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectID = 1;
 const K_AUDIO_OBJECT_UNKNOWN: AudioObjectID = 0;
 
-const K_AUDIO_HARDWARE_PROPERTY_DEVICES: AudioObjectPropertySelector =
-    u32::from_be_bytes(*b"dev#");
+const K_AUDIO_HARDWARE_PROPERTY_DEVICES: AudioObjectPropertySelector = u32::from_be_bytes(*b"dev#");
 const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: AudioObjectPropertySelector =
     u32::from_be_bytes(*b"dIn ");
 const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: AudioObjectPropertySelector =
@@ -48,12 +51,9 @@ const K_AUDIO_OBJECT_PROPERTY_NAME: AudioObjectPropertySelector = u32::from_be_b
 const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: AudioObjectPropertySelector =
     u32::from_be_bytes(*b"slay");
 
-const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: AudioObjectPropertyScope =
-    u32::from_be_bytes(*b"glob");
-const K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT: AudioObjectPropertyScope =
-    u32::from_be_bytes(*b"inpt");
-const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: AudioObjectPropertyScope =
-    u32::from_be_bytes(*b"outp");
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: AudioObjectPropertyScope = u32::from_be_bytes(*b"glob");
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT: AudioObjectPropertyScope = u32::from_be_bytes(*b"inpt");
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: AudioObjectPropertyScope = u32::from_be_bytes(*b"outp");
 const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: AudioObjectPropertyElement = 0;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -143,10 +143,7 @@ pub fn parse_macos_version(raw: &str) -> Option<(u32, u32)> {
     let trimmed = raw.trim().trim_end_matches('\0');
     let mut parts = trimmed.split('.');
     let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     Some((major, minor))
 }
 
@@ -299,9 +296,8 @@ fn device_channel_count(device_id: AudioObjectID, scope: AudioObjectPropertyScop
     };
     let mut size: u32 = 0;
     // SAFETY: Queries byte size of `AudioBufferList` for this device and scope.
-    let status = unsafe {
-        AudioObjectGetPropertyDataSize(device_id, &addr, 0, ptr::null(), &mut size)
-    };
+    let status =
+        unsafe { AudioObjectGetPropertyDataSize(device_id, &addr, 0, ptr::null(), &mut size) };
     if status != 0 || (size as usize) < std::mem::size_of::<u32>() {
         return 0;
     }
@@ -328,9 +324,8 @@ fn device_channel_count(device_id: AudioObjectID, scope: AudioObjectPropertyScop
         let list_ptr = aligned_buf.as_ptr().cast::<AudioBufferList>();
         let num_buffers = (*list_ptr).m_number_buffers as usize;
         let header_offset = std::mem::offset_of!(AudioBufferList, m_buffers);
-        let max_fit = (io_size as usize)
-            .saturating_sub(header_offset)
-            / std::mem::size_of::<AudioBuffer>();
+        let max_fit =
+            (io_size as usize).saturating_sub(header_offset) / std::mem::size_of::<AudioBuffer>();
         let count = num_buffers.min(max_fit);
         let buffers_ptr = ptr::addr_of!((*list_ptr).m_buffers).cast::<AudioBuffer>();
         let mut total_channels = 0u32;
@@ -341,8 +336,7 @@ fn device_channel_count(device_id: AudioObjectID, scope: AudioObjectPropertyScop
     }
 }
 
-/// Enumerates live CoreAudio input & output devices directly via CoreAudio C API.
-pub fn enumerate_coreaudio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
+fn enumerate_device_ids() -> Vec<AudioObjectID> {
     let addr = AudioObjectPropertyAddress {
         m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
         m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
@@ -360,10 +354,10 @@ pub fn enumerate_coreaudio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceIn
         )
     };
     if status != 0 || size == 0 {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
 
-    let count = (size as usize) / std::mem::size_of::<AudioObjectID>();
+    let count = (size as usize).div_ceil(std::mem::size_of::<AudioObjectID>());
     let mut device_ids = vec![0u32; count];
     let mut io_size = size;
     // SAFETY: `device_ids` holds `count` elements matching `io_size`.
@@ -378,9 +372,40 @@ pub fn enumerate_coreaudio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceIn
         )
     };
     if status != 0 {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
 
+    device_ids.truncate((io_size as usize) / std::mem::size_of::<AudioObjectID>());
+    device_ids
+}
+
+/// Resolves the selected CoreAudio device UID to the AudioDeviceID required by
+/// the actual I/O stream. None selects the system default without changing it.
+pub(crate) fn resolve_coreaudio_device(
+    id: Option<&str>,
+    input: bool,
+) -> Result<AudioObjectID, String> {
+    let Some(target) = id else {
+        return Ok(K_AUDIO_OBJECT_UNKNOWN);
+    };
+    let scope = if input {
+        K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT
+    } else {
+        K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT
+    };
+    enumerate_device_ids()
+        .into_iter()
+        .find(|&dev| {
+            let uid = query_device_string(dev, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)
+                .unwrap_or_else(|| format!("coreaudio-{dev}"));
+            uid == target && device_channel_count(dev, scope) > 0
+        })
+        .ok_or_else(|| "Selected CoreAudio device is no longer available".to_owned())
+}
+
+/// Enumerates live CoreAudio input & output devices directly via CoreAudio C API.
+pub fn enumerate_coreaudio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
+    let device_ids = enumerate_device_ids();
     let default_in = query_default_device(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE);
     let default_out = query_default_device(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE);
 
@@ -415,12 +440,12 @@ pub fn enumerate_coreaudio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceIn
 #[derive(Debug)]
 struct MacAudioState {
     os_version: (u32, u32),
-    mic_perm: MicPermState,
     active_input_id: Option<String>,
     active_output_id: Option<String>,
     capture_muted: bool,
     sck_share_app_pid: Option<u32>,
     share_audio_active: bool,
+    share_generation: u64,
     known_mac_apps: Vec<MacAppAudioSource>,
     processing_status: ApmProcessingStatus,
 }
@@ -428,6 +453,12 @@ struct MacAudioState {
 struct HotplugListenerContext {
     state: Arc<Mutex<MacAudioState>>,
     callback: Arc<Mutex<Option<AudioEventCallback>>>,
+}
+
+fn listeners() -> &'static Mutex<BTreeMap<usize, Arc<HotplugListenerContext>>> {
+    static LISTENERS: OnceLock<Mutex<BTreeMap<usize, Arc<HotplugListenerContext>>>> =
+        OnceLock::new();
+    LISTENERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 unsafe extern "C" fn coreaudio_devices_listener(
@@ -439,19 +470,33 @@ unsafe extern "C" fn coreaudio_devices_listener(
     if in_client_data.is_null() {
         return 0;
     }
-    // SAFETY: `in_client_data` points to a live `HotplugListenerContext` unregistered before Drop.
-    let ctx = unsafe { &*(in_client_data.cast::<HotplugListenerContext>()) };
+    // Client data is an opaque non-reused integer, never a pointer we dereference.
+    // In-flight callbacks retain an Arc; after unregister starts, new callbacks
+    // find no registration even if CoreAudio delayed or failed removal.
+    let ctx = listeners()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(in_client_data as usize))
+        .cloned();
+    let Some(ctx) = ctx else {
+        return 0;
+    };
     let (inputs, outputs) = enumerate_coreaudio_devices();
 
-    let (recovered_output, device_list) = {
+    let (recovered_output, recovered_input, device_list) = {
         let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let recovered = match guard.active_output_id.as_deref() {
             Some(active_id) if !outputs.iter().any(|d| d.id == active_id) => {
-                let fallback = outputs
-                    .iter()
-                    .find(|d| d.is_default)
-                    .map(|d| d.id.clone());
+                let fallback = outputs.iter().find(|d| d.is_default).map(|d| d.id.clone());
                 guard.active_output_id = fallback.clone();
+                Some(fallback)
+            }
+            _ => None,
+        };
+        let recovered_input = match guard.active_input_id.as_deref() {
+            Some(active_id) if !inputs.iter().any(|d| d.id == active_id) => {
+                let fallback = inputs.iter().find(|d| d.is_default).map(|d| d.id.clone());
+                guard.active_input_id = fallback.clone();
                 Some(fallback)
             }
             _ => None,
@@ -460,16 +505,26 @@ unsafe extern "C" fn coreaudio_devices_listener(
             inputs,
             outputs,
             mac_apps: guard.known_mac_apps.clone(),
-            perm_state: guard.mic_perm,
+            perm_state: mac_io::mic_permission_state(),
         };
-        (recovered, list)
+        (recovered, recovered_input, list)
     };
 
-    let cb = ctx.callback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let cb = ctx
+        .callback
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if let Some(cb) = cb {
         if let Some(new_device_id) = recovered_output {
             cb(AudioBackendEvent::DeviceRecovered {
                 is_output: true,
+                new_device_id,
+            });
+        }
+        if let Some(new_device_id) = recovered_input {
+            cb(AudioBackendEvent::DeviceRecovered {
+                is_output: false,
                 new_device_id,
             });
         }
@@ -479,41 +534,28 @@ unsafe extern "C" fn coreaudio_devices_listener(
 }
 
 struct ListenerRegistration {
-    raw_ctx: *mut HotplugListenerContext,
+    token: usize,
+    addresses: Vec<AudioObjectPropertyAddress>,
 }
-
-// SAFETY: `raw_ctx` owns a heap-allocated `HotplugListenerContext` containing only `Arc<Mutex<_>>`
-// and is only freed in `Drop` after `AudioObjectRemovePropertyListener` unregisters it.
-unsafe impl Send for ListenerRegistration {}
-unsafe impl Sync for ListenerRegistration {}
 
 impl Drop for ListenerRegistration {
     fn drop(&mut self) {
-        let devices_addr = AudioObjectPropertyAddress {
-            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
-            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
-        let default_out_addr = AudioObjectPropertyAddress {
-            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
-        // SAFETY: Unregister both listeners before reclaiming `raw_ctx`.
-        unsafe {
-            let _ = AudioObjectRemovePropertyListener(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &devices_addr,
-                coreaudio_devices_listener,
-                self.raw_ctx.cast::<c_void>(),
-            );
-            let _ = AudioObjectRemovePropertyListener(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &default_out_addr,
-                coreaudio_devices_listener,
-                self.raw_ctx.cast::<c_void>(),
-            );
-            drop(Box::from_raw(self.raw_ctx));
+        // Remove from the registry first. CoreAudio may invoke a callback that was
+        // queued earlier, or fail unregister; no client-data allocation exists to free.
+        listeners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+        for address in &self.addresses {
+            let _status = unsafe {
+                AudioObjectRemovePropertyListener(
+                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                    address,
+                    coreaudio_devices_listener,
+                    self.token as *mut c_void,
+                )
+            };
+            // Failure cannot UAF or deliver newly queued events because token is retired.
         }
     }
 }
@@ -523,6 +565,9 @@ pub struct MacAudioBackend {
     state: Arc<Mutex<MacAudioState>>,
     callback: Arc<Mutex<Option<AudioEventCallback>>>,
     listener_reg: Mutex<Option<ListenerRegistration>>,
+    share_control: Mutex<()>,
+    share_capture: Mutex<Option<MacShareCapture>>,
+    share_pcm_callback: Mutex<Option<PcmCallback>>,
 }
 
 impl Default for MacAudioBackend {
@@ -542,19 +587,27 @@ impl MacAudioBackend {
     pub fn with_os_version(os_version: (u32, u32)) -> Self {
         let state = MacAudioState {
             os_version,
-            mic_perm: MicPermState::Granted,
             active_input_id: None,
             active_output_id: None,
             capture_muted: true,
             sck_share_app_pid: None,
             share_audio_active: false,
+            share_generation: 0,
             known_mac_apps: Vec::new(),
-            processing_status: ApmProcessingStatus::all_active(),
+            processing_status: ApmProcessingStatus {
+                aec_active: false,
+                ns_active: false,
+                agc_active: false,
+                processing_degraded: vec!["External audio processing not verified".to_owned()],
+            },
         };
         Self {
             state: Arc::new(Mutex::new(state)),
             callback: Arc::new(Mutex::new(None)),
             listener_reg: Mutex::new(None),
+            share_control: Mutex::new(()),
+            share_capture: Mutex::new(None),
+            share_pcm_callback: Mutex::new(None),
         }
     }
 
@@ -594,6 +647,10 @@ impl MacAudioBackend {
         };
 
         if let Some(pid) = lost_pid {
+            self.share_capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             self.emit_share_source_lost(pid);
             return false;
         }
@@ -613,6 +670,10 @@ impl MacAudioBackend {
             }
         };
         if should_emit {
+            self.share_capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             self.emit_share_source_lost(pid);
         }
     }
@@ -634,71 +695,96 @@ impl MacAudioBackend {
         }
     }
 
+    /// Configure the real share PCM sink before exposing the capability.
+    pub fn set_share_pcm_callback(&self, cb: Option<PcmCallback>) {
+        *self
+            .share_pcm_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
     fn ensure_coreaudio_listener_registered(&self) {
         let mut reg_guard = self.listener_reg.lock().unwrap_or_else(|e| e.into_inner());
         if reg_guard.is_some() {
             return;
         }
-        let ctx = Box::new(HotplugListenerContext {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let Some(token) = mac_io::next_token(&NEXT) else {
+            return;
+        };
+        let ctx = Arc::new(HotplugListenerContext {
             state: Arc::clone(&self.state),
             callback: Arc::clone(&self.callback),
         });
-        let raw_ctx = Box::into_raw(ctx);
-        let devices_addr = AudioObjectPropertyAddress {
-            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
-            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
-        let default_out_addr = AudioObjectPropertyAddress {
-            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
-        // SAFETY: `raw_ctx` remains valid until `ListenerRegistration::drop` unregisters both.
-        unsafe {
-            let _ = AudioObjectAddPropertyListener(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &devices_addr,
-                coreaudio_devices_listener,
-                raw_ctx.cast::<c_void>(),
-            );
-            let _ = AudioObjectAddPropertyListener(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &default_out_addr,
-                coreaudio_devices_listener,
-                raw_ctx.cast::<c_void>(),
-            );
+        listeners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token, ctx);
+        let selectors = [
+            K_AUDIO_HARDWARE_PROPERTY_DEVICES,
+            K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
+        ];
+        let mut addresses = Vec::new();
+        for selector in selectors {
+            let addr = AudioObjectPropertyAddress {
+                m_selector: selector,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let status = unsafe {
+                AudioObjectAddPropertyListener(
+                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                    &addr,
+                    coreaudio_devices_listener,
+                    token as *mut c_void,
+                )
+            };
+            if status == 0 {
+                addresses.push(addr);
+            }
         }
-        *reg_guard = Some(ListenerRegistration { raw_ctx });
+        if addresses.is_empty() {
+            listeners()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&token);
+            return;
+        }
+        *reg_guard = Some(ListenerRegistration { token, addresses });
     }
 }
 
 impl AudioOsBackend for MacAudioBackend {
     fn list_devices(&self) -> Result<AudioDeviceList, LlError> {
         let (inputs, outputs) = enumerate_coreaudio_devices();
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.known_mac_apps = if is_sck_audio_supported(guard.os_version) {
+            mac_io::list_running_apps()
+        } else {
+            Vec::new()
+        };
         Ok(AudioDeviceList {
             inputs,
             outputs,
             mac_apps: guard.known_mac_apps.clone(),
-            perm_state: guard.mic_perm,
+            perm_state: mac_io::mic_permission_state(),
         })
     }
 
     fn mic_permission_state(&self) -> MicPermState {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mic_perm
+        mac_io::mic_permission_state()
     }
 
     fn ensure_mic_permission(&self) -> Result<MicPermState, LlError> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.mic_perm {
-            MicPermState::Granted => Ok(MicPermState::Granted),
-            MicPermState::Denied | MicPermState::PermanentlyDenied | MicPermState::Unknown => {
-                Err(LlError::new(ErrorCode::MicPermDenied))
-            }
+        let state = match self.mic_permission_state() {
+            MicPermState::Unknown => mac_io::request_mic_permission(),
+            known => known,
+        };
+        if state == MicPermState::Granted {
+            Ok(state)
+        } else {
+            Err(LlError::new(ErrorCode::MicPermDenied))
         }
     }
 
@@ -756,35 +842,103 @@ impl AudioOsBackend for MacAudioBackend {
     }
 
     fn start_share_audio(&self, mac_app_pid: Option<u32>) -> Result<(), LlError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !is_sck_audio_supported(guard.os_version) {
-            return Err(LlError::with_detail(
-                ErrorCode::AudioMacVerLimit,
-                format!(
-                    "macOS {}.{} is below 15.2 required for ScreenCaptureKit single-app audio",
-                    guard.os_version.0, guard.os_version.1
-                ),
-            ));
+        let _control = self.share_control.lock().unwrap_or_else(|e| e.into_inner());
+        let (version, generation) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.os_version,
+                guard
+                    .share_generation
+                    .checked_add(1)
+                    .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
+            )
+        };
+        if !is_sck_audio_supported(version) {
+            return Err(LlError::new(ErrorCode::AudioMacVerLimit));
         }
-
-        if let Some(pid) = mac_app_pid {
-            if !is_pid_alive(pid) {
-                return Err(LlError::with_detail(
+        let pid = mac_app_pid
+            .filter(|&pid| pid != std::process::id() && is_pid_alive(pid))
+            .ok_or_else(|| {
+                LlError::with_detail(
                     ErrorCode::AudioShareSourceLost,
-                    format!("selected macOS app pid {pid} is no longer running"),
-                ));
+                    "Select a running application other than LightLive",
+                )
+            })?;
+        let sink = self
+            .share_pcm_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    "Share audio transport is not connected",
+                )
+            })?;
+        let state = Arc::clone(&self.state);
+        let on_frame: PcmCallback = Arc::new(move |pcm| {
+            let active = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.share_audio_active && guard.share_generation == generation
+            };
+            if active {
+                sink(pcm);
             }
+        });
+        let state = Arc::clone(&self.state);
+        let callback = Arc::clone(&self.callback);
+        let ended = Arc::new(AtomicBool::new(false));
+        let ended_in_callback = Arc::clone(&ended);
+        let on_stopped = Arc::new(move || {
+            ended_in_callback.store(true, Ordering::Release);
+            let should_emit = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.share_generation == generation && guard.share_audio_active {
+                    guard.share_audio_active = false;
+                    guard.sck_share_app_pid = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_emit {
+                let cb = callback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(cb) = cb {
+                    cb(AudioBackendEvent::ShareSourceLost {
+                        pid: Some(pid),
+                        error: LlError::new(ErrorCode::AudioShareSourceLost),
+                    });
+                }
+            }
+        });
+        // Start candidate before replacing the old stream. Failed starts leave
+        // the previous share running and never publish a false active state.
+        let candidate = MacShareCapture::start(pid, on_frame, on_stopped)
+            .map_err(|detail| LlError::with_detail(ErrorCode::AudioShareSourceLost, detail))?;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if ended.load(Ordering::Acquire) {
+                return Err(LlError::new(ErrorCode::AudioShareSourceLost));
+            }
+            guard.share_generation = generation;
+            guard.share_audio_active = true;
+            guard.sck_share_app_pid = Some(pid);
         }
-
-        guard.share_audio_active = true;
-        guard.sck_share_app_pid = mac_app_pid;
+        *self.share_capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(candidate);
         Ok(())
     }
 
     fn stop_share_audio(&self) -> Result<(), LlError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.share_audio_active = false;
-        guard.sck_share_app_pid = None;
+        let _control = self.share_control.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.share_audio_active = false;
+            guard.sck_share_app_pid = None;
+        }
+        self.share_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         Ok(())
     }
 
@@ -846,7 +1000,7 @@ mod tests {
 
         let pipeline = AudioPipeline::new_native();
         let list = pipeline.backend().list_devices().expect("CoreAudio enum");
-        assert_eq!(list.perm_state, MicPermState::Granted);
+        assert_eq!(list.perm_state, mac_io::mic_permission_state());
 
         // Switching to a non-existent CoreAudio UID fails with LL_E_AUDIO_OUT_SWITCH_FAIL
         // and preserves the previous output device.
@@ -879,8 +1033,18 @@ mod tests {
         })));
 
         let my_pid = std::process::id();
-        new_mac.start_share_audio(Some(my_pid)).unwrap();
-        assert!(new_mac.is_share_audio_active());
+        // The native API must reject self-capture; no TCC prompt or real audio.
+        assert_eq!(
+            new_mac.start_share_audio(Some(my_pid)).unwrap_err().code,
+            ErrorCode::AudioShareSourceLost
+        );
+        assert!(!new_mac.is_share_audio_active());
+        // Simulate state at the OS source-loss callback boundary, not a successful capture.
+        {
+            let mut state = new_mac.state.lock().unwrap();
+            state.share_audio_active = true;
+            state.sck_share_app_pid = Some(my_pid);
+        }
         assert!(new_mac.poll_share_source_liveness());
 
         // Simulate SCK stream delegate reporting captured app exited.
@@ -892,4 +1056,3 @@ mod tests {
         );
     }
 }
-
