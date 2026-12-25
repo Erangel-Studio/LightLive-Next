@@ -140,6 +140,37 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_emergency_and_pending_delivery_leave_no_remote_press() {
+        for _ in 0..50 {
+            let session = RwLock::new(RoomSession::new());
+            let injector = MockInputInjector::default();
+            let peer = "controller".to_owned();
+            let epoch = {
+                let mut s = session.write().unwrap();
+                s.guard.set_hotkey_registered(true);
+                s.guard.activate(peer.clone(), SCOPE_KM, SCOPE_KM, Some(DisplayBounds {
+                    x: 0, y: 0, width: 1920, height: 1080,
+                    coord_space: DisplayCoordSpace::WinVirtualPx
+                }), 10).unwrap().0
+            };
+            let key = CtrlReliableMsg::Key {
+                control_epoch: epoch, seq: 1, code: "KeyA".to_owned(), down: true,
+                repeat: false, smart_cross_os_map: false,
+            };
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    handle_reliable_locked(&session, &injector, &peer, &key, 11).unwrap();
+                });
+                barrier.wait();
+                emergency_stop(&session, &injector).unwrap();
+            });
+            assert!(!injector.has_any_held_input());
+        }
+    }
+
+    #[test]
     fn simulated_delivery_failure_revokes_instead_of_leaving_grant_active() {
         let session = RwLock::new(RoomSession::new());
         let injector = MockInputInjector::default();
