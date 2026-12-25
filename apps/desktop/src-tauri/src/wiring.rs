@@ -385,6 +385,8 @@ pub struct AppRuntime {
     pub inbound_media_rx: Option<SharedInboundMediaRx>,
     pub signaling_base_url: Option<String>,
     pub signaling: RwLock<Option<Arc<SignalingHandle>>>,
+    pub room_op: AsyncMutex<()>,
+    pub room_generation: tokio::sync::watch::Sender<u64>,
     pub app_handle: RwLock<Option<AppHandle>>,
     pub mic_muted: Arc<AtomicBool>,
     pub peer_speaking_until_ms: Arc<Mutex<BTreeMap<PeerId, u64>>>,
@@ -556,6 +558,8 @@ impl AppRuntime {
             inbound_media_rx: None,
             signaling_base_url: None,
             signaling: RwLock::new(None),
+            room_op: AsyncMutex::new(()),
+            room_generation: tokio::sync::watch::channel(0).0,
             app_handle: RwLock::new(None),
             mic_muted: Arc::new(AtomicBool::new(true)),
             peer_speaking_until_ms: Arc::new(Mutex::new(BTreeMap::new())),
@@ -707,6 +711,10 @@ impl AppRuntime {
             Some(h) => h.send_envelope(msg_type, payload).is_ok(),
             None => false,
         }
+    }
+
+    pub fn invalidate_room_operation(&self) {
+        self.room_generation.send_modify(|g| *g = g.wrapping_add(1));
     }
 
     pub fn close_signaling(&self) {
@@ -1237,6 +1245,12 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     /// Full cleanup on room leave or window close: revokes remote control, stops capture & audio,
     /// disconnects media & signaling, wipes chat & keys, rotates nonce, and releases wake lock.
     pub async fn shutdown_all(&self) {
+        self.invalidate_room_operation();
+        let _operation = self.room_op.lock().await;
+        self.shutdown_room_locked().await;
+    }
+
+    pub async fn shutdown_room_locked(&self) {
         self.stop_live_audio_io();
         self.close_signaling();
         let _ = self.capture.stop_capture().await;

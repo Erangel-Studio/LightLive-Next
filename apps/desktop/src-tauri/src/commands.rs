@@ -289,6 +289,30 @@ pub async fn room_join_live_impl(
     raw_key: String,
     nickname: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
+    let _operation = runtime.room_op.try_lock()
+        .map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    if runtime.ui_snapshot().phase != RoomPhase::Lobby {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    runtime.invalidate_room_operation();
+    let mut generation = runtime.room_generation.subscribe();
+    let result = tokio::select! {
+        biased;
+        _ = generation.changed() => Err(LlError::with_detail(ErrorCode::InvalidState, "join cancelled")),
+        result = join_room_locked(runtime, raw_key, nickname) => result,
+    };
+    if result.is_err() {
+        runtime.shutdown_room_locked().await;
+        runtime.emit_current_snapshot();
+    }
+    result
+}
+
+async fn join_room_locked(
+    runtime: &Arc<AppRuntime>,
+    raw_key: String,
+    nickname: Option<String>,
+) -> Result<AppUiSnapshot, LlError> {
     let (Some(base_url), Some(real_media), Some(outbound_sig_rx)) = (
         runtime.effective_signaling_base_url(),
         runtime.real_media.clone(),
@@ -304,14 +328,6 @@ pub async fn room_join_live_impl(
     };
     let validated = validate_room_key(&effective_key)?;
     let key_for_kdf = (*validated).clone();
-
-    let derived = tokio::task::spawn_blocking(move || derive_room_keys(&key_for_kdf))
-        .await
-        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("kdf join: {e}")))??;
-
-    // Tear down any prior signaling session cleanly before starting a new one.
-    runtime.close_signaling();
-    real_media.shutdown_all().await;
 
     let nonce = runtime.rotate_nonce();
     let img_base_url = platform_img_base_url(&nonce);
@@ -337,6 +353,13 @@ pub async fn room_join_live_impl(
         sess.begin_join("••••-••••".to_owned(), img_base_url);
     }
     runtime.emit_current_snapshot();
+
+    let derived = tokio::task::spawn_blocking(move || derive_room_keys(&key_for_kdf))
+        .await
+        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("kdf join: {e}")))??;
+    // Tear down any prior signaling session cleanly before starting a new one.
+    runtime.close_signaling();
+    real_media.shutdown_all().await;
 
     let (sig_event_tx, mut sig_event_rx) = mpsc::unbounded_channel();
     let params = SignalingConnectParams {
@@ -400,8 +423,10 @@ pub async fn room_join_live_impl(
 
     // Spawn signaling event listener that keeps RoomSession & frontend synced with the DO.
     let rt_bg = Arc::clone(runtime);
+    let joined_generation = *runtime.room_generation.borrow();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = sig_event_rx.recv().await {
+            if *rt_bg.room_generation.borrow() != joined_generation { break; }
             match ev {
                 SignalingEvent::StateSync { snapshot, reason } => {
                     let snapshot = *snapshot;
@@ -480,7 +505,7 @@ pub async fn room_join(
     nickname: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
     let snap = room_join_live_impl(&runtime, raw_key, nickname).await?;
-    emit_snapshot(&app, &snap);
+    emit_snapshot(&app, &runtime.ui_snapshot());
     Ok(snap)
 }
 
