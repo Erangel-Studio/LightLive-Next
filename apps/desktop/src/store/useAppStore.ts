@@ -22,7 +22,9 @@ export type ActiveModalKind =
   | "settings"
   | "exit"
   | "source_picker"
-  | "host_grant";
+  | "host_grant"
+  | "file_transfer"
+  | "ping_probe";
 
 export type SettingsTabKind = "appearance" | "help" | "permissions" | "update";
 export type SourcePickerMode = "start" | "switch" | "swap_commit";

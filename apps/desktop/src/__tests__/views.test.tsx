@@ -1,10 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NativeRoomTools } from "../features/tools/NativeRoomTools";
 import { ipcClient } from "../ipc/client";
 import { ChatPanel } from "../components/ChatPanel";
 import { SourcePickerModal } from "../components/modals/SourcePickerModal";
 import { ShareDetailsModal } from "../components/modals/ShareDetailsModal";
-import { INITIAL_UI_SNAPSHOT, type AppUiSnapshot, type PeerSummary } from "../ipc/types";
+import { INITIAL_UI_SNAPSHOT, type AppUiSnapshot, type NativeV3Status, type PeerSummary } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
 import { FullscreenStage } from "../views/FullscreenStage";
 import { LobbyView } from "../views/LobbyView";
@@ -250,6 +251,67 @@ describe("V1 Views smoke tests", () => {
     expect(screen.getByTestId("fullscreen-speaker-pill")).toHaveTextContent("好友阿明");
     expect(screen.getByTestId("fullscreen-chat-drawer")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /退出全屏/ })).toBeInTheDocument();
+  });
+
+  it("uses only authoritative invite_state records and does not synthesize a second invite", async () => {
+    let update!: Parameters<typeof ipcClient.onInviteState>[0];
+    const listener = vi.spyOn(ipcClient, "onInviteState").mockImplementation(async (cb) => { update = cb; return () => {}; });
+    const create = vi.spyOn(ipcClient, "inviteCreate").mockImplementation(async () => {
+      update({ entryApprovalEnabled: false, invites: [{code:"ABCDE-12345", createdAtMs:Date.now(), expiresAtMs:Date.now()+60_000, maxUses:1, uses:0, requireApproval:true}] });
+    });
+    try {
+      useAppStore.getState().setSnapshot(buildRoomSnapshot({}));
+      render(<RoomWorkbench />);
+      fireEvent.click(screen.getByTestId("topbar-invite-btn"));
+      fireEvent.click(screen.getByRole("button", { name: "生成邀请码" }));
+      await screen.findByText("生效中的邀请码（1）");
+      expect(screen.queryByText(/^INV-/)).not.toBeInTheDocument();
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { listener.mockRestore(); create.mockRestore(); }
+  });
+
+  it("native room tools use server-derived dual consent and actual ping request state, never fake stats", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    let update!: () => void;
+    const nativeStatus: NativeV3Status = {peers: {"peer-friend": { localEnabled:false, remoteEnabled:false }}, inbound:[], outbound:[], ping:{state:{state:"idle"}, incoming:null, stats:{sampleCount:0,currentRttMs:0,minRttMs:0,avgRttMs:0,p95RttMs:0,jitterMs:0,lossPct:0}}};
+    const sub = vi.spyOn(ipcClient, "onV3Changed").mockImplementation(async(cb) => { update=cb; return () => {}; });
+    const getStatus = vi.spyOn(ipcClient,"toolsV3Status").mockImplementation(async() => structuredClone(nativeStatus));
+    const setConsent = vi.spyOn(ipcClient,"toolsSetFileTransferEnabled").mockResolvedValue(true);
+    const request = vi.spyOn(ipcClient,"toolsPingRequest").mockResolvedValue(undefined);
+    try {
+      useAppStore.getState().setSnapshot(buildRoomSnapshot({}));
+      useAppStore.getState().openModal("file_transfer");
+      render(<NativeRoomTools />);
+      const toggle = await screen.findByTestId("file-optin-toggle");
+      fireEvent.click(toggle);
+      await waitFor(() => expect(setConsent).toHaveBeenCalledWith("peer-friend",true));
+      expect(toggle).toHaveAttribute("aria-checked","false");
+      expect(screen.getByTestId("file-pick-button")).toBeDisabled();
+      nativeStatus.peers["peer-friend"] = {localEnabled:true, remoteEnabled:false};
+      act(() => update());
+      await waitFor(() => expect(toggle).toHaveAttribute("aria-checked","true"));
+      expect(screen.getByTestId("file-pick-button")).toBeDisabled();
+      nativeStatus.peers["peer-friend"].remoteEnabled = true;
+      act(() => update());
+      await waitFor(() => expect(screen.getByTestId("file-pick-button")).not.toBeDisabled());
+      act(() => useAppStore.getState().openModal("ping_probe"));
+      fireEvent.click(screen.getByRole("button",{name:"发起延迟探测"}));
+      await waitFor(() => expect(request).toHaveBeenCalledWith("peer-friend"));
+      expect(screen.queryByTestId("ping-probe-overlay")).not.toBeInTheDocument();
+      nativeStatus.ping.state={state:"requested",targetPeerId:"peer-friend",requestedAtMs:Date.now()};
+      act(() => update());
+      await screen.findByTestId("ping-probe-requested-banner");
+      nativeStatus.ping.state={state:"active",peerId:"peer-friend",sessionId:1,startedAtMs:Date.now()};
+      act(() => update());
+      const overlay = await screen.findByTestId("ping-probe-overlay");
+      expect(overlay).not.toHaveTextContent("0.0 ms");
+      nativeStatus.ping.stats={sampleCount:3,currentRttMs:21,minRttMs:13,avgRttMs:16,p95RttMs:21,jitterMs:4,lossPct:0};
+      act(() => update());
+      await waitFor(() => expect(overlay).toHaveTextContent("21.0 ms"));
+    } finally {
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+      sub.mockRestore(); getStatus.mockRestore(); setConsent.mockRestore(); request.mockRestore();
+    }
   });
 
   it("exposes unfinished V3 entries as unavailable and never creates fake crash summaries", async () => {

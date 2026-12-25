@@ -560,3 +560,14 @@ export interface EntryWaitingPayload { requestId: string; expiresAtMs: number }
 export interface EntryRequestPayload extends EntryWaitingPayload { nickname: string; platform: Platform }
 export interface EntryRejectedPayload { requestId: string; reason: string }
 export interface EntryResolvedPayload { requestId: string; decision: "approved" | "denied" | "expired" | "cancelled" }
+
+export interface NativeV3Status {
+  peers: Record<string, { localEnabled: boolean; remoteEnabled: boolean }>;
+  inbound: Array<{ transferId: string; peerId: string; fileName: string; byteLen: number; receivedBytes: number; state: "offered" | "receiving" | "manualSaveRequired"; requiresManualWarning: boolean }>;
+  outbound: Array<{ transferId: string; peerId: string; fileName: string; byteLen: number; sentBytes: number; state: "offered" | "sending" | "awaitingReceipt" | "complete" | "rejected" | "failed" }>;
+  ping: {
+    state: { state: "idle" } | { state: "requested"; targetPeerId: string; requestedAtMs: number } | { state: "active"; peerId: string; sessionId: number; startedAtMs: number };
+    incoming: { fromPeerId: string; requestedAtMs: number } | null;
+    stats: { sampleCount: number; currentRttMs: number; minRttMs: number; avgRttMs: number; p95RttMs: number; jitterMs: number; lossPct: number };
+  };
+}

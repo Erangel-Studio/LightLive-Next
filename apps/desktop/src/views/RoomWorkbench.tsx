@@ -427,19 +427,21 @@ export function RoomWorkbench() {
             type="button"
             className="ll-btn sm ghost"
             data-testid="topbar-file-transfer-btn"
-            disabled title="真实文件互传尚未接线，暂未开放"
+            disabled={!isTauriRuntime() || isReconnecting} title="双方开启后可互传小文件"
+            onClick={() => openModal("file_transfer")}
           >
             <FileUp size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>传文件（未开放）</span>
+            <span>传文件</span>
           </button>
           <button
             type="button"
             className="ll-btn sm ghost"
             data-testid="topbar-ping-probe-btn"
-            disabled title="需双方授权的真实延迟探测尚未接线，暂未开放"
+            disabled={!isTauriRuntime() || isReconnecting} title="需双方同意的点对点延迟探测"
+            onClick={() => openModal("ping_probe")}
           >
             <Gauge size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>测延迟（未开放）</span>
+            <span>测延迟</span>
           </button>
           <button
             type="button"

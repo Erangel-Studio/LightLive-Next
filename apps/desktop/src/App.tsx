@@ -7,6 +7,7 @@ import { SettingsHelpModal } from "./components/modals/SettingsHelpModal";
 import { ShareDetailsModal } from "./components/modals/ShareDetailsModal";
 import { SourcePickerModal } from "./components/modals/SourcePickerModal";
 import { HostGrantModal } from "./features/remote/HostGrantModal";
+import { NativeRoomTools } from "./features/tools/NativeRoomTools";
 import { MiniPill } from "./features/remote/MiniPill";
 import { RemoteApprovalModal } from "./features/remote/RemoteApprovalModal";
 import { ipcClient } from "./ipc/client";
@@ -180,6 +181,7 @@ export function App() {
         <RoomWorkbench />
       )}
 
+      <NativeRoomTools />
       <AudioDeviceModal />
       <SourcePickerModal />
       <ShareDetailsModal />

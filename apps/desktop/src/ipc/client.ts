@@ -18,6 +18,7 @@ import {
   type EntryRequestPayload,
   type EntryRejectedPayload,
   type EntryResolvedPayload,
+  type NativeV3Status,
   type LlError,
   type LocalSettings,
   type MediaStatsPayload,
@@ -1163,6 +1164,35 @@ export const ipcClient = {
   async toolsSetFileTransferEnabled(peerId: string, enabled: boolean): Promise<boolean> {
     if (!isTauriRuntime()) return false;
     return invoke<boolean>("tools_set_file_transfer_enabled", { peerId, enabled });
+  },
+
+  async toolsV3Status(): Promise<NativeV3Status | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<NativeV3Status>("tools_v3_status");
+  },
+  async onV3Changed(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen("ll://v3_changed", cb);
+  },
+  async toolsFileOffer(peerId: string, anonymizeName: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) throw new Error("文件互传需要真实房间");
+    return invoke<boolean>("tools_file_offer", { peerId, anonymizeName });
+  },
+  async toolsFileDecide(peerId: string, transferId: string, accept: boolean): Promise<void> {
+    if (!isTauriRuntime()) throw new Error("文件互传需要真实房间");
+    await invoke("tools_file_decide", { peerId, transferId, accept });
+  },
+  async toolsFileSave(peerId: string, transferId: string, warningAccepted: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) throw new Error("保存文件需要真实房间");
+    return invoke<boolean>("tools_file_save", { peerId, transferId, warningAccepted });
+  },
+  async toolsPingRequest(peerId: string): Promise<void> {
+    if (!isTauriRuntime()) throw new Error("延迟探测需要真实房间");
+    await invoke("tools_ping_request", { peerId });
+  },
+  async toolsPingDecide(peerId: string, accept: boolean): Promise<void> {
+    if (!isTauriRuntime()) throw new Error("延迟探测需要真实房间");
+    await invoke("tools_ping_decide", { peerId, accept });
   },
 
   async toolsPingDisconnect(): Promise<void> {
