@@ -49,6 +49,7 @@ export function FullscreenStage() {
 
   const [hudVisible, setHudVisible] = useState(!isControlFocused);
   const hudHoveredRef = useRef(false);
+  const hudKeyboardFocusRef = useRef(false);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevControlFocusedRef = useRef(isControlFocused);
 
@@ -57,12 +58,12 @@ export function FullscreenStage() {
       clearTimeout(hideTimerRef.current);
       hideTimerRef.current = null;
     }
-    if (hudHoveredRef.current || fullscreenChatOpen || fullscreenStatsOpen) {
+    if (hudHoveredRef.current || hudKeyboardFocusRef.current || fullscreenChatOpen || fullscreenStatsOpen) {
       return;
     }
     hideTimerRef.current = setTimeout(() => {
       hideTimerRef.current = null;
-      if (!hudHoveredRef.current) {
+      if (!hudHoveredRef.current && !hudKeyboardFocusRef.current) {
         setHudVisible(false);
       }
     }, HUD_IDLE_HIDE_MS);
@@ -88,6 +89,7 @@ export function FullscreenStage() {
     const wasFocused = prevControlFocusedRef.current;
     prevControlFocusedRef.current = isControlFocused;
     if (isControlFocused) {
+      hudKeyboardFocusRef.current = false;
       if (hideTimerRef.current !== null) {
         clearTimeout(hideTimerRef.current);
         hideTimerRef.current = null;
@@ -165,7 +167,7 @@ export function FullscreenStage() {
 
   return (
     <div
-      className="ll-fullscreen-root"
+      className={`ll-fullscreen-root${fullscreenChatOpen ? " has-chat" : ""}`}
       data-theme="dark"
       data-testid="fullscreen-stage-root"
       onMouseMove={() => {
@@ -225,6 +227,20 @@ export function FullscreenStage() {
       <div
         className={`ll-fullscreen-hud${hudVisible || fullscreenChatOpen || fullscreenStatsOpen ? "" : " is-hidden"}`}
         data-testid="fullscreen-hud"
+        inert={isControlFocused && !hudVisible && !fullscreenChatOpen && !fullscreenStatsOpen}
+        onFocusCapture={(e) => {
+          // A keyboard user tabbing to an idle HUD must never operate invisible controls.
+          if ((e.target as HTMLElement).matches(":focus-visible")) {
+            hudKeyboardFocusRef.current = true;
+            wakeHud();
+          }
+        }}
+        onBlurCapture={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            hudKeyboardFocusRef.current = false;
+            scheduleHudHide();
+          }
+        }}
         onMouseEnter={() => {
           hudHoveredRef.current = true;
           if (hideTimerRef.current !== null) {
@@ -247,6 +263,7 @@ export function FullscreenStage() {
               : ""
           }`}
           onClick={() => void handleToggleMic()}
+          aria-pressed={!snapshot.localVoice.muted}
         >
           {snapshot.localVoice.muted ? (
             <MicOff size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -313,6 +330,7 @@ export function FullscreenStage() {
         <button
           type="button"
           className={`ll-btn sm${fullscreenChatOpen ? " accent-soft" : ""}`}
+          aria-expanded={fullscreenChatOpen}
           onClick={() => setFullscreenChatOpen(!fullscreenChatOpen)}
         >
           <MessageSquare size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -325,6 +343,7 @@ export function FullscreenStage() {
         <button
           type="button"
           className="ll-btn sm ghost"
+          aria-expanded={fullscreenStatsOpen}
           onClick={() => setFullscreenStatsOpen(!fullscreenStatsOpen)}
           title="切换实时画质指标"
         >

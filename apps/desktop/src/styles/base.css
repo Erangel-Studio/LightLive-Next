@@ -93,7 +93,7 @@ textarea {
   min-width: var(--ll-hit-min);
   padding: 0 12px;
   border-radius: var(--ll-radius-sm);
-  border: 1px solid var(--ll-border);
+  border: 1px solid var(--ll-border-interactive);
   background: var(--ll-bg-surface);
   color: var(--ll-ink);
   font-size: var(--ll-text-base);
@@ -171,7 +171,8 @@ textarea {
   font-weight: var(--ll-weight-medium);
 }
 
-.ll-btn.stop:hover:not(:disabled) {
+.ll-btn.stop:hover:not(:disabled),
+.ll-btn.stop:active:not(:disabled) {
   background: var(--ll-stop-hover);
   border-color: var(--ll-stop-hover);
 }
@@ -183,7 +184,8 @@ textarea {
   font-weight: var(--ll-weight-semibold);
 }
 
-.ll-btn.danger:hover:not(:disabled) {
+.ll-btn.danger:hover:not(:disabled),
+.ll-btn.danger:active:not(:disabled) {
   background: var(--ll-danger-hover);
   border-color: var(--ll-danger-hover);
 }
@@ -209,7 +211,8 @@ textarea {
   font-weight: var(--ll-weight-semibold);
 }
 
-.ll-btn.control:hover:not(:disabled) {
+.ll-btn.control:hover:not(:disabled),
+.ll-btn.control:active:not(:disabled) {
   background: var(--ll-control-hover);
   border-color: var(--ll-control-hover);
 }
@@ -302,7 +305,7 @@ textarea {
 .ll-textarea {
   width: 100%;
   border-radius: var(--ll-radius-sm);
-  border: 1px solid var(--ll-border);
+  border: 1px solid var(--ll-border-interactive);
   background: var(--ll-bg-subtle);
   color: var(--ll-ink);
   font-size: var(--ll-text-base);
@@ -516,6 +519,18 @@ textarea {
   min-width: 0;
 }
 
+/* Workbench actions remain separate from the flexible status and secret capsule. */
+.ll-room-status { flex: 1; min-width: 0; }
+.ll-room-status > :not(.ll-room-key-pill) { flex: none; }
+.ll-room-key-pill { min-width: 0; height: 34px; gap: 6px; padding-right: 4px; }
+.ll-room-key-pill > svg, .ll-room-key-pill > button { flex: none; }
+.ll-room-key-pill > span { min-width: 0; }
+.ll-room-actions { flex: none; }
+.ll-room-tools-menu .ll-menu-item { justify-content: flex-start; }
+.ll-room-tools-menu .ll-menu-item:disabled { opacity: 0.52; cursor: not-allowed; }
+.ll-menu-item:disabled:hover { background: transparent; }
+.ll-preset-menu { display: flex; flex-direction: column; gap: 2px; }
+
 /* --- Lobby --- */
 .ll-lobby-main {
   flex: 1;
@@ -609,7 +624,7 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 26px;
+  height: var(--ll-hit-min);
   padding: 0 9px;
   border: none;
   border-radius: var(--ll-radius-xs);
@@ -727,8 +742,8 @@ textarea {
 }
 
 .ll-mini-pill-btn {
-  height: 24px;
-  min-width: 24px;
+  height: var(--ll-hit-min);
+  min-width: var(--ll-hit-min);
   padding: 0 8px;
   font-size: var(--ll-text-xs);
   border-radius: var(--ll-radius-pill);
@@ -1266,6 +1281,19 @@ textarea {
     transform var(--ll-dur-base) var(--ll-ease-out);
 }
 
+.ll-fullscreen-root.has-chat .ll-fullscreen-hud,
+.ll-fullscreen-root.has-chat .ll-fullscreen-mini-stats {
+  left: calc((100% - var(--ll-sidebar-w)) / 2);
+  max-width: calc(100% - var(--ll-sidebar-w) - 24px);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.ll-fullscreen-root.has-chat .ll-speaker-pill {
+  right: calc(var(--ll-sidebar-w) + 14px);
+  max-width: calc(100% - var(--ll-sidebar-w) - 28px);
+}
+
 .ll-fullscreen-hud.is-hidden {
   opacity: 0;
   pointer-events: none;
@@ -1346,7 +1374,7 @@ textarea {
   cursor: pointer;
 }
 
-.ll-menu-item:hover {
+.ll-menu-item:hover:not(:disabled) {
   background: var(--ll-bg-hover);
 }
 

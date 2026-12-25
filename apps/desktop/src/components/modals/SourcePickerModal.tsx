@@ -1,4 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
+import { moveDirectionalFocus } from "../keyboardNavigation";
 import { Monitor, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { ipcClient, isTauriRuntime } from "../../ipc/client";
@@ -164,7 +165,8 @@ export function SourcePickerModal() {
             {loadError && <div role="alert" className="ll-field-error">无法获取共享画面：{loadError}</div>}
             {!loading && !loadError && sources.length === 0 && <div role="status">暂无可共享画面，请检查录屏权限。</div>}
             {!loading && <button className="ll-btn sm" type="button" disabled={submitting} onClick={() => setRefresh((n) => n + 1)}>重新获取画面列表</button>}
-            <div className="ll-source-grid" role="radiogroup" aria-label="可共享的画面列表">
+            <div className="ll-source-grid" role="radiogroup" aria-label="可共享的画面列表"
+              onKeyDown={(e) => moveDirectionalFocus(e, '[role="radio"]', true)}>
               {sources.map((src) => {
                 const selected = src.id === selectedSource?.id;
                 return (
@@ -173,6 +175,8 @@ export function SourcePickerModal() {
                     type="button"
                     role="radio"
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
+                    disabled={submitting}
                     className={`ll-source-item${selected ? " is-selected" : ""}`}
                     onClick={() => setSelectedId(src.id)}
                   >
@@ -181,7 +185,7 @@ export function SourcePickerModal() {
                         <img
                           src={src.thumbDataUrl}
                           alt={src.name}
-                          style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                          style={{ width: "100%", height: "100%", objectFit: "contain" }}
                         />
                       ) : (
                         <Monitor size={28} strokeWidth={1.75} aria-hidden="true" />

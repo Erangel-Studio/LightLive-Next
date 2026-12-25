@@ -10,6 +10,7 @@ import {
   Gauge,
   HelpCircle,
   KeyRound,
+  Ellipsis,
   LogOut,
   Maximize2,
   MessageSquare,
@@ -27,6 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { moveDirectionalFocus } from "../components/keyboardNavigation";
 import { ChatPanel } from "../components/ChatPanel";
 import { PeerCard } from "../components/PeerCard";
 import { ShareSwapBanner } from "../components/ShareSwapBanner";
@@ -83,6 +85,7 @@ export function RoomWorkbench() {
   const showToast = useAppStore((s) => s.showToast);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [toolsOpen, setToolsOpen] = useState(false);
 
   // Wave 3 extension panels state
   const activeModal = useAppStore((s) => s.activeModal);
@@ -342,8 +345,8 @@ export function RoomWorkbench() {
   return (
     <div className="ll-shell">
       {/* 52px Top Status Bar */}
-      <header className="ll-topbar">
-        <div className="ll-topbar-group">
+      <header className="ll-topbar ll-room-topbar">
+        <div className="ll-topbar-group ll-room-status">
           <span
             className={`ll-dot${isReconnecting ? " warn ll-pulse-dot" : ""}`}
             aria-label={isReconnecting ? "网络重连中" : "房间已连接"}
@@ -356,9 +359,10 @@ export function RoomWorkbench() {
           </span>
 
           {/* Masked room key capsule */}
-          <div className="ll-pill" style={{ gap: "6px", paddingRight: "4px" }}>
+          <div className="ll-pill ll-room-key-pill">
             <KeyRound size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span className="mono tabular-nums" data-testid="room-key-display">
+            <span className="mono tabular-nums truncate" data-testid="room-key-display"
+              title={revealedKey && snapshot.canRevealKey ? revealedKey : undefined}>
               {revealedKey && snapshot.canRevealKey
                 ? `${revealedKey} (${revealCountdownSec}s)`
                 : snapshot.roomKeyMasked ?? "••••-••••"}
@@ -366,7 +370,6 @@ export function RoomWorkbench() {
             <button
               type="button"
               className="ll-btn sm icon-only ghost"
-              style={{ width: "22px", height: "22px", minWidth: "22px" }}
               disabled={!snapshot.canRevealKey}
               onClick={() => void handleToggleRevealKey()}
               aria-label={
@@ -393,7 +396,6 @@ export function RoomWorkbench() {
             <button
               type="button"
               className="ll-btn sm icon-only ghost"
-              style={{ width: "22px", height: "22px", minWidth: "22px" }}
               disabled={!snapshot.canRevealKey}
               onClick={() => void handleCopyKey()}
               aria-label="复制房间密钥"
@@ -408,56 +410,69 @@ export function RoomWorkbench() {
           </div>
         </div>
 
-        <div className="ll-topbar-group">
-          <button
-            type="button"
-            className="ll-btn sm ghost"
-            data-testid="topbar-invite-btn"
-            disabled={isReconnecting || (isTauriRuntime() && coord?.coordinatorPeerId !== snapshot.selfPeerId)}
-            title="仅房间协调者可管理邀请和入房审批"
-            onClick={handleOpenInvite}
-          >
-            <Ticket size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>邀请</span>
-          </button>
-          <button
-            type="button"
-            className="ll-btn sm ghost"
-            data-testid="topbar-gamepad-btn"
-            disabled title="虚拟手柄驱动尚未通过验收，暂未开放"
-          >
-            <Gamepad2 size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>手柄（未开放）</span>
-          </button>
-          <button
-            type="button"
-            className="ll-btn sm ghost"
-            data-testid="topbar-file-transfer-btn"
-            disabled={!isTauriRuntime() || isReconnecting} title="双方开启后可互传小文件"
-            onClick={() => openModal("file_transfer")}
-          >
-            <FileUp size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>传文件</span>
-          </button>
-          <button
-            type="button"
-            className="ll-btn sm ghost"
-            data-testid="topbar-ping-probe-btn"
-            disabled={!isTauriRuntime() || isReconnecting} title="需双方同意的点对点延迟探测"
-            onClick={() => openModal("ping_probe")}
-          >
-            <Gauge size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>测延迟</span>
-          </button>
-          <button
-            type="button"
-            className="ll-btn sm ghost"
-            data-testid="topbar-crash-reports-btn"
-            onClick={() => void handleOpenCrashConsent()}
-          >
-            <ShieldAlert size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>崩溃摘要</span>
-          </button>
+        <div className="ll-topbar-group ll-room-actions">
+          <Popover.Root open={toolsOpen} onOpenChange={setToolsOpen}>
+            <Popover.Trigger asChild>
+              <button type="button" className="ll-btn sm ghost" aria-label="房间工具" title="房间工具">
+                <Ellipsis size={15} strokeWidth={1.75} aria-hidden="true" />
+                <span>房间工具</span>
+              </button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content className="ll-popover-menu ll-room-tools-menu" sideOffset={8} align="end"
+                aria-label="房间工具" onEscapeKeyDown={(e) => { e.preventDefault(); setToolsOpen(false); }}>
+                <button
+                  type="button"
+                  className="ll-menu-item"
+                  data-testid="topbar-invite-btn"
+                  disabled={isReconnecting || (isTauriRuntime() && coord?.coordinatorPeerId !== snapshot.selfPeerId)}
+                  title="仅房间协调者可管理邀请和入房审批"
+                  onClick={() => { setToolsOpen(false); handleOpenInvite(); }}
+                >
+                  <Ticket size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>邀请</span>
+                </button>
+                <button
+                  type="button"
+                  className="ll-menu-item"
+                  data-testid="topbar-gamepad-btn"
+                  disabled title="虚拟手柄驱动尚未通过验收，暂未开放"
+                >
+                  <Gamepad2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>手柄（未开放）</span>
+                </button>
+                <button
+                  type="button"
+                  className="ll-menu-item"
+                  data-testid="topbar-file-transfer-btn"
+                  disabled={!isTauriRuntime() || isReconnecting} title="双方开启后可互传小文件"
+                  onClick={() => { setToolsOpen(false); openModal("file_transfer"); }}
+                >
+                  <FileUp size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>传文件</span>
+                </button>
+                <button
+                  type="button"
+                  className="ll-menu-item"
+                  data-testid="topbar-ping-probe-btn"
+                  disabled={!isTauriRuntime() || isReconnecting} title="需双方同意的点对点延迟探测"
+                  onClick={() => { setToolsOpen(false); openModal("ping_probe"); }}
+                >
+                  <Gauge size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>测延迟</span>
+                </button>
+                <button
+                  type="button"
+                  className="ll-menu-item"
+                  data-testid="topbar-crash-reports-btn"
+                  onClick={() => { setToolsOpen(false); void handleOpenCrashConsent(); }}
+                >
+                  <ShieldAlert size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>崩溃摘要</span>
+                </button>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
           <button
             type="button"
             className="ll-btn sm ghost"
@@ -682,7 +697,7 @@ export function RoomWorkbench() {
                       <span>观看清晰度（仅影响你本机）：</span>
                       <select
                         className="ll-select"
-                        style={{ width: "auto", height: "26px", fontSize: "var(--ll-text-xs)", padding: "0 8px" }}
+                        style={{ width: "auto", height: "28px", fontSize: "var(--ll-text-xs)", padding: "0 8px" }}
                         aria-label="观看清晰度偏好"
                         value={snapshot.localShare.viewerMaxPreset ?? share?.presetId ?? "office_1080p30"}
                         onChange={(e) =>
@@ -831,6 +846,7 @@ export function RoomWorkbench() {
                     <div style={{ padding: "6px 10px", fontSize: "var(--ll-text-xs)", color: "var(--ll-ink-muted)", fontWeight: "var(--ll-weight-semibold)" }}>
                       选择发送画质预设
                     </div>
+                    <div className="ll-preset-menu" role="menu" aria-label="发送画质预设" onKeyDown={(e) => moveDirectionalFocus(e, '[role="menuitemradio"]', false)}>
                     {QUALITY_PRESETS.map((preset) => {
                       const active = preset.id === selectedPreset;
                       return (
@@ -839,6 +855,7 @@ export function RoomWorkbench() {
                           type="button"
                           role="menuitemradio"
                           aria-checked={active}
+                          tabIndex={active ? 0 : -1}
                           className={`ll-menu-item${active ? " is-selected" : ""}`}
                           onClick={() => {
                             setSelectedPreset(preset.id);
@@ -853,6 +870,7 @@ export function RoomWorkbench() {
                         </button>
                       );
                     })}
+                    </div>
                   </Popover.Content>
                 </Popover.Portal>
               </Popover.Root>

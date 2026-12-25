@@ -1,4 +1,5 @@
 import { Laptop, Moon, Sun } from "lucide-react";
+import { moveDirectionalFocus } from "./keyboardNavigation";
 import type { ThemeMode } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
 
@@ -17,7 +18,8 @@ export function ThemeSwitcher() {
   const setTheme = useAppStore((s) => s.setTheme);
 
   return (
-    <div className="ll-segmented" role="radiogroup" aria-label="外观主题">
+    <div className="ll-segmented" role="radiogroup" aria-label="外观主题"
+      onKeyDown={(e) => moveDirectionalFocus(e, '[role="radio"]', true)}>
       {THEME_OPTIONS.map(({ mode, label, Icon }) => {
         const active = theme === mode;
         return (
@@ -26,6 +28,7 @@ export function ThemeSwitcher() {
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={active ? 0 : -1}
             className={`ll-segmented-btn${active ? " is-active" : ""}`}
             onClick={() => void setTheme(mode)}
           >

@@ -76,3 +76,41 @@ describe("Static design & copy compliance audit", () => {
     expect(violations).toEqual([]);
   });
 });
+
+describe("Interactive token contrast", () => {
+  function luminance(hex: string): number {
+    const channels = [1, 3, 5].map((index) => {
+      const srgb = Number.parseInt(hex.slice(index, index + 2), 16) / 255;
+      return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+    });
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  }
+  function ratio(a: string, b: string): number {
+    const [lo, hi] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+  const csv = fs.readFileSync(path.join(SRC_ROOT, "styles", "tokens.css"), "utf8");
+  function colors(block: string) {
+    return Object.fromEntries([...block.matchAll(/--ll-([\w-]+):\s*(#[\da-f]{6});/gi)].map((match) => [match[1], match[2]]));
+  }
+  const [lightCss, darkCss] = csv.split("/* Dark theme");
+  const [darkExplicit, darkSystem] = darkCss.split("@media (prefers-color-scheme: dark)");
+  for (const [mode, tokens] of Object.entries({
+    light: colors(lightCss),
+    dark: { ...colors(lightCss), ...colors(darkExplicit) },
+    system: { ...colors(lightCss), ...colors(darkSystem.split("@media (prefers-reduced-motion")[0]) },
+  })) {
+    it(`${mode} interactive surfaces retain WCAG contrast during hover`, () => {
+      for (const [fg, bg] of [
+        ["control-fg", "control-hover"], ["danger-fg", "danger-hover"],
+        ["accent-fg", "accent-hover"], ["accent-fg", "accent-active"],
+        ["stop-fg", "stop-hover"],
+      ]) {
+        expect(ratio(tokens[fg], tokens[bg]), `${mode}: ${fg}/${bg}`).toBeGreaterThanOrEqual(5);
+      }
+      for (const bg of ["bg-surface", "bg-subtle"]) {
+        expect(ratio(tokens["border-interactive"], tokens[bg])).toBeGreaterThanOrEqual(3);
+      }
+    });
+  }
+});

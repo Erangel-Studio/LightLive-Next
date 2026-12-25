@@ -289,6 +289,7 @@ describe("V1 Views smoke tests", () => {
     try {
       useAppStore.getState().setSnapshot(buildRoomSnapshot({}));
       render(<RoomWorkbench />);
+      fireEvent.click(screen.getByRole("button", { name: "房间工具" }));
       fireEvent.click(screen.getByTestId("topbar-invite-btn"));
       fireEvent.click(screen.getByRole("button", { name: "生成邀请码" }));
       await screen.findByText("生效中的邀请码（1）");
@@ -346,10 +347,12 @@ describe("V1 Views smoke tests", () => {
     render(<RoomWorkbench />);
 
     // 1. Invite modal
+    fireEvent.click(screen.getByRole("button", { name: "房间工具" }));
     fireEvent.click(screen.getByTestId("topbar-invite-btn"));
     expect(screen.getByTestId("invite-code-modal")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "关闭邀请弹窗" }));
 
+    fireEvent.click(screen.getByRole("button", { name: "房间工具" }));
     expect(screen.getByTestId("topbar-gamepad-btn")).toBeDisabled();
     expect(screen.getByTestId("topbar-file-transfer-btn")).toBeDisabled();
     expect(screen.getByTestId("topbar-ping-probe-btn")).toBeDisabled();
