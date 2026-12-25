@@ -831,6 +831,8 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     await p2.client.nextOfType<StateSyncPayload>("state_sync");
     expect(granted.payload.snapshot.control.status).toBe("active");
     const epochBeforeSwitch = granted.payload.snapshot.control.controlEpoch;
+    const shareEpochBeforeSwitch = granted.payload.snapshot.share.shareEpoch;
+    const stateEpochBeforeSwitch = granted.payload.snapshot.stateEpoch;
 
     p1.client.send("share_source_change", {
       sourceKind: "display",
@@ -843,6 +845,8 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     await p2.client.nextOfType<StateSyncPayload>("state_sync");
     expect(afterSwitch.payload.snapshot.control.status).toBe("none");
     expect(afterSwitch.payload.snapshot.control.controlEpoch).toBe(epochBeforeSwitch + 1);
+    expect(afterSwitch.payload.snapshot.share.shareEpoch).toBe(shareEpochBeforeSwitch + 1);
+    expect(afterSwitch.payload.snapshot.stateEpoch).toBeGreaterThan(stateEpochBeforeSwitch);
     expect(afterSwitch.payload.snapshot.share.sourceDisplayId).toBe("DISPLAY-2");
 
     // Neither a regular peer nor the coordinator can interrupt a live owner.
