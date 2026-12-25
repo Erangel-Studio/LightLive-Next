@@ -1,11 +1,7 @@
 name: Deploy Signaling Worker
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'workers/signaling/**'
-      - '.github/workflows/deploy-signaling.yml'
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -29,7 +25,9 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck & Miniflare tests
-        run: pnpm --filter signaling test
+        run: |
+          pnpm --filter signaling typecheck
+          pnpm --filter signaling test
 
       - name: Deploy Worker & sync TURN secrets
         working-directory: workers/signaling

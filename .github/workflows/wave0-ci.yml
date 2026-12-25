@@ -1,8 +1,8 @@
-name: Wave 0 Cross-Platform CI
+name: Cross-Platform CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'sun/audit-fix-integration-*']
   pull_request:
   workflow_dispatch:
 
@@ -37,9 +37,84 @@ jobs:
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> apps/desktop/src-tauri/target
 
       - name: Clippy workspace (zero warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Test workspace (ll-proto, ll-crypto, ll-room, W0-1 libwebrtc Annex-B)
+      - name: Test workspace (including fresh native W0-1 Annex-B probe)
         run: cargo test --workspace -- --nocapture
+
+      - name: Install Chrome for browser decode gate
+        run: pnpm --filter desktop exec playwright install chrome
+
+      - name: Decode actual native probe frame in Chrome
+        run: pnpm --filter desktop test:decode
+
+      - name: Build frontend before desktop shell check
+        run: pnpm --filter desktop build
+
+      - name: Clippy and test Tauri shell (separate manifest)
+        run: |
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --nocapture
+
+  frontend-worker:
+    name: Frontend and Worker (browser interaction + JS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter signaling typecheck
+      - run: pnpm --filter signaling test
+      - run: pnpm --filter desktop typecheck
+      - run: pnpm --filter desktop test
+      - run: pnpm --filter desktop build
+      - run: pnpm --filter desktop exec playwright install chrome
+      - run: pnpm --filter desktop test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-ui-failure
+          path: apps/desktop/test-results
+          if-no-files-found: ignore
+
+  signaling-changes:
+    name: Detect production signaling changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.paths.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: paths
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}"; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$BEFORE" "$AFTER" -- workers/signaling .github/workflows/deploy-signaling.yml; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-signaling:
+    name: Deploy production signaling after CI
+    needs: [rust-workspace, frontend-worker, signaling-changes]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.signaling-changes.outputs.deploy == 'true'
+    uses: ./.github/workflows/deploy-signaling.yml
+    secrets: inherit
