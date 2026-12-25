@@ -54,6 +54,7 @@ pub fn execute_guard_action(
     action: &GuardAction,
 ) -> Result<(), LlError> {
     match action {
+        GuardAction::Release(releases) => execute_releases(injector, releases).into_iter().next().map_or(Ok(()), Err),
         GuardAction::MoveAbs { px, py, bounds } => injector.move_abs(*px, *py, *bounds),
         GuardAction::MoveRel { dx, dy } => injector.move_rel(*dx, *dy),
         GuardAction::MouseBtn {
@@ -63,7 +64,12 @@ pub fn execute_guard_action(
             button,
             down,
         } => {
-            injector.move_abs(*px, *py, *bounds)?;
+            if let Err(e) = injector.move_abs(*px, *py, *bounds) {
+                // A failed positioning operation must not leave a prior remote
+                // press stuck. Never synthesize a down if positioning failed.
+                if !down { injector.mouse_button(*button, false)?; }
+                return Err(e);
+            }
             injector.mouse_button(*button, *down)
         }
         GuardAction::Wheel {
@@ -82,7 +88,9 @@ pub fn execute_guard_action(
             smart_cross_os_map,
         } => injector.key_event(code, *down, *smart_cross_os_map),
         GuardAction::ImeCommit(text) => injector.ime_commit(text),
-        GuardAction::Pong { .. } | GuardAction::Gamepad { .. } => Ok(()),
+        GuardAction::Pong { .. } => Ok(()),
+        GuardAction::Gamepad { .. } => Err(LlError::with_detail(ErrorCode::InvalidState,
+            "gamepad input requires the gamepad slot adapter")),
     }
 }
 
@@ -97,7 +105,8 @@ pub fn execute_releases(
         let res = match release {
             ReleaseAction::KeyUp(code) => injector.key_event(code, false, false),
             ReleaseAction::MouseUp(button) => injector.mouse_button(*button, false),
-            ReleaseAction::GamepadResetAll => Ok(()),
+            ReleaseAction::GamepadResetAll => Err(LlError::with_detail(ErrorCode::InvalidState,
+                "gamepad reset requires the gamepad slot adapter")),
         };
         if let Err(err) = res {
             errors.push(err);
@@ -208,7 +217,7 @@ impl MockInputInjector {
         !st.held_keys.is_empty() || !st.held_buttons.is_empty()
     }
 
-    fn check_simulated_os_block(&self) -> Result<bool, LlError> {
+    fn check_simulated_os_block(&self) -> Result<(), LlError> {
         if self.simulate_accessibility_denied.load(Ordering::SeqCst) {
             return Err(LlError::new(ErrorCode::CtrlAccessibilityDenied));
         }
@@ -217,36 +226,30 @@ impl MockInputInjector {
             if let Some(err) = self.uipi.try_notify_at(now_ms) {
                 return Err(err);
             }
-            // Blocked by UIPI but within 5s throttle window -> suppressed Ok(())
-            return Ok(true);
+            // Throttle the elevated-window hint, never acknowledge lost input.
+            return Err(LlError::new(ErrorCode::Internal));
         }
-        Ok(false)
+        Ok(())
     }
 }
 
 impl InputInjectorPort for MockInputInjector {
     fn move_abs(&self, px: i32, py: i32, bounds: DisplayBounds) -> Result<(), LlError> {
-        if self.check_simulated_os_block()? {
-            return Ok(());
-        }
+        self.check_simulated_os_block()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.events.push(RecordedInputEvent::MoveAbs { px, py, bounds });
         Ok(())
     }
 
     fn move_rel(&self, dx: i16, dy: i16) -> Result<(), LlError> {
-        if self.check_simulated_os_block()? {
-            return Ok(());
-        }
+        self.check_simulated_os_block()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.events.push(RecordedInputEvent::MoveRel { dx, dy });
         Ok(())
     }
 
     fn mouse_button(&self, button: MouseButton, down: bool) -> Result<(), LlError> {
-        if self.check_simulated_os_block()? {
-            return Ok(());
-        }
+        self.check_simulated_os_block()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = MockState::btn_id(button);
         if down {
@@ -260,18 +263,14 @@ impl InputInjectorPort for MockInputInjector {
     }
 
     fn mouse_wheel(&self, dx: f64, dy: f64) -> Result<(), LlError> {
-        if self.check_simulated_os_block()? {
-            return Ok(());
-        }
+        self.check_simulated_os_block()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.events.push(RecordedInputEvent::MouseWheel { dx, dy });
         Ok(())
     }
 
     fn key_event(&self, code: &str, down: bool, smart_cross_os_map: bool) -> Result<(), LlError> {
-        if self.check_simulated_os_block()? {
-            return Ok(());
-        }
+        self.check_simulated_os_block()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mapped = if down {
             let mapped = map_key_code_cross_os(code, smart_cross_os_map, self.host_platform);
@@ -296,9 +295,7 @@ impl InputInjectorPort for MockInputInjector {
     }
 
     fn ime_commit(&self, text: &str) -> Result<(), LlError> {
-        if self.check_simulated_os_block()? {
-            return Ok(());
-        }
+        self.check_simulated_os_block()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.events.push(RecordedInputEvent::ImeCommit {
             text: text.to_owned(),
@@ -545,9 +542,10 @@ mod tests {
         let err = injector.move_rel(10, 0).unwrap_err();
         assert_eq!(err.code, ErrorCode::CtrlElevatedWindow);
 
-        // Within 5s: throttled -> Ok(())
+        // Within 5s: no repeat elevation hint; delivery still fails.
         injector.set_clock_ms(3_500);
-        assert!(injector.move_rel(10, 0).is_ok());
+        assert_eq!(injector.move_rel(10, 0).unwrap_err().code, ErrorCode::Internal);
+        assert!(!injector.has_any_held_input());
 
         // At +5s: emits LL_E_CTRL_ELEVATED_WINDOW again
         injector.set_clock_ms(6_000);
