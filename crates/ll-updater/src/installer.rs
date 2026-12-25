@@ -26,18 +26,27 @@ fn linked(m: &Metadata) -> bool {
     }
 }
 
+fn private_dir_builder() -> fs::DirBuilder {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new()
+    }
+}
+
 pub(super) fn prepare_channel(root: &Path, ch: UpdateChannel) -> Result<(), LlError> {
     fs::create_dir_all(root).map_err(io_error)?;
     let m = fs::symlink_metadata(root).map_err(io_error)?;
     if linked(&m) || !m.is_dir() {
         return Err(verify_error("unsafe update root"));
     }
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    let builder = private_dir_builder();
     match builder.create(
         root.canonicalize()
             .map_err(io_error)?
@@ -92,17 +101,15 @@ pub(super) fn checked_channel(root: &Path, ch: UpdateChannel) -> Result<PathBuf,
 }
 
 fn regular(m: &Metadata) -> bool {
-    if linked(m) || !m.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if m.nlink() != 1 {
-            return false;
-        }
+        !linked(m) && m.is_file() && m.nlink() == 1
     }
-    true
+    #[cfg(not(unix))]
+    {
+        !linked(m) && m.is_file()
+    }
 }
 
 pub(super) fn check_file_entry(path: &Path) -> Result<(), LlError> {
@@ -211,12 +218,7 @@ pub(super) fn stage_verified(
         .try_fill_bytes(&mut nonce)
         .map_err(|_| verify_error("cannot allocate private staging path"))?;
     let staging = dir.join(format!(".handoff-{}", hex::encode(nonce)));
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    let builder = private_dir_builder();
     builder.create(&staging).map_err(io_error)?;
     let mut result = StagedInstaller {
         path: staging.join(&asset.file_name),
