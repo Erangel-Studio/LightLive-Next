@@ -154,6 +154,15 @@ pub fn run() {
             }
 
             app.manage(runtime);
+
+            #[cfg(all(debug_assertions, feature = "pilot"))]
+            app.add_capability(
+                tauri::ipc::CapabilityBuilder::new("pilot")
+                    .window("main")
+                    .window(remote_pill::MINI_PILL_LABEL)
+                    .permission("pilot:default"),
+            )?;
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -265,7 +274,7 @@ pub fn run() {
             commands::room_approval_config,
         ]);
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "pilot"))]
     {
         builder = builder.plugin(tauri_plugin_pilot::init());
     }

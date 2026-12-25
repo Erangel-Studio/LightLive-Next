@@ -17,7 +17,6 @@
     "core:window:allow-set-size",
     "core:window:allow-center",
     "core:window:allow-set-cursor-grab",
-    "core:window:allow-set-cursor-visible",
-    "pilot:default"
+    "core:window:allow-set-cursor-visible"
   ]
 }
