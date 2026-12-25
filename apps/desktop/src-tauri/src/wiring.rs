@@ -391,10 +391,10 @@ pub struct AppRuntime {
     pub app_handle: RwLock<Option<AppHandle>>,
     pub mic_muted: Arc<AtomicBool>,
     pub peer_speaking_until_ms: Arc<Mutex<BTreeMap<PeerId, u64>>>,
-    #[cfg(target_os = "windows")]
-    pub win_mic: Mutex<Option<ll_audio::win_io::WinMicCapture>>,
-    #[cfg(target_os = "windows")]
-    pub win_speaker: Arc<Mutex<Option<ll_audio::win_io::WinSpeakerPlayback>>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub native_mic: Mutex<Option<ll_audio::NativeMicCapture>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub native_speaker: Arc<Mutex<Option<ll_audio::NativeSpeakerPlayback>>>,
     pub input: Arc<dyn InputInjectorPort>,
     pub updater: Arc<dyn UpdaterPort>,
     pub update_op: AsyncMutex<()>,
@@ -566,10 +566,10 @@ impl AppRuntime {
             app_handle: RwLock::new(None),
             mic_muted: Arc::new(AtomicBool::new(true)),
             peer_speaking_until_ms: Arc::new(Mutex::new(BTreeMap::new())),
-            #[cfg(target_os = "windows")]
-            win_mic: Mutex::new(None),
-            #[cfg(target_os = "windows")]
-            win_speaker: Arc::new(Mutex::new(None)),
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            native_mic: Mutex::new(None),
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            native_speaker: Arc::new(Mutex::new(None)),
             input: Arc::new(MockInputInjector::new(Self::current_platform())),
             updater,
             update_op: AsyncMutex::new(()),
@@ -913,263 +913,106 @@ impl AppRuntime {
         });
     }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .map(|&s| {
-            let v = f64::from(s) / 32768.0;
-            v * v
-        })
-        .sum();
-    (sum_sq / samples.len() as f64).sqrt() as f32
+    if samples.is_empty() { return 0.0; }
+    (samples.iter().map(|&s| (f32::from(s) / 32768.0).powi(2)).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
-    /// Starts real OS microphone capture & speaker playback bound to `MediaEngine`'s Opus tracks.
-    pub fn start_live_audio_io(self: &Arc<Self>) {
-        #[cfg(target_os = "windows")]
+    /// Open speaker only on room entry; mic is opened lazily after explicit unmute.
+    pub fn start_live_audio_io(self: &Arc<Self>) -> Result<(), LlError> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            let Some(engine) = self.real_media.clone() else {
-                return;
-            };
-            let (pref_in, pref_out) = self
-                .settings
-                .read()
-                .map(|s| {
-                    (
-                        s.audio.preferred_input_id.clone(),
-                        s.audio.preferred_output_id.clone(),
-                    )
-                })
-                .unwrap_or((None, None));
-
-            // 1. Open speaker playback and bind remote Opus audio callback -> speaker + peerSpeaking.
-            self.restart_live_audio_output(pref_out.as_deref());
-            let rt_for_remote = Arc::clone(self);
-            let speaker_ref = Arc::clone(&self.win_speaker);
-            let peer_speaking_ref = Arc::clone(&self.peer_speaking_until_ms);
+            let Some(engine) = self.real_media.clone() else { return Ok(()); };
+            let output = self.settings.read().ok().and_then(|s| s.audio.preferred_output_id.clone());
+            self.restart_live_audio_output(output.as_deref())?;
+            let weak = Arc::downgrade(self);
+            let generation = *self.room_generation.borrow();
             engine.set_remote_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
-                let (gain, muted) = rt_for_remote
-                    .session
-                    .read()
-                    .ok()
-                    .map(|s| {
-                        let g = s
-                            .local_voice
-                            .peer_volumes
-                            .get(peer_id)
-                            .copied()
-                            .unwrap_or(1.0);
-                        let m = s
-                            .local_voice
-                            .peer_muted
-                            .get(peer_id)
-                            .copied()
-                            .unwrap_or(false);
-                        (g, m)
-                    })
-                    .unwrap_or((1.0, false));
-                if muted || gain <= 0.001 {
-                    return;
-                }
-                let scaled: Vec<i16> = if (gain - 1.0).abs() < 0.001 {
-                    samples.to_vec()
-                } else {
-                    samples
-                        .iter()
-                        .map(|&s| {
-                            let f = (f32::from(s) / 32768.0) * gain;
-                            (ll_audio::soft_clip(f) * 32767.0).round() as i16
-                        })
-                        .collect()
-                };
-                let rms = Self::compute_pcm_i16_rms(&scaled);
-                if rms >= 0.015 {
-                    if let Ok(mut map) = peer_speaking_ref.lock() {
+                let Some(rt) = weak.upgrade() else { return; };
+                if *rt.room_generation.borrow() != generation { return; }
+                let (gain, muted) = rt.session.read().ok().map(|s| (
+                    s.local_voice.peer_volumes.get(peer_id).copied().unwrap_or(1.0),
+                    s.local_voice.peer_muted.get(peer_id).copied().unwrap_or(false)
+                )).unwrap_or((1.0,false));
+                if muted || gain <= 0.001 { return; }
+                let scaled: Vec<i16> = samples.iter().map(|&s| {
+                    (ll_audio::soft_clip((f32::from(s)/32768.0)*gain)*32767.0).round() as i16
+                }).collect();
+                if Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
+                    if let Ok(mut map) = rt.peer_speaking_until_ms.lock() {
                         map.insert(peer_id.clone(), Self::now_ms().saturating_add(300));
                     }
                 }
-                if let Ok(guard) = speaker_ref.lock() {
-                    if let Some(spk) = guard.as_ref() {
-                        spk.play_pcm(&scaled);
-                    }
+                if let Ok(guard) = rt.native_speaker.lock() {
+                    if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(peer_id, &scaled); }
                 }
             })));
-
-            // 2. Open microphone capture and bridge 10ms PCM -> WebRTC Opus + 15 Hz ll://audio_levels.
-            self.restart_live_audio_input(pref_in.as_deref());
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = self;
-        }
+        Ok(())
     }
 
-    pub fn restart_live_audio_input(self: &Arc<Self>, device_id: Option<&str>) {
-        #[cfg(target_os = "windows")]
+    pub fn restart_live_audio_input(self: &Arc<Self>, device_id: Option<&str>) -> Result<(), LlError> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            let Some(engine) = self.real_media.clone() else {
-                return;
-            };
-            if let Ok(mut guard) = self.win_mic.lock() {
-                *guard = None;
-            }
+            let Some(engine) = self.real_media.clone() else { return Ok(()); };
             let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(8);
-            let engine_for_send = Arc::clone(&engine);
-            let muted_for_send = Arc::clone(&self.mic_muted);
+            let muted = self.mic_muted.clone();
+            let generation = *self.room_generation.borrow();
+            let weak = Arc::downgrade(self);
+            let weak_send = weak.clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(pcm) = mic_rx.recv().await {
-                    if muted_for_send.load(Ordering::Acquire) {
-                        let silence = [0i16; 480];
-                        let _ = engine_for_send.push_mic_audio_frame(&silence).await;
-                    } else {
-                        let _ = engine_for_send.push_mic_audio_frame(&pcm).await;
+                    let Some(rt) = weak_send.upgrade() else { break; };
+                    if *rt.room_generation.borrow() != generation { break; }
+                    if !muted.load(Ordering::Acquire) {
+                        let _ = engine.push_mic_audio_frame(&pcm).await;
                     }
                 }
             });
-
-            let muted_for_cb = Arc::clone(&self.mic_muted);
-            let rt_for_levels = Arc::clone(self);
-            let last_emit_ms = Arc::new(AtomicU64::new(0));
-            let window_peak_bits = Arc::new(AtomicU32::new(0));
-            let smoothed_rms_bits = Arc::new(AtomicU32::new(0));
-            let self_speaking_until_ms = Arc::new(AtomicU64::new(0));
-            match ll_audio::win_io::WinMicCapture::start(
-                device_id,
-                Arc::new(move |pcm| {
-                    let _ = mic_tx.try_send(pcm.to_vec());
-                    let is_muted = muted_for_cb.load(Ordering::Acquire);
-                    if !is_muted {
-                        let frame_rms = Self::compute_pcm_i16_rms(pcm);
-                        // Keep the peak RMS across all 10ms frames inside each 66ms UI tick.
-                        let mut cur = window_peak_bits.load(Ordering::Relaxed);
-                        while frame_rms > f32::from_bits(cur) {
-                            match window_peak_bits.compare_exchange_weak(
-                                cur,
-                                frame_rms.to_bits(),
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            ) {
-                                Ok(_) => break,
-                                Err(actual) => cur = actual,
-                            }
-                        }
-                    }
-
-                    let now = Self::now_ms();
-                    let prev = last_emit_ms.load(Ordering::Relaxed);
-                    if now.saturating_sub(prev) >= 66 {
-                        last_emit_ms.store(now, Ordering::Relaxed);
-                        let peak_rms = f32::from_bits(window_peak_bits.swap(0, Ordering::Relaxed));
-                        let (display_rms, self_speaking) = if is_muted {
-                            smoothed_rms_bits.store(0, Ordering::Relaxed);
-                            self_speaking_until_ms.store(0, Ordering::Relaxed);
-                            (0.0f32, false)
-                        } else {
-                            // Fast attack + smooth decay so UI green pickup ring never flickers off.
-                            let prev_smooth = f32::from_bits(smoothed_rms_bits.load(Ordering::Relaxed));
-                            let next_smooth = if peak_rms >= prev_smooth {
-                                peak_rms
-                            } else {
-                                (prev_smooth * 0.72).max(peak_rms)
-                            };
-                            let next_smooth = if next_smooth < 0.0005 { 0.0 } else { next_smooth };
-                            smoothed_rms_bits.store(next_smooth.to_bits(), Ordering::Relaxed);
-
-                            // Threshold tuned for real desktop mics (~-48 dBFS, well above ~0.0008 noise floor).
-                            const SELF_SPEAK_THRESHOLD: f32 = 0.004;
-                            const SELF_SPEAK_HOLD_MS: u64 = 320;
-                            if peak_rms >= SELF_SPEAK_THRESHOLD {
-                                self_speaking_until_ms.store(
-                                    now.saturating_add(SELF_SPEAK_HOLD_MS),
-                                    Ordering::Relaxed,
-                                );
-                            }
-                            let speaking = now <= self_speaking_until_ms.load(Ordering::Relaxed);
-                            (next_smooth, speaking)
-                        };
-                        let peer_speaking: BTreeMap<String, bool> = rt_for_levels
-                            .peer_speaking_until_ms
-                            .lock()
-                            .ok()
-                            .map(|map| {
-                                map.iter()
-                                    .map(|(k, &until)| (k.clone(), until >= now))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        rt_for_levels.emit_custom_event(
-                            EVENT_AUDIO_LEVELS,
-                            json!({
-                                "selfRms": display_rms,
-                                "selfSpeaking": self_speaking,
-                                "peerSpeaking": peer_speaking,
-                            }),
-                        );
-                    }
-                }),
-            ) {
-                Ok(cap) => {
-                    eprintln!("[LightLive] Windows mic capture started (device={device_id:?})");
-                    if let Ok(mut guard) = self.win_mic.lock() {
-                        *guard = Some(cap);
-                    }
+            let last_emit_ms = AtomicU64::new(0);
+            let cap = ll_audio::NativeMicCapture::start(device_id, Arc::new(move |pcm| {
+                let Some(rt) = weak.upgrade() else { return; };
+                if *rt.room_generation.borrow() != generation || rt.mic_muted.load(Ordering::Acquire) { return; }
+                let _ = mic_tx.try_send(pcm.to_vec());
+                let now = Self::now_ms();
+                if now.saturating_sub(last_emit_ms.load(Ordering::Relaxed)) >= 66 {
+                    last_emit_ms.store(now, Ordering::Relaxed);
+                    let rms = Self::compute_pcm_i16_rms(pcm);
+                    let peers: BTreeMap<String, bool> = rt.peer_speaking_until_ms.lock().ok()
+                        .map(|m| m.iter().map(|(k,until)| (k.clone(), *until >= now)).collect()).unwrap_or_default();
+                    rt.emit_custom_event(EVENT_AUDIO_LEVELS, json!({"selfRms":rms,"selfSpeaking":rms>=0.004,"peerSpeaking":peers}));
                 }
-                Err(err) => {
-                    eprintln!("[LightLive] Windows mic capture failed: {err}");
-                }
-            }
+            })).map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("mic start: {e}")))?;
+            let mut slot = self.native_mic.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            *slot = Some(cap);
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (self, device_id);
-        }
+        Ok(())
     }
 
-    pub fn restart_live_audio_output(&self, device_id: Option<&str>) {
-        #[cfg(target_os = "windows")]
+    pub fn restart_live_audio_output(&self, device_id: Option<&str>) -> Result<(), LlError> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            if let Ok(mut guard) = self.win_speaker.lock() {
-                *guard = None;
-            }
-            match ll_audio::win_io::WinSpeakerPlayback::start(device_id) {
-                Ok(spk) => {
-                    eprintln!("[LightLive] Windows speaker playback started (device={device_id:?})");
-                    if let Ok(mut guard) = self.win_speaker.lock() {
-                        *guard = Some(spk);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("[LightLive] Windows speaker playback failed: {err}");
-                }
-            }
+            if self.real_media.is_none() { return Ok(()); }
+            let playback = ll_audio::NativeSpeakerPlayback::start(device_id)
+                .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("speaker start: {e}")))?;
+            *self.native_speaker.lock().map_err(|_| LlError::new(ErrorCode::Internal))? = Some(playback);
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = device_id;
-        }
+        Ok(())
+    }
+
+    pub fn stop_live_mic(&self) {
+        self.mic_muted.store(true, Ordering::Release);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Ok(mut slot) = self.native_mic.lock() { *slot = None; }
     }
 
     pub fn stop_live_audio_io(&self) {
-        if let Some(engine) = &self.real_media {
-            engine.set_remote_audio_callback(None);
-        }
-        self.mic_muted.store(true, Ordering::Release);
-        if let Ok(mut map) = self.peer_speaking_until_ms.lock() {
-            map.clear();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Ok(mut guard) = self.win_mic.lock() {
-                *guard = None;
-            }
-            if let Ok(mut guard) = self.win_speaker.lock() {
-                *guard = None;
-            }
-        }
+        self.stop_live_mic();
+        if let Some(engine) = &self.real_media { engine.set_remote_audio_callback(None); }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Ok(mut slot) = self.native_speaker.lock() { *slot = None; }
+        if let Ok(mut peers) = self.peer_speaking_until_ms.lock() { peers.clear(); }
     }
 
     /// Emits `ll://media_stats` at 1 Hz while in an active room.

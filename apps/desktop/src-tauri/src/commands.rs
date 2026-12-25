@@ -508,7 +508,7 @@ async fn join_room_locked(
                                 if let Ok(mut slot) = rt_bg.signaling.write() {
                                     *slot = Some(live_handle.clone());
                                 }
-                                rt_bg.start_live_audio_io();
+                                if let Err(err) = rt_bg.start_live_audio_io() { rt_bg.emit_custom_event("ll://signaling_error", err); }
                                 rt_bg.refresh_wake_lock();
                                 rt_bg.emit_current_snapshot();
                                 receiver = Some(rx);
@@ -526,7 +526,7 @@ async fn join_room_locked(
 
     let _ = runtime.audio.set_muted(true).await;
     runtime.mic_muted.store(true, Ordering::Release);
-    runtime.start_live_audio_io();
+    runtime.start_live_audio_io()?;
     runtime.refresh_wake_lock();
     eprintln!(
         "[LightLive] Joined room live as {} (peers={})",
@@ -722,7 +722,27 @@ pub async fn audio_set_muted(
     runtime: State<'_, Arc<AppRuntime>>,
     muted: bool,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = audio_set_muted_impl(&runtime, muted).await?;
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    if runtime.real_media.is_some() && !muted {
+        if runtime.ui_snapshot().phase != RoomPhase::Active {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        runtime.audio.set_muted(false).await?;
+        let device = runtime.settings.read().ok().and_then(|s| s.audio.preferred_input_id.clone());
+        if let Err(err) = runtime.restart_live_audio_input(device.as_deref()) {
+            let _ = runtime.audio.set_muted(true).await;
+            runtime.stop_live_mic();
+            return Err(err);
+        }
+        if let Ok(mut session) = runtime.session.write() {
+            session.local_voice.mic_perm = MicPermState::Granted;
+        }
+    }
+    if muted { runtime.stop_live_mic(); }
+    let snap = match audio_set_muted_impl(&runtime, muted).await {
+        Ok(snap) => snap,
+        Err(err) => { runtime.stop_live_mic(); let _ = runtime.audio.set_muted(true).await; return Err(err); }
+    };
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -743,13 +763,17 @@ pub async fn audio_set_devices(
 ) -> Result<(), LlError> {
     if let Some(id) = input_id {
         let opt = if id.is_empty() { None } else { Some(id) };
+        if !runtime.mic_muted.load(Ordering::Acquire) { runtime.restart_live_audio_input(opt.as_deref())?; }
         runtime.audio.set_input_device(opt.clone()).await?;
-        runtime.restart_live_audio_input(opt.as_deref());
+        let patch = PartialLocalSettings { audio: Some(PartialAudioSettings { preferred_input_id: Some(opt), ..Default::default() }), ..Default::default() };
+        settings_update_impl(&runtime, patch)?;
     }
     if let Some(id) = output_id {
         let opt = if id.is_empty() { None } else { Some(id) };
+        if runtime.ui_snapshot().phase == RoomPhase::Active { runtime.restart_live_audio_output(opt.as_deref())?; }
         runtime.audio.set_output_device(opt.clone()).await?;
-        runtime.restart_live_audio_output(opt.as_deref());
+        let patch = PartialLocalSettings { audio: Some(PartialAudioSettings { preferred_output_id: Some(opt), ..Default::default() }), ..Default::default() };
+        settings_update_impl(&runtime, patch)?;
         runtime.output_switched_count.fetch_add(1, Ordering::SeqCst);
     }
     if let Some(pid) = mac_app_pid {
