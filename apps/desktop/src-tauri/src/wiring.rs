@@ -381,6 +381,11 @@ pub struct AppRuntime {
     pub capture: Arc<dyn VideoCapturePort>,
     pub real_capture: Option<Arc<CaptureManager<NativeCaptureBackend>>>,
     pub share_audio_pid: Mutex<Option<u32>>,
+    pub selected_share_audio_pid: Mutex<Option<u32>>,
+    pub share_audio_generation: AtomicU64,
+    pub share_pcm_sender: Mutex<Option<mpsc::Sender<(u64,u64,Vec<i16>)>>>,
+    pub mic_generation: AtomicU64,
+
 
     pub media: Arc<dyn MediaEnginePort>,
     pub real_media: Option<Arc<MediaEngine>>,
@@ -564,6 +569,11 @@ impl AppRuntime {
             capture,
             real_capture: None,
             share_audio_pid: Mutex::new(None),
+            selected_share_audio_pid: Mutex::new(None),
+            share_audio_generation: AtomicU64::new(0),
+            share_pcm_sender: Mutex::new(None),
+            mic_generation: AtomicU64::new(0),
+
             media,
             real_media: None,
             outbound_signal_rx: None,
@@ -1016,6 +1026,7 @@ impl AppRuntime {
     }
 
     pub fn cut_local_sender(&self) {
+        self.share_audio_generation.fetch_add(1,Ordering::SeqCst);
         if let Some(engine)=&self.real_media {
             engine.set_local_share_allowed(false);
             engine.set_share_audio_active(false);
@@ -1044,22 +1055,33 @@ impl AppRuntime {
 
     }
 
+    pub fn prepare_share_audio_pcm(&self) -> Result<(),LlError> {
+        if let Some(pipeline)=&self.native_audio {
+            let tx=self.share_pcm_sender.lock().map_err(|_|LlError::new(ErrorCode::Internal))?.clone()
+                .ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
+            let room=*self.room_generation.borrow();
+            let audio=self.share_audio_generation.load(Ordering::Acquire);
+            #[cfg(any(target_os="macos",target_os="windows"))]
+            pipeline.backend().set_share_pcm_callback(Some(Arc::new(move |pcm| {let _=tx.try_send((room,audio,pcm.to_vec()));})));
+        }
+        Ok(())
+    }
+
+    pub fn clear_playout_for_peer(&self,peer:&str) {
+        #[cfg(any(target_os="macos",target_os="windows"))]
+        if let Ok(guard)=self.native_speaker.lock() {if let Some(spk)=guard.as_ref(){spk.clear_peer(peer);}}
+    }
+
     pub fn bind_share_audio(self: &Arc<Self>) {
         if let (Some(pipeline), Some(engine)) = (&self.native_audio, &self.real_media) {
             let weak = Arc::downgrade(self);
-            let (tx, mut rx) = mpsc::channel::<(u64,Vec<i16>)>(8);
-            let callback_rt = weak.clone();
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            pipeline.backend().set_share_pcm_callback(Some(Arc::new(move |pcm| {
-                if let Some(rt) = callback_rt.upgrade() {
-                    let _ = tx.try_send((*rt.room_generation.borrow(),pcm.to_vec()));
-                }
-            })));
+            let (tx, mut rx) = mpsc::channel::<(u64,u64,Vec<i16>)>(8);
+            if let Ok(mut slot)=self.share_pcm_sender.lock(){*slot=Some(tx);}
             let media = engine.clone();
             tauri::async_runtime::spawn(async move {
-                while let Some((generation,pcm)) = rx.recv().await {
+                while let Some((generation,audio_generation,pcm)) = rx.recv().await {
                     let Some(rt) = weak.upgrade() else { break; };
-                    if *rt.room_generation.borrow() != generation { continue; }
+                    if *rt.room_generation.borrow()!=generation || rt.share_audio_generation.load(Ordering::Acquire)!=audio_generation {continue;}
                     let snapshot = rt.ui_snapshot();
                     if snapshot.phase != RoomPhase::Active { continue; }
                     let gain = snapshot.local_voice.send_share_gain;
@@ -1074,16 +1096,31 @@ impl AppRuntime {
                     ll_audio::AudioBackendEvent::ShareSourceLost { error, .. } => {
                         if let Some(media) = &rt.real_media { media.set_share_audio_active(false); }
                         rt.emit_custom_event("ll://signaling_error", error);
-                        // Stop screen share as well rather than keep reporting an invalid audio source.
                         let snapshot=rt.ui_snapshot();
                         if snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id) {
-                            let generation = *rt.room_generation.borrow();
+                            let generation=*rt.room_generation.borrow();
                             tauri::async_runtime::spawn(async move {
-                                let _op = rt.room_op.lock().await;
-                                if *rt.room_generation.borrow() == generation {
-                                    let epoch = rt.ui_snapshot().coord.map(|c| c.share.share_epoch).unwrap_or(0);
+                                let _op=rt.room_op.lock().await;
+                                if *rt.room_generation.borrow()!=generation{return;}
+                                let snap=rt.ui_snapshot();
+                                let Some(coord)=snap.coord.as_ref().filter(|c|c.share.sharer_peer_id==snap.self_peer_id && c.share.has_audio) else{return;};
+                                let Some(source)=rt.real_capture.as_ref().and_then(|capture|capture.active_source()) else{return;};
+                                rt.cut_local_sender();
+                                let _=rt.audio.stop_share_audio().await;
+                                let sent=rt.send_signaling_checked("share_source_change",json!({
+                                    "sourceKind":source.kind,"sourceDisplayId":if source.kind==ShareSourceKind::Display {Some(source.id.clone())}else{None},
+                                    "displayWidth":coord.share.display_width,"displayHeight":coord.share.display_height,"hasAudio":false
+                                })).is_ok();
+                                let accepted=sent && crate::commands::wait_for_share_ack(&rt,generation,coord.share.share_epoch.saturating_add(1),
+                                    coord.state_epoch,source.kind,&source.id,coord.share.display_width,coord.share.display_height,false).await;
+                                if accepted {
+                                    if let Some(media)=&rt.real_media{media.set_local_share_allowed(true);}
+                                    if let Ok(mut pid)=rt.share_audio_pid.lock(){*pid=None;}
+                                    rt.emit_current_snapshot();
+                                } else {
                                     rt.stop_local_share().await;
-                                    let _ = rt.send_signaling_checked("share_stop",json!({"shareEpoch":epoch,"reason":"source_closed"}));
+                                    let epoch=rt.ui_snapshot().coord.map(|c|c.share.share_epoch).unwrap_or(coord.share.share_epoch);
+                                    let _=rt.send_signaling_checked("share_stop",json!({"shareEpoch":epoch,"reason":"source_closed"}));
                                 }
                             });
                         }
@@ -1313,12 +1350,13 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
             let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(8);
             let muted = self.mic_muted.clone();
             let generation = *self.room_generation.borrow();
+            let mic_generation=self.mic_generation.load(Ordering::Acquire).wrapping_add(1);
             let weak = Arc::downgrade(self);
             let weak_send = weak.clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(pcm) = mic_rx.recv().await {
                     let Some(rt) = weak_send.upgrade() else { break; };
-                    if *rt.room_generation.borrow() != generation { break; }
+                    if *rt.room_generation.borrow()!=generation || rt.mic_generation.load(Ordering::Acquire)!=mic_generation {break;}
                     if !muted.load(Ordering::Acquire) {
                         let _ = engine.push_mic_audio_frame(&pcm).await;
                     }
@@ -1327,7 +1365,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
             let last_emit_ms = AtomicU64::new(0);
             let cap = ll_audio::NativeMicCapture::start(device_id, Arc::new(move |pcm| {
                 let Some(rt) = weak.upgrade() else { return; };
-                if *rt.room_generation.borrow() != generation || rt.mic_muted.load(Ordering::Acquire) { return; }
+                if *rt.room_generation.borrow()!=generation || rt.mic_generation.load(Ordering::Acquire)!=mic_generation || rt.mic_muted.load(Ordering::Acquire){return;}
                 let _ = mic_tx.try_send(pcm.to_vec());
                 let now = Self::now_ms();
                 if now.saturating_sub(last_emit_ms.load(Ordering::Relaxed)) >= 66 {
@@ -1339,6 +1377,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 }
             })).map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("mic start: {e}")))?;
             let mut slot = self.native_mic.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            self.mic_generation.store(mic_generation,Ordering::Release);
             *slot = Some(cap);
         }
         Ok(())
@@ -1349,13 +1388,14 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
         {
             if self.real_media.is_none() { return Ok(()); }
             let playback = ll_audio::NativeSpeakerPlayback::start(device_id)
-                .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("speaker start: {e}")))?;
+                .map_err(|e| LlError::with_detail(ErrorCode::AudioOutSwitchFail, format!("speaker start: {e}")))?;
             *self.native_speaker.lock().map_err(|_| LlError::new(ErrorCode::Internal))? = Some(playback);
         }
         Ok(())
     }
 
     pub fn stop_live_mic(&self) {
+        self.mic_generation.fetch_add(1,Ordering::SeqCst);
         self.mic_muted.store(true, Ordering::Release);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Ok(mut slot) = self.native_mic.lock() { *slot = None; }

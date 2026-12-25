@@ -472,6 +472,9 @@ async fn join_room_locked(
                 SignalingEvent::StateSync { snapshot, reason } => {
                     let snapshot = *snapshot;
                     let previous = rt_bg.ui_snapshot();
+                    if let Some(old)=previous.coord.as_ref().and_then(|c|c.share.sharer_peer_id.as_ref()) {
+                        if snapshot.share.sharer_peer_id.as_ref()!=Some(old){rt_bg.clear_playout_for_peer(&format!("screen:{old}"));}
+                    }
                     if previous.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active
                         && c.share.sharer_peer_id == previous.self_peer_id)
                         && (snapshot.share.status != ShareCoordStatus::Active || snapshot.share.sharer_peer_id != previous.self_peer_id) {
@@ -797,6 +800,7 @@ pub async fn audio_set_devices(
     output_id: Option<String>,
     mac_app_pid: Option<u32>,
 ) -> Result<(), LlError> {
+    let _operation=runtime.room_op.try_lock().map_err(|_|LlError::new(ErrorCode::InvalidState))?;
     if let Some(id) = input_id {
         let opt = if id.is_empty() { None } else { Some(id) };
         if !runtime.mic_muted.load(Ordering::Acquire) { runtime.restart_live_audio_input(opt.as_deref())?; }
@@ -812,8 +816,10 @@ pub async fn audio_set_devices(
         settings_update_impl(&runtime, patch)?;
         runtime.output_switched_count.fetch_add(1, Ordering::SeqCst);
     }
-    if let Some(pid) = mac_app_pid {
-        runtime.audio.start_share_audio(Some(pid)).await?;
+    if let Some(pid)=mac_app_pid {
+        // Device preference never authorizes capture. The share picker supplies explicit source selection.
+        if !runtime.audio.list_devices().await?.mac_apps.iter().any(|app|app.pid==pid) {return Err(LlError::new(ErrorCode::InvalidState));}
+        *runtime.selected_share_audio_pid.lock().map_err(|_|LlError::new(ErrorCode::Internal))?=Some(pid);
     }
     Ok(())
 }
@@ -829,11 +835,13 @@ pub async fn audio_set_gains_impl(
         for (peer_id, &gain) in vols {
             let clamped = gain.clamp(0.0, 2.0);
             runtime.audio.set_peer_volume(peer_id, clamped).await?;
+            if clamped<=0.001 {runtime.clear_playout_for_peer(peer_id);}
         }
     }
     if let Some(mutes) = &peer_muted {
         for (peer_id, &muted) in mutes {
             runtime.audio.set_peer_muted(peer_id, muted).await?;
+            if muted {runtime.clear_playout_for_peer(peer_id);}
         }
     }
     if let Some(g) = send_share_gain {
@@ -1168,7 +1176,7 @@ pub async fn share_list_sources(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn wait_for_share_ack(runtime:&AppRuntime, generation:u64, min_epoch:u32, prev_state_epoch:u32, kind:ShareSourceKind, source_id:&str, width:u32, height:u32, with_audio:bool) -> bool {
+pub async fn wait_for_share_ack(runtime:&AppRuntime, generation:u64, min_epoch:u32, prev_state_epoch:u32, kind:ShareSourceKind, source_id:&str, width:u32, height:u32, with_audio:bool) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let snap=runtime.ui_snapshot();
@@ -1188,11 +1196,15 @@ async fn wait_for_share_ack(runtime:&AppRuntime, generation:u64, min_epoch:u32, 
 
 async fn configure_share_pipeline(runtime: &AppRuntime, kind: ShareSourceKind, id: &str, preset: QualityPresetId, with_audio: bool, pid: Option<u32>) -> Result<(u32,u32), LlError> {
     runtime.cut_local_sender();
+    runtime.audio.stop_share_audio().await?;
     let source = runtime.capture.start_capture(kind, id, preset).await?;
     let (w,h) = ll_capture::fit_dimensions_to_preset(source.bounds.width.max(2) as u32, source.bounds.height.max(2) as u32, preset);
     if let Some(engine) = &runtime.real_media { engine.start_screen_video(w,h,preset).await?; engine.set_share_audio_active(with_audio); }
     runtime.media.set_share_preset(preset).await?;
-    if with_audio { runtime.audio.start_share_audio(pid).await?; } else { runtime.audio.stop_share_audio().await?; }
+    if with_audio {
+        runtime.prepare_share_audio_pcm()?;
+        runtime.audio.start_share_audio(pid).await?;
+    } else {runtime.audio.stop_share_audio().await?;}
     Ok((w,h))
 }
 
