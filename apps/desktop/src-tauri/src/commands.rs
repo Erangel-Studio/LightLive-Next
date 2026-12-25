@@ -1152,6 +1152,15 @@ pub async fn share_list_sources(
     runtime.capture.list_sources().await
 }
 
+async fn configure_share_pipeline(runtime: &AppRuntime, kind: ShareSourceKind, id: &str, preset: QualityPresetId, with_audio: bool, pid: Option<u32>) -> Result<(u32,u32), LlError> {
+    let source = runtime.capture.start_capture(kind, id, preset).await?;
+    let (w,h) = ll_capture::fit_dimensions_to_preset(source.bounds.width.max(2) as u32, source.bounds.height.max(2) as u32, preset);
+    if let Some(engine) = &runtime.real_media { engine.start_screen_video(w,h,preset).await?; }
+    runtime.media.set_share_preset(preset).await?;
+    if with_audio { runtime.audio.start_share_audio(pid).await?; } else { runtime.audio.stop_share_audio().await?; }
+    Ok((w,h))
+}
+
 pub async fn share_start_impl(
     runtime: &AppRuntime,
     preset_id: QualityPresetId,
@@ -1180,6 +1189,7 @@ pub async fn share_start_impl(
         Ok(value) => value,
         Err(err) => { runtime.stop_local_share().await; return Err(err); }
     };
+    if let Ok(mut slot) = runtime.share_audio_pid.lock() { *slot = mac_app_pid; }
     let hide_mirror = source_kind == ShareSourceKind::Display
         && runtime.capture.is_self_window_on_display(&source_id);
 
@@ -1279,7 +1289,42 @@ pub async fn share_switch_source_impl(
     with_audio: bool,
     mac_app_pid: Option<u32>,
 ) -> Result<AppUiSnapshot, LlError> {
-    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState,"换源尚未通过原子回滚验收，请停止共享后重新选择")); }
+    if runtime.real_media.is_some() {
+        let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+        let snap = runtime.ui_snapshot();
+        let coord = snap.coord.as_ref().filter(|c| c.share.status == ShareCoordStatus::Active
+            && c.share.sharer_peer_id == snap.self_peer_id).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        if snap.phase != RoomPhase::Active || !runtime.has_live_signaling() { return Err(LlError::new(ErrorCode::InvalidState)); }
+        let old_source = runtime.real_capture.as_ref().and_then(|m| m.active_source()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let old_pid = *runtime.share_audio_pid.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let preset = coord.share.preset_id;
+        // Revoke any held inputs before moving to another source.
+        let releases = runtime.session.write().map(|mut sess| sess.guard.revoke(RevokeReason::SourceChanged).1).unwrap_or_default();
+        let _ = ll_input::execute_releases(runtime.input.as_ref(), &releases);
+        let new_source = configure_share_pipeline(runtime, source_kind, &source_id, preset, with_audio, mac_app_pid).await;
+        let result = match new_source {
+            Ok((w,h)) => {
+                runtime.send_signaling_checked("share_source_change",json!({
+                    "sourceKind":source_kind,"sourceDisplayId":if source_kind==ShareSourceKind::Display { Some(source_id.clone()) } else {None},
+                    "displayWidth":w,"displayHeight":h,"hasAudio":with_audio
+                }))
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            // Restore prior source and media configuration; if rollback fails, terminate rather than misrepresent sharing.
+            if configure_share_pipeline(runtime, old_source.kind, &old_source.id, preset, coord.share.has_audio, old_pid).await.is_err() {
+                runtime.stop_local_share().await;
+                let _ = runtime.send_signaling_checked("share_stop", json!({"shareEpoch":coord.share.share_epoch,"reason":"user"}));
+            }
+            return Err(err);
+        }
+        if let Ok(mut slot) = runtime.share_audio_pid.lock() { *slot = mac_app_pid; }
+        if let Ok(mut sess) = runtime.session.write() { sess.local_share.hide_local_mirror =
+            source_kind==ShareSourceKind::Display && runtime.capture.is_self_window_on_display(&source_id);
+        }
+        return Ok(runtime.ui_snapshot());
+    }
     let preset = {
         let mut sess = runtime
             .session
@@ -1436,12 +1481,11 @@ pub async fn share_swap_request(
     runtime: State<'_, Arc<AppRuntime>>,
     target_share_epoch: ShareEpoch,
 ) -> Result<AppUiSnapshot, LlError> {
-    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     if runtime.has_live_signaling() {
-        runtime.send_signaling(
+        runtime.send_signaling_checked(
             "share_swap_req",
             json!({ "targetShareEpoch": target_share_epoch }),
-        );
+        )?;
         return Ok(runtime.ui_snapshot());
     }
     let snap = {
@@ -1481,12 +1525,11 @@ pub async fn share_swap_decide(
     swap_id: String,
     decision: String,
 ) -> Result<AppUiSnapshot, LlError> {
-    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     if runtime.has_live_signaling() {
-        runtime.send_signaling(
+        runtime.send_signaling_checked(
             "share_swap_decide",
             json!({ "swapId": swap_id, "decision": decision }),
-        );
+        )?;
         return Ok(runtime.ui_snapshot());
     }
     let snap = {
@@ -1535,7 +1578,6 @@ pub async fn share_swap_commit(
     with_audio: bool,
     mac_app_pid: Option<u32>,
 ) -> Result<AppUiSnapshot, LlError> {
-    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     {
         let sess = runtime
             .session
@@ -1545,46 +1587,53 @@ pub async fn share_swap_commit(
             .coord
             .as_ref()
             .and_then(|c| c.share.pending_swap.as_ref())
-            .is_some_and(|p| p.swap_id == swap_id && p.approved);
+            .is_some_and(|p| p.swap_id == swap_id && p.approved && Some(&p.requester_peer_id) == sess.self_peer_id.as_ref() && p.expires_at_ms > AppRuntime::now_ms());
         if !approved {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
     }
-    if runtime.has_live_signaling() {
-        let src = runtime
-            .capture
-            .start_capture(source_kind, &source_id, preset_id)
-            .await?;
-        let raw_w = src.bounds.width.max(2) as u32;
-        let raw_h = src.bounds.height.max(2) as u32;
-        let (width, height) = ll_capture::fit_dimensions_to_preset(raw_w, raw_h, preset_id);
-        if let Some(engine) = &runtime.real_media {
-            let _ = engine.start_screen_video(width, height, preset_id).await;
+    if runtime.real_media.is_some() {
+        let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+        if !runtime.has_live_signaling() || runtime.ui_snapshot().phase != RoomPhase::Active { return Err(LlError::new(ErrorCode::InvalidState)); }
+        let prepared = configure_share_pipeline(&runtime, source_kind, &source_id, preset_id, with_audio, mac_app_pid).await;
+        let result = match prepared {
+            Ok((width,height)) => runtime.send_signaling_checked("share_swap_commit",json!({
+                "swapId":swap_id,"presetId":preset_id,"sourceKind":source_kind,
+                "sourceDisplayId":if source_kind==ShareSourceKind::Display {Some(source_id.clone())} else {None},
+                "displayWidth":width,"displayHeight":height,"hasAudio":with_audio
+            })),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            runtime.stop_local_share().await;
+            let _ = runtime.send_signaling_checked("share_swap_cancel",json!({"swapId":swap_id}));
+            return Err(err);
         }
-        runtime.media.set_share_preset(preset_id).await?;
-        if with_audio {
-            runtime.audio.start_share_audio(mac_app_pid).await?;
+        let generation = *runtime.room_generation.borrow();
+        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snap = runtime.ui_snapshot();
+                if snap.phase != RoomPhase::Active || *runtime.room_generation.borrow() != generation { return false; }
+                if let Some(coord) = &snap.coord {
+                    if coord.share.sharer_peer_id == snap.self_peer_id && coord.share.status == ShareCoordStatus::Active { return true; }
+                    if coord.share.pending_swap.is_none() { return false; }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap_or(false);
+        if !committed {
+            runtime.stop_local_share().await;
+            let _ = runtime.send_signaling_checked("share_swap_cancel",json!({"swapId":swap_id}));
+            return Err(LlError::new(ErrorCode::ShareStartTimeout));
         }
-        let hide_mirror = source_kind == ShareSourceKind::Display
-            && runtime.capture.is_self_window_on_display(&source_id);
+        if let Ok(mut slot) = runtime.share_audio_pid.lock() { *slot = mac_app_pid; }
         if let Ok(mut sess) = runtime.session.write() {
-            sess.local_share.hide_local_mirror = hide_mirror;
+            sess.local_share.hide_local_mirror = source_kind == ShareSourceKind::Display && runtime.capture.is_self_window_on_display(&source_id);
         }
-        runtime.send_signaling(
-            "share_swap_commit",
-            json!({
-                "swapId": swap_id,
-                "presetId": preset_id,
-                "sourceKind": source_kind,
-                "sourceDisplayId": if source_kind == ShareSourceKind::Display { Some(source_id) } else { None },
-                "displayWidth": width,
-                "displayHeight": height,
-                "hasAudio": with_audio,
-            }),
-        );
         runtime.refresh_wake_lock();
         return Ok(runtime.ui_snapshot());
     }
+
     let snap =
         share_start_impl(&runtime, preset_id, source_kind, source_id, with_audio, mac_app_pid)
             .await?;
@@ -1599,7 +1648,7 @@ pub async fn share_swap_cancel(
     swap_id: String,
 ) -> Result<AppUiSnapshot, LlError> {
     if runtime.has_live_signaling() {
-        runtime.send_signaling("share_swap_cancel", json!({ "swapId": swap_id }));
+        runtime.send_signaling_checked("share_swap_cancel", json!({ "swapId": swap_id }))?;
         return Ok(runtime.ui_snapshot());
     }
     let snap = {

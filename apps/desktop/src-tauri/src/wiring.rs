@@ -379,6 +379,8 @@ pub struct AppRuntime {
     pub audio: Arc<dyn AudioPipelinePort>,
     pub capture: Arc<dyn VideoCapturePort>,
     pub real_capture: Option<Arc<CaptureManager<NativeCaptureBackend>>>,
+    pub share_audio_pid: Mutex<Option<u32>>,
+
     pub media: Arc<dyn MediaEnginePort>,
     pub real_media: Option<Arc<MediaEngine>>,
     pub outbound_signal_rx: Option<SharedOutboundSignalRx>,
@@ -554,6 +556,7 @@ impl AppRuntime {
             audio,
             capture,
             real_capture: None,
+            share_audio_pid: Mutex::new(None),
             media,
             real_media: None,
             outbound_signal_rx: None,
@@ -741,6 +744,7 @@ impl AppRuntime {
     }
 
     pub async fn stop_local_share(&self) {
+        if let Ok(mut slot) = self.share_audio_pid.lock() { *slot = None; }
         let _ = self.capture.stop_capture().await;
         let _ = self.audio.stop_share_audio().await;
         if let Some(engine) = &self.real_media { let _ = engine.stop_screen_video().await; }
