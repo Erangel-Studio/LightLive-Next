@@ -110,6 +110,7 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    #[allow(unused_mut)]
     let mut builder = builder.plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
@@ -195,9 +196,7 @@ pub fn run() {
                     app.try_state::<Arc<AppRuntime>>(),
                 ) {
                     remote_pill::handle_mini_pill_window_event(&wv, event, |bounds| {
-                        if let Ok(mut sess) = runtime.session.write() {
-                            sess.guard.update_pill_rect(bounds);
-                        }
+                        runtime.on_control_pill_rect(bounds);
                     });
                 }
                 return;

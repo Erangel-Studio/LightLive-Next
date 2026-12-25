@@ -401,6 +401,7 @@ pub struct AppRuntime {
     pub input: Arc<dyn InputInjectorPort>,
     pub power_monitor: Mutex<Option<ll_input::SessionPowerMonitor>>,
     pub pending_local_grant: Mutex<Option<crate::remote_safety::LocalGrantConsent>>,
+    pub grant_generation: AtomicU64,
     pub pill_ready: AtomicBool,
 
     pub updater: Arc<dyn UpdaterPort>,
@@ -582,6 +583,7 @@ impl AppRuntime {
             input: Arc::new(MockInputInjector::new(Self::current_platform())),
             power_monitor: Mutex::new(None),
             pending_local_grant: Mutex::new(None),
+            grant_generation: AtomicU64::new(0),
             pill_ready: AtomicBool::new(false),
             updater,
             update_op: AsyncMutex::new(()),
@@ -787,11 +789,13 @@ impl AppRuntime {
     }
 
     pub fn clear_local_grant(&self) {
+        self.grant_generation.fetch_add(1,Ordering::SeqCst);
         if let Ok(mut pending) = self.pending_local_grant.lock() { *pending = None; }
         self.hide_control_pill();
     }
 
     pub async fn prepare_control_grant(&self, controller: PeerId, scope: ll_proto::ControlScopeMask, display_id:&str, share_epoch:u32, expected_epoch: u32) -> Result<(),LlError> {
+        let generation = self.grant_generation.load(Ordering::Acquire);
         if scope != ll_proto::SCOPE_KM { return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation)); }
         if !self.can_host_control() { return Err(LlError::new(ErrorCode::CtrlHotkeyConflict)); }
         let source = self.capture.list_sources().await?.into_iter().find(|source| source.id==display_id && source.kind==ShareSourceKind::Display)
@@ -802,16 +806,58 @@ impl AppRuntime {
             .map_err(|e| LlError::with_detail(ErrorCode::CtrlHotkeyConflict,e.to_string()))?
             .ok_or_else(|| LlError::new(ErrorCode::CtrlHotkeyConflict))?;
         {
+            let mut pending = self.pending_local_grant.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            if self.grant_generation.load(Ordering::Acquire)!=generation {
+                drop(pending);
+                self.hide_control_pill();
+                return Err(LlError::new(ErrorCode::InvalidState));
+            }
             let mut session = self.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            let host=session.self_peer_id.clone().ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
             session.guard.update_pill_rect(Some(rect));
             session.local_control.mini_pill_visible = true;
+            *pending = Some(crate::remote_safety::LocalGrantConsent {
+                host_peer_id:host,controller_peer_id:controller,granted_scope:scope,locked_display:source.bounds,
+                source_display_id:display_id.to_owned(),share_epoch,expected_epoch,
+            });
         }
-        *self.pending_local_grant.lock().map_err(|_| LlError::new(ErrorCode::Internal))? = Some(crate::remote_safety::LocalGrantConsent {
-            host_peer_id:self.ui_snapshot().self_peer_id.ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
-            controller_peer_id:controller, granted_scope:scope, locked_display:source.bounds,
-            source_display_id:display_id.to_owned(),share_epoch,expected_epoch,
-        });
+
         Ok(())
+    }
+
+    pub fn has_pending_local_grant(&self, expected_epoch:u32) -> bool {
+        self.pending_local_grant.lock().map(|p|p.as_ref().is_some_and(|p|p.expected_epoch==expected_epoch)).unwrap_or(false)
+    }
+
+    pub fn on_control_pill_rect(&self, rect: Option<DisplayBounds>) {
+        let pending_display=self.pending_local_grant.lock().ok().and_then(|p|p.as_ref().map(|p|p.locked_display));
+        let mut revoked=false;
+        let mut epoch=0;
+        {
+            if let Ok(mut session)=self.session.write() {
+                let display=session.guard.locked_display.or(pending_display);
+                let valid=display.zip(rect).is_some_and(|(outer,inner)| {
+                    inner.coord_space==outer.coord_space && inner.width>0 && inner.height>0
+                    && inner.x.checked_add(inner.width-1).zip(inner.y.checked_add(inner.height-1))
+                        .is_some_and(|(x,y)|outer.contains(inner.x,inner.y)&&outer.contains(x,y))
+                });
+                if let Some(_)=display {
+                    if !valid {
+                        session.guard.update_pill_rect(None);
+                        session.local_control.mini_pill_visible=false;
+                        if session.guard.status!=ll_room::GuardStatus::Idle {
+                            epoch=session.coord.as_ref().map(|c|c.control.control_epoch).unwrap_or(0);
+                            let _=crate::remote_safety::revoke_locked(&mut session,self.input.as_ref(),ll_room::RevokeReason::EmergencyHotkey);
+                            revoked=true;
+                        }
+                    } else { session.guard.update_pill_rect(rect); }
+                }
+            }
+        }
+        if pending_display.is_some() && rect.is_none() || revoked {
+            self.clear_local_grant();
+            if revoked { self.notify_remote_revoked(epoch,"pill_invalid"); }
+        }
     }
 
     /// Apply only an exact locally approved grant, and withdraw native rights on every incompatible coordinator transition.
@@ -852,10 +898,12 @@ impl AppRuntime {
     }
 
     pub fn emergency_remote_stop(&self) {
+        self.grant_generation.fetch_add(1,Ordering::SeqCst);
+        let pending = self.pending_local_grant.lock().ok().and_then(|mut slot|slot.take()).is_some();
         let snapshot = self.ui_snapshot();
         let host = snapshot.coord.as_ref().is_some_and(|c| c.control.host_peer_id.is_some() && c.control.host_peer_id == snapshot.self_peer_id);
         let guard_active = self.session.read().map(|s| s.guard.status != ll_room::GuardStatus::Idle).unwrap_or(false);
-        if !host && !guard_active { return; }
+        if !host && !guard_active { if pending { self.hide_control_pill(); } return; }
         let epoch = snapshot.coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
         if let Err(err) = crate::remote_safety::emergency_stop(&self.session, self.input.as_ref()) {
             self.emit_custom_event("ll://signaling_error", err);
@@ -880,7 +928,7 @@ impl AppRuntime {
             let snap = rt.ui_snapshot();
             if let Some(coord) = snap.coord.filter(|c| c.share.status == ShareCoordStatus::Active && c.share.sharer_peer_id == snap.self_peer_id) {
                 if let Some(engine) = &rt.real_media {
-                    engine.set_share_owner(coord.share.share_epoch,None);
+                    engine.set_local_share_allowed(false);
                     engine.set_share_audio_active(false);
                 }
                 let generation = *rt.room_generation.borrow();
@@ -932,8 +980,16 @@ impl AppRuntime {
         });
     }
 
+    pub fn cut_local_sender(&self) {
+        if let Some(engine)=&self.real_media {
+            engine.set_local_share_allowed(false);
+            engine.set_share_audio_active(false);
+        }
+    }
+
     pub async fn stop_local_share(&self) {
-        self.clear_local_grant();
+        self.cut_local_sender();
+        self.grant_generation.fetch_add(1,Ordering::SeqCst);
         {
             let result = self.session.write().map(|mut sess| {
                 sess.local_share.hide_local_mirror = false;
@@ -944,6 +1000,7 @@ impl AppRuntime {
             if let Ok(Err(err)) = result { self.emit_custom_event("ll://signaling_error",err); }
         }
 
+        self.clear_local_grant();
         if let Some(engine) = &self.real_media { engine.set_share_audio_active(false); }
         if let Ok(mut slot) = self.share_audio_pid.lock() { *slot = None; }
         let _ = self.capture.stop_capture().await;
@@ -1420,6 +1477,9 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     /// disconnects media & signaling, wipes chat & keys, rotates nonce, and releases wake lock.
     pub async fn shutdown_all(&self) {
         self.invalidate_room_operation();
+        self.cut_local_sender();
+        self.stop_live_mic();
+        self.emergency_remote_stop();
         let _operation = self.room_op.lock().await;
         self.shutdown_room_locked().await;
     }

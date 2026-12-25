@@ -1166,6 +1166,7 @@ pub async fn share_list_sources(
 }
 
 async fn configure_share_pipeline(runtime: &AppRuntime, kind: ShareSourceKind, id: &str, preset: QualityPresetId, with_audio: bool, pid: Option<u32>) -> Result<(u32,u32), LlError> {
+    runtime.cut_local_sender();
     let source = runtime.capture.start_capture(kind, id, preset).await?;
     let (w,h) = ll_capture::fit_dimensions_to_preset(source.bounds.width.max(2) as u32, source.bounds.height.max(2) as u32, preset);
     if let Some(engine) = &runtime.real_media { engine.start_screen_video(w,h,preset).await?; engine.set_share_audio_active(with_audio); }
@@ -1227,6 +1228,7 @@ pub async fn share_start_impl(
             runtime.stop_local_share().await;
             return Err(LlError::new(ErrorCode::ShareStartTimeout));
         }
+        if let Some(engine)=&runtime.real_media {engine.set_local_share_allowed(true);}
     }
 
     let snap = {
@@ -1632,6 +1634,7 @@ pub async fn share_swap_commit(
             let _ = runtime.send_signaling_checked("share_swap_cancel",json!({"swapId":swap_id}));
             return Err(LlError::new(ErrorCode::ShareStartTimeout));
         }
+        if let Some(engine)=&runtime.real_media {engine.set_local_share_allowed(true);}
         if let Ok(mut slot) = runtime.share_audio_pid.lock() { *slot = mac_app_pid; }
         if let Ok(mut sess) = runtime.session.write() {
             sess.local_share.hide_local_mirror = source_kind == ShareSourceKind::Display && runtime.capture.is_self_window_on_display(&source_id);
@@ -1897,6 +1900,10 @@ pub async fn ctrl_decide(
                 Err(err) => { runtime.stop_local_share().await; return Err(err); }
             }
         }
+        if decision=="approve" && !runtime.has_pending_local_grant(expected_epoch) {
+            if new_share { runtime.stop_local_share().await; }
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         if let Err(err)=runtime.send_signaling_checked("ctrl_decide",payload) {
             runtime.clear_local_grant(); if new_share {runtime.stop_local_share().await;} return Err(err);
         }
@@ -1917,6 +1924,7 @@ pub async fn ctrl_decide(
             runtime.clear_local_grant(); if new_share { runtime.stop_local_share().await; }
             return Err(LlError::new(ErrorCode::CtrlRequestTimeout));
         }
+        if new_share { if let Some(engine)=&runtime.real_media {engine.set_local_share_allowed(true);} }
         return Ok(runtime.ui_snapshot());
     }
     let snap = {
@@ -1994,6 +2002,7 @@ pub async fn ctrl_grant_direct(
         }
         let expected_epoch=coord.control.control_epoch.saturating_add(1);
         runtime.prepare_control_grant(controller_peer_id.clone(),granted_scope,&display,coord.share.share_epoch,expected_epoch).await?;
+        if !runtime.has_pending_local_grant(expected_epoch) {return Err(LlError::new(ErrorCode::InvalidState));}
         if let Err(err)=runtime.send_signaling_checked("ctrl_grant_direct",json!({"controllerPeerId":controller_peer_id,"grantedScope":granted_scope})) { runtime.clear_local_grant();return Err(err); }
         if tokio::time::timeout(std::time::Duration::from_secs(5),async {
             loop {
@@ -2264,6 +2273,7 @@ pub async fn ctrl_resume(
         let controller=c.control.controller_peer_id.clone().ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
         let expected=c.control.control_epoch.saturating_add(1);
         runtime.prepare_control_grant(controller,c.control.granted_scope,display,c.share.share_epoch,expected).await?;
+        if !runtime.has_pending_local_grant(expected) {return Err(LlError::new(ErrorCode::InvalidState));}
         if let Err(err)=runtime.send_signaling_checked("ctrl_resume",json!({"controlEpoch":c.control.control_epoch})) {runtime.clear_local_grant();return Err(err);}
         if tokio::time::timeout(std::time::Duration::from_secs(5),async {
             loop {
