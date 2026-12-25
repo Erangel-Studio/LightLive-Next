@@ -94,11 +94,17 @@ pub async fn perm_check_all_impl(runtime: &AppRuntime) -> PermissionsStatus {
         .await
         .map(|d| d.perm_state)
         .unwrap_or(MicPermState::Unknown);
-    PermissionsStatus {
-        mic,
-        screen: MicPermState::Unknown,
-        accessibility: MicPermState::Unknown,
-    }
+    let screen = runtime.real_capture.as_ref().map(|capture| {
+        if capture.has_screen_capture_permission() { MicPermState::Granted } else { MicPermState::Denied }
+    }).unwrap_or(MicPermState::Unknown);
+    #[cfg(target_os = "macos")]
+    let accessibility = if runtime.real_media.is_some() {
+        if ll_input::mac_inject::is_accessibility_trusted() { MicPermState::Granted } else { MicPermState::Denied }
+    } else { MicPermState::Unknown };
+    #[cfg(not(target_os = "macos"))]
+    let accessibility = MicPermState::Unknown;
+    if let Ok(mut session) = runtime.session.write() { session.local_voice.mic_perm = mic; }
+    PermissionsStatus { mic, screen, accessibility }
 }
 
 pub async fn app_get_bootstrap_impl(runtime: &AppRuntime) -> BootstrapPayload {
@@ -740,11 +746,18 @@ pub async fn audio_set_muted(
         if runtime.ui_snapshot().phase != RoomPhase::Active {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
-        runtime.audio.set_muted(false).await?;
+        if let Err(err) = runtime.audio.set_muted(false).await {
+            runtime.stop_live_mic();
+            let _ = perm_check_all_impl(&runtime).await;
+            runtime.emit_current_snapshot();
+            return Err(err);
+        }
         let device = runtime.settings.read().ok().and_then(|s| s.audio.preferred_input_id.clone());
         if let Err(err) = runtime.restart_live_audio_input(device.as_deref()) {
             let _ = runtime.audio.set_muted(true).await;
             runtime.stop_live_mic();
+            let _ = perm_check_all_impl(&runtime).await;
+            runtime.emit_current_snapshot();
             return Err(err);
         }
         if let Ok(mut session) = runtime.session.write() {
