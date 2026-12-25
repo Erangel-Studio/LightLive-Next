@@ -10,11 +10,11 @@
 2. **用户流程图**：[docs/02-User-Flow.md](docs/02-User-Flow.md)（评审中）
 3. **页面原型**：[docs/03-Prototype.md](docs/03-Prototype.md) · [在线/离线交互原型](docs/prototype/index.html)（评审中）
 4. **UI 设计稿（AI-Native 三件套）**：[docs/04-DESIGN.md](docs/04-DESIGN.md) · [tokens.css](docs/design/tokens.css) · [tokens.json](docs/design/tokens.json) · [高保真定妆标杆](docs/design/northstar.html)（评审中）
-5. **技术方案**（待产出）
-6. **软件设计文档**（待产出）
-7. **架构设计文档**（待产出）
+5. **技术选型与系统架构**：[docs/05-Architecture.md](docs/05-Architecture.md)（评审中）
+   - *门禁：核心底层风险 PoC 验证（4 项真机探针，详见架构文档 § 8）*
+6. **核心模块与协议详细设计（AI 编码契约）**（待产出）
+7. **迭代计划**（待产出）
 8. **开发任务清单**（待产出）
-9. **迭代计划**（待产出）
-10. **验收标准**（待产出）
-11. **测试计划**（待产出）
-12. **测试用例**（待产出）
+9. **验收标准**（待产出）
+10. **测试计划**（待产出）
+11. **测试用例**（待产出）
