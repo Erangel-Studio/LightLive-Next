@@ -399,30 +399,83 @@ impl MediaEngine {
         height: u32,
         preset: QualityPresetId,
     ) -> Result<NativeVideoSource, LlError> {
+        if width < 2
+            || height < 2
+            || width > 8192
+            || height > 8192
+            || width % 2 != 0
+            || height % 2 != 0
+        {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "invalid screen video dimensions",
+            ));
+        }
         let source = NativeVideoSource::new(VideoResolution { width, height }, true);
-        let auth = {
-            let mut rt = self.runtime.write().expect("runtime rwlock poisoned");
+        let (old_source, old_preset, auth) = {
+            let rt = self
+                .runtime
+                .read()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?;
+            (rt.video_source.clone(), rt.share_preset, rt.auth.clone())
+        };
+        let mut peers = self.peers.lock().await;
+        let mut staged = Vec::new();
+        let mut attempted = Vec::new();
+        let result = async {
+            for (peer_id, session) in peers.iter_mut() {
+                attempted.push(peer_id.clone());
+                session.attach_video_track(&self.factory, &source, preset)?;
+                if session.connection_state()
+                    != libwebrtc::peer_connection::PeerConnectionState::New
+                {
+                    staged.push(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(4),
+                            session.create_offer(auth.as_ref(), false),
+                        )
+                        .await
+                        .map_err(|_| LlError::new(ErrorCode::SignalingTimeout))??,
+                    );
+                }
+            }
+            // Only dispatch offers once every peer has prepared the new source.
+            for sig in staged.drain(..) {
+                self.outbound_signal_tx
+                    .send(sig)
+                    .map_err(|_| LlError::new(ErrorCode::SignalingTimeout))?;
+            }
+            Ok::<_, LlError>(())
+        }
+        .await;
+        if let Err(err) = result {
+            // Leave the previous runtime source untouched. Restore attached tracks and
+            // pending offer state; if rollback itself fails, close the affected peer.
+            for id in attempted {
+                if let Some(session) = peers.get_mut(&id) {
+                    let negotiation = session.rollback_local_offer().await;
+                    let restore = if let Some(old) = &old_source {
+                        session.attach_video_track(&self.factory, old, old_preset)
+                    } else {
+                        session.detach_video_track()
+                    };
+                    if negotiation.is_err() || restore.is_err() {
+                        session.close();
+                    }
+                }
+            }
+            return Err(err);
+        }
+        if let Ok(mut rt) = self.runtime.write() {
             rt.share_preset = preset;
             rt.video_source = Some(source.clone());
-            rt.auth.clone()
-        };
+        }
         if let Ok(mut res_guard) = self.source_resolution.lock() {
             *res_guard = Some(VideoResolution { width, height });
         }
         if let Ok(mut ctrl) = self.bitrate_controller.lock() {
             ctrl.set_host_preset(preset);
         }
-
-        let mut peers = self.peers.lock().await;
-        for session in peers.values_mut() {
-            session.attach_video_track(&self.factory, &source, preset)?;
-            // If peer already negotiated, emit a renegotiation offer.
-            if session.connection_state() != libwebrtc::peer_connection::PeerConnectionState::New {
-                let sig = session.create_offer(auth.as_ref(), false).await?;
-                let _ = self.outbound_signal_tx.send(sig);
-            }
-        }
-
         Ok(source)
     }
 
@@ -532,6 +585,9 @@ impl MediaEngine {
         bgra: &[u8],
         timestamp_us: u64,
     ) -> bool {
+        if width < 2 || height < 2 || width > 8192 || height > 8192 {
+            return false;
+        }
         let w = (width & !1).max(2);
         let h = (height & !1).max(2);
         let expected_bytes = (width as usize)
@@ -576,10 +632,16 @@ impl MediaEngine {
             *res_guard = None;
         }
         let mut peers = self.peers.lock().await;
+        let mut first_error = None;
         for session in peers.values_mut() {
-            session.detach_video_track()?;
+            if let Err(err) = session.detach_video_track() {
+                session.close();
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Handles a remote SDP offer/answer with mandatory `dtlsProof` verification when auth is set.
@@ -601,16 +663,25 @@ impl MediaEngine {
             )
         })?;
 
-        let answer = session
-            .handle_remote_sdp(
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            session.handle_remote_sdp(
                 from_peer_id,
                 media_epoch,
                 sdp_type,
                 sdp,
                 dtls_proof,
                 auth.as_ref(),
-            )
-            .await?;
+            ),
+        )
+        .await;
+        let answer = match result {
+            Ok(res) => res?,
+            Err(_) => {
+                session.close();
+                return Err(LlError::new(ErrorCode::SignalingTimeout));
+            }
+        };
 
         if let Some(ref sig) = answer {
             let _ = self.outbound_signal_tx.send(sig.clone());
@@ -631,7 +702,18 @@ impl MediaEngine {
                 format!("unknown peer for ICE candidate: {from_peer_id}"),
             )
         })?;
-        session.add_remote_ice_candidate(candidate).await
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            session.add_remote_ice_candidate(candidate),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                session.close();
+                Err(LlError::new(ErrorCode::SignalingTimeout))
+            }
+        }
     }
 
     /// Returns whether a named SCTP DataChannel (`chat`, `ctrl-reliable`, `ctrl-realtime`, `file`)
@@ -735,7 +817,18 @@ impl MediaEnginePort for MediaEngine {
 
         // Impolite peer (`self_id < remote_id`) initiates the Offer per § 5.1.
         if !polite {
-            let offer_sig = session.create_offer(auth.as_ref(), false).await?;
+            let offer_sig = match tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                session.create_offer(auth.as_ref(), false),
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    session.close();
+                    return Err(LlError::new(ErrorCode::SignalingTimeout));
+                }
+            };
             let _ = self.outbound_signal_tx.send(offer_sig);
         }
 
@@ -991,10 +1084,16 @@ impl MediaEnginePort for MediaEngine {
             .read()
             .map(|r| r.share_preset)
             .unwrap_or_default();
-        let peers = self.peers.lock().await;
+        let futures = {
+            let peers = self.peers.lock().await;
+            peers
+                .values()
+                .map(|session| session.collect_stats(preset))
+                .collect::<Vec<_>>()
+        };
         let mut best: Option<MediaStatsSummary> = None;
-        for session in peers.values() {
-            if let Some(summary) = session.collect_stats(preset).await {
+        for result in futures_util::future::join_all(futures).await {
+            if let Some(summary) = result {
                 let replace = match &best {
                     None => true,
                     Some(prev) => {
