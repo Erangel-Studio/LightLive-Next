@@ -16,6 +16,7 @@
 
 #include "livekit/peer_connection.h"
 #include "livekit/peer_connection_factory.h"
+#include "livekit/encoded_decoder_tap.h"
 
 #include <memory>
 
@@ -77,14 +78,15 @@ to_native_offer_answer_options(const RtcOfferAnswerOptions& options) {
 PeerConnection::PeerConnection(
     std::shared_ptr<RtcRuntime> rtc_runtime,
     webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pc_factory,
-    rust::Box<PeerConnectionObserverWrapper> observer)
+    rust::Box<PeerConnectionObserverWrapper> observer, uint64_t tap_source)
     : rtc_runtime_(std::move(rtc_runtime)),
       pc_factory_(std::move(pc_factory)),
-      observer_(std::move(observer)) {
+      observer_(std::move(observer)), tap_source_(tap_source) {
   RTC_LOG(LS_VERBOSE) << "PeerConnection::PeerConnection()";
 }
 
 PeerConnection::~PeerConnection() {
+  forget_decoder_source(tap_source_);
   RTC_LOG(LS_VERBOSE) << "PeerConnection::~PeerConnection()";
 }
 
@@ -216,6 +218,8 @@ std::shared_ptr<RtpSender> PeerConnection::add_track(
     throw BridgeException(serialize_error(to_error(result.error())));
   }
 
+  if (result.value()->media_type() == webrtc::MediaType::VIDEO)
+    register_tap_video_sender(tap_source_, result.value());
   return std::make_shared<RtpSender>(rtc_runtime_, result.value(),
                                      peer_connection_);
 }
@@ -224,6 +228,8 @@ void PeerConnection::remove_track(std::shared_ptr<RtpSender> sender) const {
   auto error = peer_connection_->RemoveTrackOrError(sender->rtc_sender());
   if (!error.ok())
     throw BridgeException(serialize_error(to_error(error)));
+  if (sender->rtc_sender()->media_type() == webrtc::MediaType::VIDEO)
+    register_tap_video_sender(tap_source_, nullptr);
 }
 
 void PeerConnection::get_stats(
@@ -359,6 +365,7 @@ IceConnectionState PeerConnection::ice_connection_state() const {
 }
 
 void PeerConnection::close() const {
+  forget_decoder_source(tap_source_);
   peer_connection_->Close();
 }
 

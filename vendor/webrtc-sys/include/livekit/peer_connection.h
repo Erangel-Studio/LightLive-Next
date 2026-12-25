@@ -49,7 +49,7 @@ class PeerConnection : webrtc::PeerConnectionObserver {
   PeerConnection(
       std::shared_ptr<RtcRuntime> rtc_runtime,
       webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pc_factory,
-      rust::Box<PeerConnectionObserverWrapper> observer);
+      rust::Box<PeerConnectionObserverWrapper> observer, uint64_t tap_source = 0);
 
   ~PeerConnection();
 
@@ -200,6 +200,7 @@ class PeerConnection : webrtc::PeerConnectionObserver {
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pc_factory_;
   rust::Box<PeerConnectionObserverWrapper> observer_;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer_connection_;
+  uint64_t tap_source_;
 };
 
 static std::shared_ptr<PeerConnection> _shared_peer_connection() {
