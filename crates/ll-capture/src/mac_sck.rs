@@ -468,7 +468,7 @@ impl CaptureOsBackend for MacSckBackend {
                     window,
                     width,
                     height,
-                    u32::from(preset.spec().fps),
+                    preset.spec().fps,
                     ctx,
                     sck_frame,
                     sck_closed,
