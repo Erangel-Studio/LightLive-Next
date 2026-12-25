@@ -502,6 +502,10 @@ pub struct UpdaterUiState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub download_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
