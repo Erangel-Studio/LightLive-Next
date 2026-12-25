@@ -474,19 +474,18 @@ async fn join_room_locked(
                 }
                 SignalingEvent::Disconnected { .. } => {
                     rt_bg.record_event("warn", "signaling.disconnected", None);
+                    let releases = rt_bg.session.write().map(|mut sess| sess.on_network_reconnecting()).unwrap_or_default();
+                    let _ = ll_input::execute_releases(rt_bg.input.as_ref(), &releases);
+                    rt_bg.mic_muted.store(true, Ordering::Release);
+                    rt_bg.emit_current_snapshot();
                     let _operation = tokio::select! {
                         biased;
                         _ = generation.changed() => break,
                         guard = rt_bg.room_op.lock() => guard,
                     };
-                    let releases = rt_bg.session.write().map(|mut sess| {
-                        sess.on_network_reconnecting()
-                    }).unwrap_or_default();
-                    let _ = ll_input::execute_releases(rt_bg.input.as_ref(), &releases);
                     rt_bg.close_signaling();
                     rt_bg.stop_live_audio_io();
-                    let _ = rt_bg.capture.stop_capture().await;
-                    let _ = rt_bg.audio.stop_share_audio().await;
+                    rt_bg.stop_local_share().await;
                     let _ = rt_bg.audio.set_muted(true).await;
                     rt_bg.mic_muted.store(true, Ordering::Release);
                     let _ = rt_bg.session.write().map(|mut sess| sess.set_muted(true));
@@ -620,31 +619,21 @@ pub async fn room_leave(
     Ok(res)
 }
 
+#[cfg(test)]
 pub async fn room_reset_reconnect_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
-    let raw_key = runtime
-        .raw_room_key
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|z| (**z).clone()))
-        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-
-    let _ = runtime.capture.stop_capture().await;
-    let _ = runtime.audio.stop_share_audio().await;
-    let _ = runtime.audio.set_muted(true).await;
-    runtime.media.shutdown_all().await;
-
-    {
-        let mut sess = runtime
-            .session
-            .write()
-            .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        sess.on_network_reconnecting();
-        let _ = sess.set_muted(true);
-    }
-
-    let snap = room_join_impl(runtime, raw_key, None).await?;
-    runtime.record_event("info", "room.reset_reconnect", None);
-    Ok(snap)
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    let releases = runtime.session.write().map(|mut sess| sess.on_network_reconnecting())
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    let _ = ll_input::execute_releases(runtime.input.as_ref(), &releases);
+    runtime.stop_local_share().await;
+    runtime.audio.set_muted(true).await?;
+    runtime.mic_muted.store(true, Ordering::Release);
+    let mut sess = runtime.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
+    let mut coord = sess.coord.clone().ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    coord.share = ShareCoordState::default();
+    coord.control = ControlCoordState::default();
+    sess.on_network_reconnected(coord);
+    Ok(sess.ui_snapshot())
 }
 
 #[tauri::command]
@@ -704,6 +693,9 @@ pub async fn audio_set_muted_impl(
     runtime: &AppRuntime,
     muted: bool,
 ) -> Result<AppUiSnapshot, LlError> {
+    if !muted && runtime.ui_snapshot().phase != RoomPhase::Active {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
     runtime.audio.set_muted(muted).await?;
     {
         let mut sess = runtime
