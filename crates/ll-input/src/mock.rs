@@ -64,7 +64,12 @@ pub fn execute_guard_action(
             button,
             down,
         } => {
-            injector.move_abs(*px, *py, *bounds)?;
+            if let Err(e) = injector.move_abs(*px, *py, *bounds) {
+                // A failed positioning operation must not leave a prior remote
+                // press stuck. Never synthesize a down if positioning failed.
+                if !down { injector.mouse_button(*button, false)?; }
+                return Err(e);
+            }
             injector.mouse_button(*button, *down)
         }
         GuardAction::Wheel {
