@@ -36,6 +36,7 @@ pub enum ReleaseAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GuardAction {
+    Release(Vec<ReleaseAction>),
     MoveAbs { px: i32, py: i32, bounds: DisplayBounds },
     MoveRel { dx: i16, dy: i16 },
     MouseBtn {
@@ -139,7 +140,7 @@ struct SeqTracker {
     abs_move: Option<u32>,
     rel_delta: Option<u32>,
     ping: Option<u32>,
-    gamepad_by_slot: HashMap<u8, u32>,
+    gamepad_by_slot: [Option<u32>; 4],
 }
 
 impl SeqTracker {
@@ -147,7 +148,7 @@ impl SeqTracker {
         self.abs_move = None;
         self.rel_delta = None;
         self.ping = None;
-        self.gamepad_by_slot.clear();
+        self.gamepad_by_slot = [None; 4];
     }
 
     fn accept(slot: &mut Option<u32>, seq: u32) -> bool {
@@ -228,15 +229,17 @@ impl RemoteGuard {
             return Err(LlError::new(ErrorCode::CtrlHotkeyConflict));
         }
         // Invariant 2: No privilege escalation
-        if granted_scope == SCOPE_NONE || (granted_scope & !requested_scope) != 0 {
+        if requested_scope & !(SCOPE_KM | ll_proto::SCOPE_GAMEPAD) != 0 || granted_scope == SCOPE_NONE || (granted_scope & !requested_scope) != 0 {
             return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation));
         }
         // Keyboard+Mouse requires a locked single full display
-        if (granted_scope & SCOPE_KM) != 0 && locked_display.is_none() {
+        if (granted_scope & SCOPE_KM) != 0 && !locked_display.is_some_and(|r| r.width > 0 && r.height > 0
+            && r.x.checked_add(r.width - 1).is_some() && r.y.checked_add(r.height - 1).is_some()) {
             return Err(LlError::new(ErrorCode::CtrlWindowOnlyDeny));
         }
 
-        let releases = self.pressed.drain_all();
+        self.can_accept_request_from(&controller_peer_id, now_ms)?;
+        let releases = self.drain_remote_inputs();
         self.control_epoch = self.control_epoch.wrapping_add(1).max(1);
         self.status = GuardStatus::Active;
         self.controller_peer_id = Some(controller_peer_id);
@@ -261,7 +264,7 @@ impl RemoteGuard {
         self.control_epoch = self.control_epoch.wrapping_add(1).max(1);
         self.status = GuardStatus::Paused;
         self.seq.reset();
-        Ok((self.control_epoch, self.pressed.drain_all()))
+        Ok((self.control_epoch, self.drain_remote_inputs()))
     }
 
     /// Host-only resume: increments epoch and RESETS two-phase watchdog timers so resuming
@@ -289,12 +292,17 @@ impl RemoteGuard {
         Ok(self.control_epoch)
     }
 
-    /// Atomically revokes control, bumps epoch, and releases only remote-held inputs.
-    pub fn revoke(&mut self, _reason: RevokeReason) -> (ControlEpoch, Vec<ReleaseAction>) {
+    fn drain_remote_inputs(&mut self) -> Vec<ReleaseAction> {
         let mut releases = self.pressed.drain_all();
-        if (self.granted_scope & ll_proto::SCOPE_GAMEPAD) != 0 {
+        if self.granted_scope & ll_proto::SCOPE_GAMEPAD != 0 {
             releases.push(ReleaseAction::GamepadResetAll);
         }
+        releases
+    }
+
+    /// Atomically revokes control, bumps epoch, and releases only remote-held inputs.
+    pub fn revoke(&mut self, _reason: RevokeReason) -> (ControlEpoch, Vec<ReleaseAction>) {
+        let releases = self.drain_remote_inputs();
         self.control_epoch = self.control_epoch.wrapping_add(1).max(1);
         self.status = GuardStatus::Idle;
         self.controller_peer_id = None;
@@ -346,7 +354,7 @@ impl RemoteGuard {
         if self.status != GuardStatus::Active {
             return None;
         }
-        if self.controller_peer_id.as_ref() != Some(from_peer) {
+        if !self.host_hotkey_registered || self.controller_peer_id.as_ref() != Some(from_peer) {
             return None;
         }
 
@@ -385,8 +393,8 @@ impl RemoteGuard {
                 if *control_epoch != self.control_epoch || (self.granted_scope & SCOPE_KM) == 0 {
                     return None;
                 }
+                if !x_norm.is_finite() || !y_norm.is_finite() { return None; }
                 let bounds = self.locked_display?;
-                self.refresh_heartbeat(now_ms);
                 let (px, py) = bounds.map_normalized(*x_norm, *y_norm);
                 // Invariant 5: Reject all clicks hitting expanded 34px pill area (+4px)
                 if self.hits_pill(px, py) {
@@ -398,6 +406,7 @@ impl RemoteGuard {
                     // Prevent stray MouseUp when Down was blocked inside pill
                     return None;
                 }
+                self.refresh_heartbeat(now_ms);
                 Some(GuardAction::MouseBtn {
                     px,
                     py,
@@ -417,12 +426,14 @@ impl RemoteGuard {
                 if *control_epoch != self.control_epoch || (self.granted_scope & SCOPE_KM) == 0 {
                     return None;
                 }
+                if !x_norm.is_finite() || !y_norm.is_finite() { return None; }
                 let bounds = self.locked_display?;
-                self.refresh_heartbeat(now_ms);
                 let (px, py) = bounds.map_normalized(*x_norm, *y_norm);
                 if self.hits_pill(px, py) {
                     return None;
                 }
+                if !dx.is_finite() || !dy.is_finite() { return None; }
+                self.refresh_heartbeat(now_ms);
                 Some(GuardAction::Wheel {
                     px,
                     py,
@@ -446,6 +457,8 @@ impl RemoteGuard {
                 self.refresh_heartbeat(now_ms);
                 Some(GuardAction::ImeCommit(text.clone()))
             }
+            CtrlReliableMsg::FocusState { control_epoch, focused: false, .. }
+                if *control_epoch == self.control_epoch => Some(GuardAction::Release(self.drain_remote_inputs())),
             CtrlReliableMsg::FocusState { .. } | CtrlReliableMsg::ViewerQualityPref { .. } => None,
         }
     }
@@ -461,7 +474,7 @@ impl RemoteGuard {
         if self.status != GuardStatus::Active {
             return None;
         }
-        if self.controller_peer_id.as_ref() != Some(from_peer) {
+        if !self.host_hotkey_registered || self.controller_peer_id.as_ref() != Some(from_peer) {
             return None;
         }
         if pkt.control_epoch != self.control_epoch {
@@ -517,11 +530,10 @@ impl RemoteGuard {
                 if (self.granted_scope & ll_proto::SCOPE_GAMEPAD) == 0 {
                     return None;
                 }
-                let entry = self.seq.gamepad_by_slot.entry(slot).or_insert(0);
-                if pkt.seq <= *entry && *entry != 0 {
+                let entry = self.seq.gamepad_by_slot.get_mut(slot as usize)?;
+                if !SeqTracker::accept(entry, pkt.seq) {
                     return None;
                 }
-                *entry = pkt.seq;
                 self.refresh_heartbeat(now_ms);
                 Some(GuardAction::Gamepad {
                     slot,
@@ -699,6 +711,49 @@ mod tests {
         // After 5,000 ms with zero heartbeat under resumed epoch, revokes cleanly
         assert!(g.tick_watchdog(50_000).is_some());
         assert_eq!(g.status, GuardStatus::Idle);
+    }
+
+    #[test]
+    fn zero_sequence_is_consumed_per_gamepad_and_reset_on_new_epoch() {
+        let mut g = RemoteGuard::new();
+        g.set_hotkey_registered(true);
+        let scope = ll_proto::SCOPE_GAMEPAD;
+        let peer = "pad".to_owned();
+        let (epoch, _) = g.activate(peer.clone(), scope, scope, None, 1).unwrap();
+        let packet = |slot, seq, control_epoch| CtrlRealtimePacket {
+            flags: 0, control_epoch, seq, payload: CtrlRealtimePayload::Gamepad {
+                slot, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0,
+            },
+        };
+        assert!(g.handle_realtime(&peer, &packet(0, 0, epoch), 2).is_some());
+        assert!(g.handle_realtime(&peer, &packet(0, 0, epoch), 3).is_none());
+        assert_eq!(g.last_heartbeat_ms, 2);
+        assert!(g.handle_realtime(&peer, &packet(1, 0, epoch), 4).is_some());
+        assert!(g.handle_realtime(&peer, &packet(4, 0, epoch), 5).is_none());
+        assert_eq!(g.pause(true).unwrap().1, vec![ReleaseAction::GamepadResetAll]);
+        let resumed = g.resume(true, 10).unwrap();
+        assert!(g.handle_realtime(&peer, &packet(0, 1, epoch), 11).is_none());
+        assert!(g.handle_realtime(&peer, &packet(0, 0, resumed), 12).is_some());
+    }
+
+    #[test]
+    fn malformed_pointer_input_and_stale_blur_cannot_change_held_state() {
+        let mut g = RemoteGuard::new();
+        g.set_hotkey_registered(true);
+        let peer = "peer".to_owned();
+        let (ep, _) = g.activate(peer.clone(), SCOPE_KM, SCOPE_KM, Some(display_mac()), 0).unwrap();
+        let click = |x_norm| CtrlReliableMsg::MouseBtn { control_epoch: ep, seq: 0,
+            down: true, button: MouseButton::Left, x_norm, y_norm: 0.5 };
+        let wheel = CtrlReliableMsg::Wheel {control_epoch: ep, seq: 1, dx: 0.0, dy: f64::INFINITY, x_norm: 0.5, y_norm: 0.5};
+        assert!(g.handle_reliable(&peer, &click(f64::NAN), 1).is_none());
+        assert!(g.handle_reliable(&peer, &wheel, 1).is_none());
+        assert!(!g.first_heartbeat_seen && g.pressed.is_empty());
+        assert!(g.handle_reliable(&peer, &click(0.5), 2).is_some());
+        let blur = |control_epoch| CtrlReliableMsg::FocusState { control_epoch, focused: false, relative_mouse: false };
+        assert!(g.handle_reliable(&peer, &blur(ep - 1), 3).is_none());
+        assert_eq!(g.handle_reliable(&peer, &blur(ep), 4),
+            Some(GuardAction::Release(vec![ReleaseAction::MouseUp(MouseButton::Left)])));
+        assert!(g.pressed.is_empty());
     }
 
     #[test]

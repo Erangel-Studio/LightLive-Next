@@ -54,6 +54,7 @@ pub fn execute_guard_action(
     action: &GuardAction,
 ) -> Result<(), LlError> {
     match action {
+        GuardAction::Release(releases) => execute_releases(injector, releases).into_iter().next().map_or(Ok(()), Err),
         GuardAction::MoveAbs { px, py, bounds } => injector.move_abs(*px, *py, *bounds),
         GuardAction::MoveRel { dx, dy } => injector.move_rel(*dx, *dy),
         GuardAction::MouseBtn {
