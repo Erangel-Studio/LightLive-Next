@@ -231,6 +231,70 @@ mod tests {
     use ll_proto::{DisplayBounds, DisplayCoordSpace, SCOPE_KM};
     use ll_input::MockInputInjector;
 
+    fn grant_fixture() -> (RoomSession, ll_proto::RoomCoordSnapshot, LocalGrantConsent) {
+        use ll_proto::{ControlCoordState, ControlCoordStatus, PeerCapabilities, PeerSummary, Platform,
+            RoomCoordSnapshot, RoomPhase, ShareCoordState, ShareCoordStatus, ShareSourceKind};
+        let display = DisplayBounds {x: 0, y: 0, width: 1920, height: 1080,
+            coord_space: DisplayCoordSpace::WinVirtualPx};
+        let mut session = RoomSession::new();
+        session.phase = RoomPhase::Active;
+        session.self_peer_id = Some("host".into());
+        session.guard.set_hotkey_registered(true);
+        session.guard.update_pill_rect(Some(DisplayBounds { x: 780, y: 0, width: 360, height: 34, ..display }));
+        session.local_control.mini_pill_visible = true;
+        let peer = |peer_id: &str, avatar_slot| PeerSummary {
+            peer_id: peer_id.into(), avatar_slot, nickname: peer_id.into(), platform: Platform::Windows,
+            capabilities: PeerCapabilities { can_share_audio: true, can_be_controlled_km: true,
+                can_be_controlled_gamepad: false, can_decode_hevc: false, app_version: "test".into() },
+            voice_muted: true, joined_at_ms: 0,
+        };
+        let coord = RoomCoordSnapshot {
+            proto_version: 1, state_epoch: 2, coordinator_peer_id: "host".into(),
+            peers: vec![peer("host", 0), peer("controller", 1)],
+            share: ShareCoordState { status: ShareCoordStatus::Active, share_epoch: 4,
+                sharer_peer_id: Some("host".into()), source_kind: Some(ShareSourceKind::Display),
+                source_display_id: Some("D1".into()), display_width: 1920, display_height: 1080,
+                ..Default::default() },
+            control: ControlCoordState { status: ControlCoordStatus::Active,
+                host_peer_id: Some("host".into()), controller_peer_id: Some("controller".into()),
+                control_epoch: 9, granted_scope: SCOPE_KM, ..Default::default() },
+        };
+        let consent = LocalGrantConsent { host_peer_id: "host".into(), controller_peer_id: "controller".into(),
+            granted_scope: SCOPE_KM, locked_display: display, source_display_id: "D1".into(),
+            share_epoch: 4, expected_epoch: 9 };
+        (session, coord, consent)
+    }
+
+    #[test]
+    fn only_exact_fresh_local_consent_allows_guard_activation() {
+        let input = MockInputInjector::default();
+        for change in 0..7 {
+            let (mut session, mut coord, mut consent) = grant_fixture();
+            match change {
+                0 => coord.control.control_epoch += 1,
+                1 => consent.controller_peer_id = "other".into(),
+                2 => coord.share.source_kind = Some(ll_proto::ShareSourceKind::Window),
+                3 => session.guard.set_hotkey_registered(false),
+                4 => session.guard.update_pill_rect(None),
+                5 => coord.share.share_epoch += 1,
+                6 => session.guard.control_epoch = consent.expected_epoch,
+                _ => unreachable!(),
+            }
+            assert!(activate_confirmed_grant(&mut session, &input, consent, &coord, 100).is_err());
+            assert_eq!(session.guard.status, ll_room::GuardStatus::Idle);
+        }
+        let (mut session, coord, consent) = grant_fixture();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+        assert_eq!(session.guard.control_epoch, 9);
+        session.coord = Some(coord.clone());
+        assert!(!reconcile_authoritative_control(&mut session, &input, &coord).unwrap());
+        let mut amended = coord;
+        amended.share.source_display_id = Some("D2".into());
+        assert!(reconcile_authoritative_control(&mut session, &input, &amended).unwrap());
+        assert_eq!(session.guard.status, ll_room::GuardStatus::Idle);
+        assert!(session.guard.control_epoch > 9);
+    }
+
     #[test]
     fn emergency_releases_and_fences_prior_epoch_without_native_io() {
         let session = RwLock::new(RoomSession::new());
