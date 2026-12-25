@@ -606,6 +606,27 @@ impl PingProbeSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unauthorized_or_duplicate_pong_does_not_update_rtt() {
+        let mut requester = PingProbeSession::new();
+        requester.request_probe("peer", 0).unwrap();
+        requester.handle_accept("peer", 1, 0).unwrap();
+        let forged = PingProbePacket {
+            session_id: 1,
+            seq: 999,
+            sent_at_us: 1,
+            is_pong: 1,
+        };
+        assert!(requester.handle_probe_packet(forged, 100000).is_err());
+        assert_eq!(requester.stats().sample_count, 0);
+        let ping = requester.next_ping_packet(100).unwrap();
+        let pong = PingProbePacket { is_pong: 1, ..ping };
+        requester.handle_probe_packet(pong, 1100).unwrap();
+        assert_eq!(requester.stats().sample_count, 1);
+        assert!(requester.handle_probe_packet(pong, 2100).is_err());
+        assert_eq!(requester.stats().sample_count, 1);
+    }
+
     use super::*;
 
     #[test]
