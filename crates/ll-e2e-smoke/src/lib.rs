@@ -615,8 +615,81 @@ mod tests {
             Some(peer_a.as_str())
         );
         assert_eq!(snap_cancel.share.share_epoch, epoch1);
+        assert!(engine_a.share_epoch() == epoch1);
+
+        // A canceled swap does not revoke the existing owner; a subsequent successful
+        // swap MUST revoke the old source and deliver only the new sender's epoch.
+        ws_send(&mut ws_b, "share_swap_req", json!({"targetShareEpoch": epoch1})).await;
+        let req = ws_recv_until_type(&mut ws_a, "state_sync").await;
+        let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
+        let swap_id2 = req.payload["snapshot"]["share"]["pendingSwap"]["swapId"]
+            .as_str().unwrap().to_owned();
+        ws_send(&mut ws_a, "share_swap_decide", json!({"swapId": swap_id2, "decision": "approve"})).await;
+        let _ = ws_recv_until_type(&mut ws_a, "state_sync").await;
+        let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
+
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::channel(8);
+        engine_a.set_encoded_video_callback(Some(Arc::new(move |packet| {
+            let _ = new_tx.try_send(packet);
+        })));
+        // A capture/send is closed before the new owner can begin sending.
         engine_a.set_local_share_allowed(false);
+        engine_a.stop_screen_video().await.unwrap();
+        ws_send(&mut ws_b, "share_swap_commit", json!({
+            "swapId": swap_id2, "presetId": "office_1080p30",
+            "sourceKind": "window", "displayWidth": width,
+            "displayHeight": height, "hasAudio": false
+        })).await;
+        let committed = ws_recv_until_type(&mut ws_a, "state_sync").await;
+        let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
+        let swapped: RoomCoordSnapshot = serde_json::from_value(committed.payload["snapshot"].clone()).unwrap();
+        let epoch2 = swapped.share.share_epoch;
+        assert_eq!(epoch2, epoch1 + 1);
+        assert_eq!(swapped.share.sharer_peer_id.as_deref(), Some(peer_b.as_str()));
+        engine_a.set_share_owner(epoch2, Some(&peer_b));
+        engine_b.set_share_owner(epoch2, Some(&peer_b));
+        engine_a.set_local_share_allowed(true); // even a stale local enable cannot restore the old owner's authority
         assert!(!engine_a.push_bgra_video_frame(width, height, &bgra, origin_us + (frame_index + 2) * 33_333));
+
+        engine_b.start_screen_video(width, height, QualityPresetId::Game720p60).await.unwrap();
+        engine_b.set_local_share_allowed(true);
+        let mut got_new = false;
+        let mut frame_index2 = 0u64;
+        let mut tick = tokio::time::interval(Duration::from_millis(33));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline && !got_new {
+            while let Ok(packet) = new_rx.try_recv() {
+                if packet.share_epoch == epoch2 && packet.flags & ll_proto::VIDEO_FLAG_KEYFRAME != 0
+                    && packet.codec == ll_proto::VIDEO_CODEC_H264_ANNEXB && !packet.payload.is_empty() {
+                    got_new = true;
+                }
+            }
+            tokio::select! {
+                Some(sig) = out_a.recv() => forward_signal(&mut ws_a, sig).await,
+                Some(sig) = out_b.recv() => forward_signal(&mut ws_b, sig).await,
+                Some(Ok(Message::Text(txt))) = ws_a.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        apply_inbound_rtc_signal(&engine_a, &env).await;
+                    }
+                }
+                Some(Ok(Message::Text(txt))) = ws_b.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        apply_inbound_rtc_signal(&engine_b, &env).await;
+                    }
+                }
+                _ = tick.tick() => {
+                    let _ = engine_b.push_bgra_video_frame(width, height, &bgra, origin_us + (frame_index2 + 1) * 33_333);
+                    frame_index2 += 1;
+                }
+            }
+        }
+        if !got_new {
+            engine_a.shutdown_all().await;
+            engine_b.shutdown_all().await;
+            panic!("new authoritative sharer never delivered an H264 keyframe");
+        }
+
 
         // 8. Sanitized diagnostic zero-leak check + clean room_leave
         let diag = DiagnosticReport {
