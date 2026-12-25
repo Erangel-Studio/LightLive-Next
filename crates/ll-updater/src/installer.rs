@@ -62,14 +62,24 @@ pub(super) fn prepare_channel(root: &Path, ch: UpdateChannel) -> Result<(), LlEr
 /// Only remove direct children of an actual configured channel. In particular,
 /// cancelling an interrupted download must not follow a replaced parent directory.
 pub(super) fn remove_artifact(root: &Path, path: &Path) {
+    let _ = remove_artifact_checked(root, path);
+}
+
+pub(super) fn remove_artifact_checked(root: &Path, path: &Path) -> Result<(), LlError> {
     for ch in [UpdateChannel::Stable, UpdateChannel::Beta] {
         if path.parent() == Some(channel_download_dir(root, ch).as_path()) {
-            if let (Ok(dir), Some(name)) = (checked_channel(root, ch), path.file_name()) {
-                let _ = fs::remove_file(dir.join(name));
-            }
-            break;
+            let dir = checked_channel(root, ch)?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| verify_error("invalid update artifact path"))?;
+            return match fs::remove_file(dir.join(name)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_error(e)),
+            };
         }
     }
+    Err(verify_error("artifact outside trusted update directory"))
 }
 
 pub(super) fn read_metadata(path: &Path) -> Option<String> {

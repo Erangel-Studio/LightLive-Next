@@ -542,18 +542,22 @@ impl R2Updater {
             return Err(verify_error("download requires the currently checked update manifest"));
         }
         *self.verified.write().map_err(|_| busy())? = None;
-        let downloaded = tokio::select! {
-            biased;
-            _ = cancelled.changed() => Err(LlError::with_detail(ErrorCode::InvalidState, "download cancelled by user")),
-            result = self.download_selected(manifest) => result,
-        };
+        // Cancel only waits on the network, never an in-flight filesystem
+        // operation. Tokio's file writes can continue in a blocking worker
+        // after their future is dropped; Windows denies deletion while our
+        // protected handles remain open (FILE_SHARE_DELETE is disabled).
+        let downloaded = self.download_selected(manifest, &mut cancelled).await;
         if let Ok(path) = &downloaded {
             *self.verified.write().map_err(|_| busy())? = Some((PathBuf::from(path), manifest.clone()));
         }
         downloaded
     }
 
-    async fn download_selected(&self, manifest: &UpdateManifest) -> Result<String, LlError> {
+    async fn download_selected(
+        &self,
+        manifest: &UpdateManifest,
+        cancelled: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> Result<String, LlError> {
         // Recheck the signature immediately before touching disk or network.
         let asset = self.validate_manifest_and_asset(manifest, Some(manifest.channel))?;
         let asset_url = ensure_https_url(&asset.url)?;
@@ -581,18 +585,27 @@ impl R2Updater {
             .inspect_resumable_part(&part_path, &meta_path, manifest, asset)
             .await;
 
-        let range_resp = match self.transport.download_range_stream(&asset_url, resume_offset).await {
+        let range_result = if self.cancel_flag.load(Ordering::SeqCst) {
+            Err(cancelled_download())
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => Err(cancelled_download()),
+                result = self.transport.download_range_stream(&asset_url, resume_offset) => result,
+            }
+        };
+        let range_resp = match range_result {
             Ok(response) => response,
             Err(error) => {
-                if error.code == ErrorCode::UpdateVerifyFail {
-                    self.cleanup_partial_files(&part_path, &meta_path).await;
+                if self.cancel_flag.load(Ordering::SeqCst) || error.code == ErrorCode::UpdateVerifyFail {
+                    self.cleanup_partial_files(&part_path, &meta_path)?;
                 }
                 return Err(error);
             }
         };
         if range_resp.status_partial && (resume_offset == 0 || range_resp.resumed_from != resume_offset
             || range_resp.total != Some(asset.size_bytes)) {
-            self.cleanup_partial_files(&part_path, &meta_path).await;
+            self.cleanup_partial_files(&part_path, &meta_path)?;
             return Err(verify_error("partial response does not match signed asset extent"));
         }
 
@@ -607,26 +620,49 @@ impl R2Updater {
             // Fresh download OR server ignored Range (200 OK): cleanly truncate and restart from 0.
             installer::remove_artifact(&self.config.download_dir, &part_path);
             installer::remove_artifact(&self.config.download_dir, &meta_path);
-            let f = installer::open_part(&part_path, false)?;
             let meta_json = expected_meta.to_json_string()?;
-            let mut meta = installer::open_part(&meta_path, false)?;
-            meta.write_all(meta_json.as_bytes()).await.map_err(|e| {
-                LlError::with_detail(ErrorCode::Internal, format!("write part metadata: {e}"))
-            })?;
+            let f = installer::open_part(&part_path, false)?;
+            let meta_result = match installer::open_part(&meta_path, false) {
+                Ok(mut meta) => {
+                    let write_result = async {
+                        meta.write_all(meta_json.as_bytes()).await?;
+                        meta.flush().await
+                    }.await;
+                    // Await completion even on failure before deleting either file.
+                    drop(meta.into_std().await);
+                    write_result.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("write part metadata: {e}")))
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = meta_result {
+                drop(f.into_std().await);
+                self.cleanup_partial_files(&part_path, &meta_path)?;
+                return Err(error);
+            }
             (f, Sha256::new(), 0_u64, 0_u64)
         };
 
         let mut stream = range_resp.stream;
 
-        while let Some(chunk_res) = stream.next().await {
+        loop {
+            let chunk_res = if self.cancel_flag.load(Ordering::SeqCst) {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => None,
+                    result = stream.next() => result,
+                }
+            };
             if self.cancel_flag.load(Ordering::SeqCst) {
-                drop(file);
-                self.cleanup_partial_files(&part_path, &meta_path).await;
-                return Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    "download cancelled by user",
-                ));
+                // `write_all` may have queued a blocking write. `into_std`
+                // waits for that write, allowing the protected Windows handle
+                // to be closed before unlinking the partial file.
+                drop(file.into_std().await);
+                self.cleanup_partial_files(&part_path, &meta_path)?;
+                return Err(cancelled_download());
             }
+            let Some(chunk_res) = chunk_res else { break; };
 
             let chunk = match chunk_res {
                 Ok(c) => c,
@@ -634,9 +670,9 @@ impl R2Updater {
                     // On verification errors, purge partial files; on transient network errors,
                     // flush & KEEP `.part` + `.part.meta.json` so the next attempt can resume.
                     let _ = file.flush().await;
-                    drop(file);
+                    drop(file.into_std().await);
                     if e.code == ErrorCode::UpdateVerifyFail {
-                        self.cleanup_partial_files(&part_path, &meta_path).await;
+                        self.cleanup_partial_files(&part_path, &meta_path)?;
                     }
                     return Err(e);
                 }
@@ -644,8 +680,8 @@ impl R2Updater {
 
             written = written.saturating_add(chunk.len() as u64);
             if written > asset.size_bytes {
-                drop(file);
-                self.cleanup_partial_files(&part_path, &meta_path).await;
+                drop(file.into_std().await);
+                self.cleanup_partial_files(&part_path, &meta_path)?;
                 return Err(LlError::with_detail(
                     ErrorCode::UpdateVerifyFail,
                     format!(
@@ -656,8 +692,8 @@ impl R2Updater {
             }
 
             if let Err(e) = file.write_all(&chunk).await {
-                drop(file);
-                self.cleanup_partial_files(&part_path, &meta_path).await;
+                drop(file.into_std().await);
+                self.cleanup_partial_files(&part_path, &meta_path)?;
                 return Err(LlError::with_detail(
                     ErrorCode::Internal,
                     format!("write temp file: {e}"),
@@ -668,34 +704,31 @@ impl R2Updater {
         }
 
         if self.cancel_flag.load(Ordering::SeqCst) {
-            drop(file);
-            self.cleanup_partial_files(&part_path, &meta_path).await;
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                "download cancelled by user",
-            ));
+            drop(file.into_std().await);
+            self.cleanup_partial_files(&part_path, &meta_path)?;
+            return Err(cancelled_download());
         }
 
         if let Err(e) = file.flush().await {
-            drop(file);
-            self.cleanup_partial_files(&part_path, &meta_path).await;
+            drop(file.into_std().await);
+            self.cleanup_partial_files(&part_path, &meta_path)?;
             return Err(LlError::with_detail(
                 ErrorCode::Internal,
                 format!("flush temp file: {e}"),
             ));
         }
         if let Err(e) = file.sync_all().await {
-            drop(file);
-            self.cleanup_partial_files(&part_path, &meta_path).await;
+            drop(file.into_std().await);
+            self.cleanup_partial_files(&part_path, &meta_path)?;
             return Err(LlError::with_detail(
                 ErrorCode::Internal,
                 format!("sync temp file: {e}"),
             ));
         }
-        drop(file);
+        drop(file.into_std().await);
 
         if written != asset.size_bytes {
-            self.cleanup_partial_files(&part_path, &meta_path).await;
+            self.cleanup_partial_files(&part_path, &meta_path)?;
             return Err(LlError::with_detail(
                 ErrorCode::UpdateVerifyFail,
                 format!(
@@ -712,13 +745,17 @@ impl R2Updater {
                 actual = %actual_sha256,
                 "update installer SHA-256 mismatch"
             );
-            self.cleanup_partial_files(&part_path, &meta_path).await;
+            self.cleanup_partial_files(&part_path, &meta_path)?;
             return Err(LlError::with_detail(
                 ErrorCode::UpdateVerifyFail,
                 "SHA-256 verification failed",
             ));
         }
 
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            self.cleanup_partial_files(&part_path, &meta_path)?;
+            return Err(cancelled_download());
+        }
         installer::checked_channel(&self.config.download_dir, manifest.channel)?;
         installer::check_file_entry(&part_path)?;
         installer::check_file_entry(&final_path)?;
@@ -779,12 +816,14 @@ impl R2Updater {
         }
     }
 
-    async fn cleanup_partial_files(&self, part_path: &Path, meta_path: &Path) {
-        installer::remove_artifact(&self.config.download_dir, part_path);
-        installer::remove_artifact(&self.config.download_dir, meta_path);
-        if let Ok(mut guard) = self.active_partial.write() {
-            *guard = None;
-        }
+    fn cleanup_partial_files(&self, part_path: &Path, meta_path: &Path) -> Result<(), LlError> {
+        // Attempt both, retaining the registered paths for retry if either
+        // cannot be deleted. A failed cleanup must not look like a success.
+        let part = installer::remove_artifact_checked(&self.config.download_dir, part_path);
+        let meta = installer::remove_artifact_checked(&self.config.download_dir, meta_path);
+        part.and(meta)?;
+        *self.active_partial.write().map_err(|_| busy())? = None;
+        Ok(())
     }
 }
 
@@ -829,10 +868,9 @@ impl UpdaterPort for R2Updater {
         // Wait for the stream and its handles to be dropped before deleting on Windows.
         let _op = self.operation.lock().await;
         *self.verified.write().map_err(|_| busy())? = None;
-        let paths = self.active_partial.write().ok().and_then(|mut g| g.take());
+        let paths = self.active_partial.read().map_err(|_| busy())?.clone();
         if let Some((part_path, meta_path)) = paths {
-            installer::remove_artifact(&self.config.download_dir, &part_path);
-            installer::remove_artifact(&self.config.download_dir, &meta_path);
+            self.cleanup_partial_files(&part_path, &meta_path)?;
         }
         Ok(())
     }
@@ -871,6 +909,10 @@ fn validate_content_range(raw: Option<&str>, requested: u64) -> Result<u64, LlEr
         return Err(bad());
     }
     Ok(total)
+}
+
+fn cancelled_download() -> LlError {
+    LlError::with_detail(ErrorCode::InvalidState, "download cancelled by user")
 }
 
 fn busy() -> LlError {
@@ -1493,6 +1535,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn cancelling_after_a_written_chunk_closes_partial_handles_and_can_retry() {
+        struct PausedAfterChunk {
+            manifest: String,
+            payload: Vec<u8>,
+            attempts: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait]
+        impl HttpTransport for PausedAfterChunk {
+            async fn fetch_text(&self, _: &Url) -> Result<String, LlError> {
+                Ok(self.manifest.clone())
+            }
+            async fn download_stream(&self, _: &Url) -> Result<ByteStream, LlError> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Box::pin(
+                        futures_util::stream::iter(vec![Ok(self.payload[..128 * 1024].to_vec())])
+                            .chain(futures_util::stream::pending()),
+                    ))
+                } else {
+                    Ok(Box::pin(futures_util::stream::iter(vec![Ok(self
+                        .payload
+                        .clone())])))
+                }
+            }
+        }
+        let sk = SigningKey::generate(&mut OsRng);
+        let payload = vec![0x5C; 256 * 1024];
+        let manifest = make_signed_manifest(
+            &sk,
+            "2.0.0",
+            "https://updates.example.test/file",
+            &payload,
+            None,
+        );
+        let dir = temp_test_dir("cancel-after-chunk");
+        let mut cfg = R2UpdaterConfig::new(
+            Some("https://updates.example.test".into()),
+            "1.0.0",
+            dir.clone(),
+        );
+        cfg.verifying_key = sk.verifying_key().to_bytes();
+        let transport = Arc::new(PausedAfterChunk {
+            manifest: serde_json::to_string(&manifest).unwrap(),
+            payload: payload.clone(),
+            attempts: Default::default(),
+        });
+        let updater = Arc::new(R2Updater::with_transport_and_disk_probe(
+            cfg,
+            transport.clone(),
+            Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024)),
+        ));
+        updater.check(UpdateChannel::Stable).await.unwrap();
+        let first_chunk = Arc::new(tokio::sync::Notify::new());
+        let notify = first_chunk.clone();
+        updater.set_progress_callback(Some(Arc::new(move |p| {
+            if p.downloaded_bytes == 128 * 1024 {
+                notify.notify_one();
+            }
+        })));
+        let task = tokio::spawn({
+            let u = updater.clone();
+            let m = manifest.clone();
+            async move { u.download(&m).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(8), first_chunk.notified())
+            .await
+            .unwrap();
+        let (final_path, part, meta) = resolve_download_paths(
+            &dir,
+            manifest.channel,
+            &manifest.assets[current_platform_key()].file_name,
+        );
+        assert!(part.exists() && meta.exists() && !final_path.exists());
+        // The operation lock may only be released after all queued filesystem
+        // operations and the underlying no-delete-share Windows handles close.
+        tokio::time::timeout(std::time::Duration::from_secs(8), updater.cancel_download())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            task.await.unwrap().unwrap_err().code,
+            ErrorCode::InvalidState
+        );
+        assert!(!part.exists() && !meta.exists() && !final_path.exists());
+        assert!(updater.active_partial.read().unwrap().is_none());
+        assert!(updater.verified.read().unwrap().is_none());
+        let path = updater.download(&manifest).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), payload);
+        assert_eq!(transport.attempts.load(Ordering::SeqCst), 2);
+        assert!(!part.exists() && !meta.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn platform_installer_command_validation() {
         #[cfg(target_os = "macos")]
@@ -1726,6 +1861,181 @@ mod tests {
         assert_eq!(events.last().unwrap().percent, 100);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_truncated_resume_never_produces_a_verified_installer() {
+        // Exercise the same signed manifest, range validator, partial-file and
+        // receipt pipeline as production, using a local deterministic transport.
+        struct BadResumeTransport {
+            manifest: String,
+            header: &'static str,
+            body: Vec<u8>,
+            requests: Mutex<Vec<u64>>,
+        }
+        #[async_trait]
+        impl HttpTransport for BadResumeTransport {
+            async fn fetch_text(&self, _: &Url) -> Result<String, LlError> {
+                Ok(self.manifest.clone())
+            }
+            async fn download_stream(&self, url: &Url) -> Result<ByteStream, LlError> {
+                Ok(self.download_range_stream(url, 0).await?.stream)
+            }
+            async fn download_range_stream(
+                &self,
+                _: &Url,
+                start_byte: u64,
+            ) -> Result<RangeDownloadStream, LlError> {
+                self.requests.lock().unwrap().push(start_byte);
+                let total = validate_content_range(Some(self.header), start_byte)?;
+                Ok(RangeDownloadStream {
+                    stream: Box::pin(futures_util::stream::iter(vec![Ok(self.body.clone())])),
+                    resumed_from: start_byte,
+                    status_partial: true,
+                    total: Some(total),
+                })
+            }
+        }
+        let sk = SigningKey::generate(&mut OsRng);
+        let payload = b"0123456789";
+        let manifest = make_signed_manifest(
+            &sk,
+            "2.0.0",
+            "https://updates.example.test/file",
+            payload,
+            None,
+        );
+        let asset = &manifest.assets[current_platform_key()];
+        for (case, header, body) in [
+            ("wrong-offset", "bytes 3-9/10", &payload[4..]),
+            ("wrong-extent", "bytes 4-10/11", &payload[4..]),
+            ("short-body", "bytes 4-9/10", &payload[4..9]),
+            ("long-body", "bytes 4-9/10", &payload[3..]),
+        ] {
+            let dir = temp_test_dir(case);
+            let mut cfg = R2UpdaterConfig::new(
+                Some("https://updates.example.test".into()),
+                "1.0.0",
+                dir.clone(),
+            );
+            cfg.verifying_key = sk.verifying_key().to_bytes();
+            let transport = Arc::new(BadResumeTransport {
+                manifest: serde_json::to_string(&manifest).unwrap(),
+                header,
+                body: body.to_vec(),
+                requests: Mutex::default(),
+            });
+            let updater = R2Updater::with_transport_and_disk_probe(
+                cfg,
+                transport.clone(),
+                Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024)),
+            );
+            assert_eq!(
+                updater.check(UpdateChannel::Stable).await.unwrap(),
+                Some(manifest.clone())
+            );
+            let (final_path, part, meta) =
+                resolve_download_paths(&dir, manifest.channel, &asset.file_name);
+            std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+            std::fs::write(&part, &payload[..4]).unwrap();
+            std::fs::write(
+                &meta,
+                PartMetadata::from_manifest_asset(&manifest, asset)
+                    .to_json_string()
+                    .unwrap(),
+            )
+            .unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let captured = events.clone();
+            updater
+                .set_progress_callback(Some(Arc::new(move |p| captured.lock().unwrap().push(p))));
+            assert_eq!(
+                updater.download(&manifest).await.unwrap_err().code,
+                ErrorCode::UpdateVerifyFail,
+                "{case}"
+            );
+            assert_eq!(*transport.requests.lock().unwrap(), vec![4], "{case}");
+            assert!(
+                !final_path.exists() && !part.exists() && !meta.exists(),
+                "{case}"
+            );
+            assert!(updater.verified.read().unwrap().is_none(), "{case}");
+            assert!(
+                events.lock().unwrap().iter().all(|p| p.percent < 100),
+                "{case}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_to_beta_invalidates_previously_verified_stable_selection() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let payload = b"inert updater fixture";
+        let mut stable = make_signed_manifest_for_channel(
+            &sk,
+            UpdateChannel::Stable,
+            "2.0.0",
+            "https://updates.example.test/stable/file",
+            payload,
+        );
+        // The unsupported extension guarantees even a regression in the receipt
+        // gate cannot run an installer on the host. Assert the exact gate error.
+        stable
+            .assets
+            .get_mut(current_platform_key())
+            .unwrap()
+            .file_name = "stable.fixture".into();
+        stable.signature_ed25519 = None;
+        sign_update_manifest(&mut stable, &sk).unwrap();
+        let beta = make_signed_manifest_for_channel(
+            &sk,
+            UpdateChannel::Beta,
+            "2.1.0-beta.1",
+            "https://updates.example.test/beta/file",
+            payload,
+        );
+        let dir = temp_test_dir("switch-verified-channel");
+        let mut cfg = R2UpdaterConfig::new(
+            Some("https://updates.example.test".into()),
+            "1.0.0",
+            dir.clone(),
+        );
+        cfg.verifying_key = sk.verifying_key().to_bytes();
+        let transport = Arc::new(MockTransport::new(
+            serde_json::to_string(&stable).unwrap(),
+            vec![payload.to_vec()],
+        ));
+        let updater = R2Updater::with_transport_and_disk_probe(
+            cfg,
+            transport.clone(),
+            Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024)),
+        );
+        assert_eq!(
+            updater.check(UpdateChannel::Stable).await.unwrap(),
+            Some(stable.clone())
+        );
+        let path = updater.download(&stable).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert!(updater.verified.read().unwrap().is_some());
+        *transport.manifest_body.lock().unwrap() = Some(serde_json::to_string(&beta).unwrap());
+        assert_eq!(
+            updater.check(UpdateChannel::Beta).await.unwrap(),
+            Some(beta.clone())
+        );
+        assert_eq!(
+            updater.download(&stable).await.unwrap_err().code,
+            ErrorCode::UpdateVerifyFail
+        );
+        let err = updater.install_and_restart(&path).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::UpdateVerifyFail);
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("no verified installer is ready")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), payload); // stale file still exists; authorization does not.
+        assert!(updater.verified.read().unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
