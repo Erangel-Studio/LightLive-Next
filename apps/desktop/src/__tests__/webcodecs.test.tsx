@@ -14,6 +14,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
   let configuredArgs: VideoDecoderConfig[] = [];
   let decodedChunks: Array<{ type: string; timestamp: number }> = [];
   let mockQueueSize = 0;
+  let mockErrorCb: ((err: DOMException) => void) | null = null;
   let mockOutputCb: ((frame: VideoFrame) => void) | null = null;
 
   const origVideoDecoder = globalThis.VideoDecoder;
@@ -26,6 +27,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
     decodedChunks = [];
     mockQueueSize = 0;
     mockOutputCb = null;
+    mockErrorCb = null;
 
     vi.spyOn(ipcClient, "attachVideoChannel").mockImplementation(async (cb) => {
       packetHandler = cb;
@@ -54,6 +56,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
       state: DecoderState = "unconfigured";
       constructor(init: VideoDecoderInit) {
         mockOutputCb = init.output;
+        mockErrorCb = init.error;
       }
       get decodeQueueSize() {
         return mockQueueSize;
@@ -160,6 +163,10 @@ describe("WebCodecsCanvas renderer invariants", () => {
       } as unknown as VideoFrame);
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    const requestsBeforeErrors = vi.mocked(ipcClient.videoRequestKeyframe).mock.calls.length;
+    act(() => { for (let i = 0; i < 10; i++) mockErrorCb!(new DOMException("decode")); });
+    expect(vi.mocked(ipcClient.videoRequestKeyframe).mock.calls.length).toBeLessThanOrEqual(requestsBeforeErrors + 1);
 
     // 5. After 2,000 ms without new decoded frames while focused, reports decoder stall
     await act(async () => { await vi.advanceTimersByTimeAsync(2250); });

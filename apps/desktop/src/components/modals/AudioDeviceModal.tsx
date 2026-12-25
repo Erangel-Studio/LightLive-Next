@@ -34,8 +34,9 @@ export function AudioDeviceModal() {
     void ipcClient.audioListDevices().then((list) => {
       if (!active) return;
       setDevices(list);
-      setSelectedInput(list.inputs.find((d) => d.id === settings.audio.preferredInputId)?.id ?? list.inputs.find((d) => d.isDefault)?.id ?? list.inputs[0]?.id ?? "");
-      setSelectedOutput(list.outputs.find((d) => d.id === settings.audio.preferredOutputId)?.id ?? list.outputs.find((d) => d.isDefault)?.id ?? list.outputs[0]?.id ?? "");
+      const currentAudio = useAppStore.getState().settings.audio;
+      setSelectedInput(list.inputs.find((d) => d.id === currentAudio.preferredInputId)?.id ?? list.inputs.find((d) => d.isDefault)?.id ?? list.inputs[0]?.id ?? "");
+      setSelectedOutput(list.outputs.find((d) => d.id === currentAudio.preferredOutputId)?.id ?? list.outputs.find((d) => d.isDefault)?.id ?? list.outputs[0]?.id ?? "");
     }).catch((err) => { if (active) setDeviceError(extractErrorMessage(err)); });
     return () => {
       active = false;

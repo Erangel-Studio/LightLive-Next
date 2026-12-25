@@ -59,6 +59,13 @@ describe("annexb 24-byte VideoFramePacket & SPS parser", () => {
     // Truncated payload
     expect(parseVideoFramePacket(valid.subarray(0, valid.byteLength - 1))).toBeNull();
 
+    const zeroWidth = new Uint8Array(valid);
+    new DataView(zeroWidth.buffer).setUint16(8, 0, true);
+    expect(parseVideoFramePacket(zeroWidth)).toBeNull();
+    const unsafeTimestamp = new Uint8Array(valid);
+    new DataView(unsafeTimestamp.buffer).setBigUint64(12, BigInt(Number.MAX_SAFE_INTEGER) + 1n, true);
+    expect(parseVideoFramePacket(unsafeTimestamp)).toBeNull();
+
     // Too short header
     expect(parseVideoFramePacket(new Uint8Array(10))).toBeNull();
   });
