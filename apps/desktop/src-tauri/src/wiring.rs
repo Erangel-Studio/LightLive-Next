@@ -66,68 +66,144 @@ pub const EVENT_MEDIA_STATS: &str = "ll://media_stats";
 pub type SharedOutboundSignalRx = Arc<AsyncMutex<mpsc::UnboundedReceiver<OutboundSignal>>>;
 pub type SharedInboundMediaRx = Arc<AsyncMutex<mpsc::UnboundedReceiver<InboundMediaEvent>>>;
 
-/// Keeps the OS display/system awake while microphone is open or screen sharing is active.
+/// OS resource and logical state are transitioned under the same lock. A
+/// release cannot overtake an in-flight acquisition or leave an orphan.
+trait WakeBackend: Send {
+    fn acquire(&mut self) -> bool;
+    fn release(&mut self);
+}
+struct WakeState {
+    active: bool,
+    backend: Box<dyn WakeBackend>,
+}
 pub struct WakeLockGuard {
-    enable_os_hooks: bool,
-    active: AtomicBool,
-    #[cfg(target_os = "macos")]
-    child: Mutex<Option<std::process::Child>>,
+    state: Mutex<WakeState>,
 }
 
 impl WakeLockGuard {
     pub fn new(enable_os_hooks: bool) -> Self {
-        Self {
-            enable_os_hooks,
-            active: AtomicBool::new(false),
-            #[cfg(target_os = "macos")]
-            child: Mutex::new(None),
-        }
+        let backend: Box<dyn WakeBackend> = if enable_os_hooks {
+            Box::new(NativeWakeBackend::default())
+        } else {
+            Box::new(SimulatedWakeBackend)
+        };
+        Self::with_backend(backend)
+    }
+
+    fn with_backend(backend: Box<dyn WakeBackend>) -> Self {
+        Self { state: Mutex::new(WakeState { active: false, backend }) }
     }
 
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
     }
 
     pub fn set_needed(&self, needed: bool) {
-        let prev = self.active.swap(needed, Ordering::SeqCst);
-        if prev == needed || !self.enable_os_hooks {
-            return;
-        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active == needed { return; }
         if needed {
-            self.acquire_os();
+            state.active = state.backend.acquire();
+            if !state.active {
+                tracing::warn!("Unable to acquire OS wake assertion");
+            }
         } else {
-            self.release_os();
+            state.backend.release();
+            state.active = false;
         }
     }
+}
 
+impl Drop for WakeLockGuard {
+    fn drop(&mut self) {
+        // Always release the owned resource, even if a failed acquisition
+        // left no logical assertion. Backend release is idempotent.
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        state.backend.release();
+        state.active = false;
+    }
+}
+
+struct SimulatedWakeBackend;
+impl WakeBackend for SimulatedWakeBackend {
+    fn acquire(&mut self) -> bool { true }
+    fn release(&mut self) {}
+}
+
+#[derive(Default)]
+struct NativeWakeBackend {
     #[cfg(target_os = "macos")]
-    fn acquire_os(&self) {
-        let pid = std::process::id().to_string();
-        if let Ok(child) = std::process::Command::new("caffeinate")
-            .args(["-d", "-i", "-w", &pid])
-            .spawn()
-        {
-            if let Ok(mut guard) = self.child.lock() {
-                if let Some(mut old) = guard.replace(child) {
-                    let _ = old.kill();
-                    let _ = old.wait();
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn release_os(&self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-
+    child: Option<std::process::Child>,
     #[cfg(target_os = "windows")]
-    fn acquire_os(&self) {
+    assertion: Option<ThreadWakeAssertion>,
+}
+
+#[cfg(target_os = "macos")]
+impl WakeBackend for NativeWakeBackend {
+    fn acquire(&mut self) -> bool {
+        let pid = std::process::id().to_string();
+        match std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-d", "-i", "-w", &pid]).spawn() {
+            Ok(child) => {
+                self.release();
+                self.child = Some(child);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Windows execution-state assertions are per-thread, not per-process.
+/// Own a dedicated worker from acquisition to release rather than executing
+/// the two calls on unrelated async executor threads.
+#[cfg(any(target_os = "windows", test))]
+struct ThreadWakeAssertion {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ThreadWakeAssertion {
+    fn start(set_state: impl Fn(bool) -> bool + Send + 'static) -> Option<Self> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+        let (stop, stop_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("ll-wake-assertion".into()).spawn(move || {
+            let acquired = set_state(true);
+            let caller_alive = ready_tx.send(acquired).is_ok();
+            if acquired {
+                if caller_alive { let _ = stop_rx.recv(); }
+                // Restore state on the same thread that acquired it, even
+                // if the caller disappeared during startup.
+                let _ = set_state(false);
+            }
+        }).ok()?;
+        if ready_rx.recv().ok() == Some(true) {
+            Some(Self { stop, thread: Some(thread) })
+        } else {
+            let _ = thread.join();
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Drop for ThreadWakeAssertion {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WakeBackend for NativeWakeBackend {
+    fn acquire(&mut self) -> bool {
         const ES_CONTINUOUS: u32 = 0x8000_0000;
         const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
         const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
@@ -135,34 +211,20 @@ impl WakeLockGuard {
         extern "system" {
             fn SetThreadExecutionState(es_flags: u32) -> u32;
         }
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
-        }
+        self.assertion = ThreadWakeAssertion::start(|needed| unsafe {
+            let flags = ES_CONTINUOUS | if needed { ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { 0 };
+            SetThreadExecutionState(flags) != 0
+        });
+        self.assertion.is_some()
     }
 
-    #[cfg(target_os = "windows")]
-    fn release_os(&self) {
-        const ES_CONTINUOUS: u32 = 0x8000_0000;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn SetThreadExecutionState(es_flags: u32) -> u32;
-        }
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS);
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn acquire_os(&self) {}
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn release_os(&self) {}
+    fn release(&mut self) { drop(self.assertion.take()); }
 }
 
-impl Drop for WakeLockGuard {
-    fn drop(&mut self) {
-        self.set_needed(false);
-    }
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+impl WakeBackend for NativeWakeBackend {
+    fn acquire(&mut self) -> bool { false }
+    fn release(&mut self) {}
 }
 
 /// Clean default mock audio pipeline ready for Wave 1-Merge replacement by `ll-audio`.
@@ -716,20 +778,16 @@ impl AppRuntime {
     }
 
     pub fn refresh_wake_lock(&self) {
-        let needed = self
-            .session
-            .read()
-            .map(|s| {
-                let in_room = s.phase == RoomPhase::Active || s.phase == RoomPhase::Reconnecting;
-                let mic_open = !s.local_voice.muted;
-                let sharing = s
-                    .coord
-                    .as_ref()
-                    .is_some_and(|c| c.share.status == ShareCoordStatus::Active);
-                in_room && (mic_open || sharing)
-            })
-            .unwrap_or(false);
-        self.wake_lock.set_needed(needed);
+        if let Ok(session) = self.session.read() {
+            // Keep the session read lock until resource transition completes:
+            // a delayed active snapshot cannot reacquire after room teardown.
+            let in_room = matches!(session.phase, RoomPhase::Active | RoomPhase::Reconnecting);
+            let mic_open = !session.local_voice.muted;
+            let sharing = session.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active);
+            self.wake_lock.set_needed(in_room && (mic_open || sharing));
+        } else {
+            self.wake_lock.set_needed(false);
+        }
     }
 
     pub fn ui_snapshot(&self) -> AppUiSnapshot {
@@ -1647,6 +1705,12 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     /// Generates an allowlisted + second-layer regex-audited diagnostic JSON string.
     pub async fn build_sanitized_diagnostic_json(&self) -> String {
         let media = self.media.collect_stats().await;
+        // An empty degradation list is not proof of working processing.
+        // Query the backend's explicit reported status without opening a device;
+        // a mock-only or unsupported runtime has no verified processing.
+        let processing = if cfg!(any(target_os = "macos", target_os = "windows")) {
+            self.native_audio.as_ref().map(|pipeline| pipeline.processing_status())
+        } else { None };
         let (report, secrets) = {
             let sess = self.session.read().expect("session lock");
             let peer_count = sess.coord.as_ref().map_or(0, |c| c.peers.len());
@@ -1714,21 +1778,9 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 control_active,
                 muted: sess.local_voice.muted,
                 mic_perm: sess.local_voice.mic_perm,
-                aec_active: !sess
-                    .local_voice
-                    .processing_degraded
-                    .iter()
-                    .any(|s| s == "aec"),
-                ns_active: !sess
-                    .local_voice
-                    .processing_degraded
-                    .iter()
-                    .any(|s| s == "ns"),
-                agc_active: !sess
-                    .local_voice
-                    .processing_degraded
-                    .iter()
-                    .any(|s| s == "agc"),
+                aec_active: processing.as_ref().is_some_and(|p| p.aec_active),
+                ns_active: processing.as_ref().is_some_and(|p| p.ns_active),
+                agc_active: processing.as_ref().is_some_and(|p| p.agc_active),
                 output_switched_count: self.output_switched_count.load(Ordering::SeqCst),
                 media,
                 timeline,
@@ -1805,6 +1857,146 @@ pub fn os_version_string() -> String {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         std::env::consts::OS.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod wake_and_diagnostic_tests {
+    use super::*;
+    use std::sync::mpsc as sync_mpsc;
+
+    struct BlockingBackend {
+        entered: sync_mpsc::Sender<()>,
+        proceed: sync_mpsc::Receiver<()>,
+        live: Arc<AtomicU32>,
+    }
+    impl WakeBackend for BlockingBackend {
+        fn acquire(&mut self) -> bool {
+            self.entered.send(()).unwrap();
+            self.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+            self.live.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn release(&mut self) { self.live.store(0,Ordering::SeqCst); }
+    }
+
+    #[test]
+    fn wake_acquire_and_release_are_one_serialized_resource_transition() {
+        let (entered_tx,entered_rx)=sync_mpsc::channel();
+        let (proceed_tx,proceed_rx)=sync_mpsc::channel();
+        let (released_tx,released_rx)=sync_mpsc::channel();
+        let live=Arc::new(AtomicU32::new(0));
+        let guard=WakeLockGuard::with_backend(Box::new(BlockingBackend{
+            entered:entered_tx,proceed:proceed_rx,live:live.clone(),
+        }));
+        std::thread::scope(|scope|{
+            scope.spawn(||guard.set_needed(true));
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(guard.state.try_lock().is_err(),"resource acquire must hold the state lock");
+            scope.spawn(||{guard.set_needed(false);released_tx.send(()).unwrap();});
+            proceed_tx.send(()).unwrap();
+            released_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        assert!(!guard.is_active());
+        assert_eq!(live.load(Ordering::SeqCst),0,"the release must clean the newly acquired resource");
+    }
+
+    #[test]
+    fn wake_refresh_cannot_reacquire_after_a_concurrent_room_exit() {
+        let dir = std::env::temp_dir().join(format!("ll-wake-refresh-{}",uuid::Uuid::now_v7()));
+        let mut rt=AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
+        let (entered_tx,entered_rx)=sync_mpsc::channel();
+        let (proceed_tx,proceed_rx)=sync_mpsc::channel();
+        let live=Arc::new(AtomicU32::new(0));
+        rt.wake_lock=Arc::new(WakeLockGuard::with_backend(Box::new(BlockingBackend{
+            entered:entered_tx,proceed:proceed_rx,live:live.clone(),
+        })));
+        {
+            let mut session=rt.session.write().unwrap();
+            session.phase=RoomPhase::Active;
+            session.local_voice.muted=false;
+        }
+        std::thread::scope(|scope|{
+            scope.spawn(||rt.refresh_wake_lock());
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(rt.session.try_write().is_err(),"stale wake decision cannot escape its session read lock");
+            scope.spawn(|| {
+                rt.session.write().unwrap().leave_room();
+                rt.refresh_wake_lock();
+            });
+            proceed_tx.send(()).unwrap();
+        });
+        assert!(!rt.wake_lock.is_active());
+        assert_eq!(live.load(Ordering::SeqCst),0);
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    struct RetryBackend {
+        attempts: Arc<AtomicU32>,
+        live: Arc<AtomicBool>,
+    }
+    impl WakeBackend for RetryBackend {
+        fn acquire(&mut self) -> bool {
+            let success=self.attempts.fetch_add(1,Ordering::SeqCst)>0;
+            self.live.store(success,Ordering::SeqCst);
+            success
+        }
+        fn release(&mut self) {self.live.store(false,Ordering::SeqCst);}
+    }
+
+    #[test]
+    fn unsuccessful_acquire_is_not_reported_active_and_drop_always_releases() {
+        let attempts=Arc::new(AtomicU32::new(0));
+        let live=Arc::new(AtomicBool::new(false));
+        {
+            let guard=WakeLockGuard::with_backend(Box::new(RetryBackend{attempts:attempts.clone(),live:live.clone()}));
+            guard.set_needed(true);
+            assert!(!guard.is_active());
+            guard.set_needed(true);
+            assert!(guard.is_active());
+            guard.set_needed(true);
+            assert_eq!(attempts.load(Ordering::SeqCst),2);
+            assert!(live.load(Ordering::SeqCst));
+        }
+        assert!(!live.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn execution_state_worker_sets_and_clears_on_same_thread() {
+        let (tx,rx)=sync_mpsc::channel();
+        let caller=std::thread::current().id();
+        // Substitute a recorder for the Windows execution-state API. The
+        // exact worker lifetime is exercised without changing device power.
+        let assertion=ThreadWakeAssertion::start(move |needed|{
+            tx.send((needed,std::thread::current().id())).unwrap();
+            true
+        }).expect("synthetic execution state");
+        let (needed,worker)=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(needed);
+        assert_ne!(worker,caller);
+        std::thread::spawn(move ||drop(assertion)).join().unwrap();
+        let (needed,released_on)=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!needed);
+        assert_eq!(released_on,worker,"Windows state must be cleared on its owner thread");
+
+        assert!(ThreadWakeAssertion::start(|_|false).is_none());
+    }
+
+    #[tokio::test]
+    async fn diagnostic_does_not_infer_three_a_from_empty_degradation_flags() {
+        let dir = std::env::temp_dir().join(format!("ll-diag-3a-{}",uuid::Uuid::now_v7()));
+        let rt=AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
+        {
+            let mut session=rt.session.write().unwrap();
+            session.phase=RoomPhase::Active;
+            session.local_voice.muted=false;
+            session.local_voice.processing_degraded.clear();
+        }
+        let report:serde_json::Value=serde_json::from_str(&rt.build_sanitized_diagnostic_json().await).unwrap();
+        assert_eq!(report["aecActive"],json!(false));
+        assert_eq!(report["nsActive"],json!(false));
+        assert_eq!(report["agcActive"],json!(false));
+        let _=std::fs::remove_dir_all(dir);
     }
 }
 
