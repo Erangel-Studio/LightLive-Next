@@ -1854,6 +1854,42 @@ mod pcm_gate_tests {
     }
 
     #[test]
+    fn pcm_delivery_critical_section_serializes_producer_cutoff() {
+        let dir = std::env::temp_dir().join(format!("ll-pcm-race-{}", uuid::Uuid::now_v7()));
+        let rt = AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
+        let room = rt.begin_room_operation();
+        rt.session.write().unwrap().phase = RoomPhase::Active;
+        let producer=rt.share_audio_generation.load(Ordering::Acquire);
+        let deliveries=AtomicU32::new(0);
+        let (entered_tx,entered_rx)=std::sync::mpsc::channel();
+        let (release_tx,release_rx)=std::sync::mpsc::channel();
+        let (cut_tx,cut_rx)=std::sync::mpsc::channel();
+        std::thread::scope(|scope|{
+            let rt_ref=&rt;
+            let deliveries_ref=&deliveries;
+            scope.spawn(move || {
+                rt_ref.with_current_pcm_gate(room,producer,PcmGateKind::Share,|_|{
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    deliveries_ref.fetch_add(1,Ordering::SeqCst);
+                }).unwrap().unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            // The producer has passed validation but not finished delivery.
+            // Cutoff cannot race past the native injection critical section.
+            assert!(rt.local_sender_gate.try_lock().is_err());
+            scope.spawn(|| { rt.cut_local_sender(); cut_tx.send(()).unwrap(); });
+            release_tx.send(()).unwrap();
+            cut_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(rt.with_current_pcm_gate(room,producer,PcmGateKind::Share,|_|{
+                deliveries.fetch_add(1,Ordering::SeqCst);
+            }).is_err());
+        });
+        assert_eq!(deliveries.load(Ordering::SeqCst),1);
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn native_pcm_poll_once_drops_pending_future_without_delivering() {
         struct PendingDelivery<'a> {
             polls: &'a Cell<u32>,
