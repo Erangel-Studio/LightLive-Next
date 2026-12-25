@@ -1283,8 +1283,7 @@ pub async fn share_start_impl(
     let hide_mirror = source_kind == ShareSourceKind::Display
         && runtime.capture.is_self_window_on_display(&source_id);
 
-    if runtime.has_live_signaling() {
-        if !runtime.send_signaling(
+    if runtime.has_live_signaling() && !runtime.send_signaling(
             "share_start",
             json!({
                 "presetId": preset_id,
@@ -1294,7 +1293,9 @@ pub async fn share_start_impl(
                 "displayHeight": height,
                 "hasAudio": with_audio,
             }),
-        ) { runtime.stop_local_share().await; return Err(LlError::new(ErrorCode::SignalingTimeout)); }
+        ) {
+        runtime.stop_local_share().await;
+        return Err(LlError::new(ErrorCode::SignalingTimeout));
     }
 
     if runtime.real_media.is_some() {

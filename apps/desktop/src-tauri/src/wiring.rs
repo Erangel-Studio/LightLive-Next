@@ -367,6 +367,8 @@ impl MediaEnginePort for MockMediaEngine {
     }
 }
 
+type SharePcmFrame = (u64, u64, Vec<i16>);
+
 /// Core runtime state managed by Tauri (`tauri::State<Arc<AppRuntime>>`).
 pub struct AppRuntime {
     pub app_version: String,
@@ -383,7 +385,7 @@ pub struct AppRuntime {
     pub share_audio_pid: Mutex<Option<u32>>,
     pub selected_share_audio_pid: Mutex<Option<u32>>,
     pub share_audio_generation: AtomicU64,
-    pub share_pcm_sender: Mutex<Option<mpsc::Sender<(u64,u64,Vec<i16>)>>>,
+    pub share_pcm_sender: Mutex<Option<mpsc::Sender<SharePcmFrame>>>,
     pub mic_generation: AtomicU64,
 
 
@@ -856,7 +858,7 @@ impl AppRuntime {
                     && inner.x.checked_add(inner.width-1).zip(inner.y.checked_add(inner.height-1))
                         .is_some_and(|(x,y)|outer.contains(inner.x,inner.y)&&outer.contains(x,y))
                 });
-                if let Some(_)=display {
+                if display.is_some() {
                     if !valid {
                         invalid_pending=pending_display.is_some();
                         self.grant_generation.fetch_add(1,Ordering::SeqCst);
