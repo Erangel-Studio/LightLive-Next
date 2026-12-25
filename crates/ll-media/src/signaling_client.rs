@@ -17,7 +17,10 @@ use ll_proto::{
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch, Mutex};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    protocol::{frame::coding::CloseCode, CloseFrame},
+    Message,
+};
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
@@ -66,13 +69,46 @@ pub enum SignalingEvent {
     },
 }
 
+/// Application close codes distinguish deliberate room leave from recoverable
+/// transport loss. A handle drop is reconnectable; an explicit leave wins over
+/// a pending transient close and is never downgraded by Drop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CloseIntent {
+    Running,
+    Reconnect,
+    Leave,
+}
+
+impl CloseIntent {
+    fn frame(self) -> CloseFrame {
+        let (code, reason) = match self {
+            Self::Leave => (4000, "Room left"),
+            Self::Running | Self::Reconnect => (4006, "Reconnect"),
+        };
+        CloseFrame {
+            code: CloseCode::from(code),
+            reason: reason.into(),
+        }
+    }
+}
+
+fn request_close(tx: &watch::Sender<CloseIntent>, requested: CloseIntent) {
+    tx.send_if_modified(|intent| {
+        if *intent == CloseIntent::Leave || *intent == requested {
+            return false;
+        }
+        *intent = requested;
+        true
+    });
+}
+
 /// Active signaling connection handle stored by the desktop runtime.
 pub struct SignalingHandle {
     pub self_peer_id: PeerId,
     pub resume_token: String,
     pub initial_snapshot: RoomCoordSnapshot,
     outbound_tx: mpsc::UnboundedSender<String>,
-    cancel_tx: watch::Sender<bool>,
+    cancel_tx: watch::Sender<CloseIntent>,
 }
 
 impl SignalingHandle {
@@ -93,9 +129,15 @@ impl SignalingHandle {
         })
     }
 
-    /// Gracefully stops the background WebSocket & SDP/ICE driver task.
+    /// Stops the driver while allowing short-lived same-room resume.
     pub fn close(&self) {
-        let _ = self.cancel_tx.send(true);
+        request_close(&self.cancel_tx, CloseIntent::Reconnect);
+    }
+
+    /// Deliberate user room exit. Tell the server to revoke this membership
+    /// immediately rather than reserving it for a reconnection grace period.
+    pub fn leave(&self) {
+        request_close(&self.cancel_tx, CloseIntent::Leave);
     }
 }
 
@@ -575,7 +617,7 @@ pub async fn connect_and_drive_signaling_with_resume(
 
     // 7. Spawn background WebSocket + MediaEngine signal pump
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (cancel_tx, mut cancel_rx) = watch::channel(CloseIntent::Running);
 
     let driver_self_id = self_peer_id.clone();
     let driver_token = resume_token.clone();
@@ -591,10 +633,11 @@ pub async fn connect_and_drive_signaling_with_resume(
         loop {
             tokio::select! {
                 _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
-                        break;
-                    }
+                    // Copy the intent out of the watch lock before the socket await.
+                    // If the last handle disappeared without a value, treat as reconnect.
+                    let intent = *cancel_rx.borrow_and_update();
+                    let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(Some(intent.frame()))).await;
+                    break;
                 }
                 Some(txt) = outbound_rx.recv() => {
                     if let Err(err) = ws.send(Message::Text(txt.into())).await {
@@ -749,6 +792,22 @@ pub async fn connect_and_drive_signaling_with_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_leave_close_code_wins_over_transient_drop() {
+        let (tx, mut rx) = watch::channel(CloseIntent::Running);
+        assert_eq!(u16::from((*rx.borrow()).frame().code), 4006);
+        request_close(&tx, CloseIntent::Reconnect);
+        assert_eq!(*rx.borrow_and_update(), CloseIntent::Reconnect);
+        assert_eq!(u16::from((*rx.borrow()).frame().code), 4006);
+        request_close(&tx, CloseIntent::Leave);
+        // Drop after explicit room exit must not downgrade its close code.
+        request_close(&tx, CloseIntent::Reconnect);
+        assert_eq!(*rx.borrow_and_update(), CloseIntent::Leave);
+        let frame = (*rx.borrow()).frame();
+        assert_eq!(u16::from(frame.code), 4000);
+        assert_eq!(frame.reason.as_str(), "Room left");
+    }
 
     #[test]
     fn build_room_ws_url_converts_http_and_https_cleanly() {
