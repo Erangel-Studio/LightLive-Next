@@ -1,10 +1,12 @@
 import { create } from "zustand";
-import { ipcClient } from "../ipc/client";
+import { ipcClient, isTauriRuntime } from "../ipc/client";
 import {
   DEFAULT_LOCAL_SETTINGS,
   INITIAL_UI_SNAPSHOT,
   type AppUiSnapshot,
   type AudioLevelsPayload,
+  type EntryRequestPayload,
+  type EntryWaitingPayload,
   type LocalSettings,
   type MediaStatsPayload,
   type PermissionsState,
@@ -40,6 +42,7 @@ export interface EscapeResult {
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let toastSeq = 0;
+let fullscreenGeneration = 0;
 let revealKeyTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearRevealTimer() {
@@ -87,10 +90,13 @@ export interface AppStoreState {
   chatSending: boolean;
   localPreviewExpanded: boolean;
   decoderStallNotice: boolean;
+  videoFrameAvailable: boolean;
 
   // Lobby memory-only draft & error
   lobbyDraftKey: string;
   lobbyError: string | null;
+  waitingEntry: EntryWaitingPayload | null;
+  entryRequests: EntryRequestPayload[];
 
   // 10s revealed room key (auto-clears immediately when snapshot.canRevealKey turns false)
   revealedKey: string | null;
@@ -118,6 +124,7 @@ export interface AppStoreState {
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setFullscreen: (enabled: boolean) => void;
+  syncFullscreen: (actual: boolean) => void;
   setFullscreenChatOpen: (open: boolean) => void;
   setFullscreenStatsOpen: (open: boolean) => void;
   setLightboxMsgId: (msgId: string | null) => void;
@@ -129,12 +136,16 @@ export interface AppStoreState {
   setSelectedPreset: (preset: QualityPresetId) => void;
   setLocalPreviewExpanded: (expanded: boolean) => void;
   setDecoderStallNotice: (visible: boolean) => void;
+  setVideoFrameAvailable: (shareEpoch: number, available: boolean) => void;
   clearUnreadChat: () => void;
   setChatDraft: (draft: string) => void;
   setChatSending: (sending: boolean) => void;
 
   setLobbyDraftKey: (key: string) => void;
   setLobbyError: (err: string | null) => void;
+  setWaitingEntry: (entry: EntryWaitingPayload | null) => void;
+  addEntryRequest: (entry: EntryRequestPayload) => void;
+  removeEntryRequest: (requestId: string) => void;
 
   setRevealedKey: (plainKey: string, durationMs?: number) => void;
   clearRevealedKey: () => void;
@@ -186,9 +197,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   chatSending: false,
   localPreviewExpanded: false,
   decoderStallNotice: false,
+  videoFrameAvailable: false,
 
   lobbyDraftKey: "",
   lobbyError: null,
+  waitingEntry: null,
+  entryRequests: [],
 
   revealedKey: null,
   revealedKeyExpiresAtMs: null,
@@ -235,9 +249,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       nextFullscreen = false;
       nextFullscreenChat = false;
       nextFullscreenStats = false;
-      void ipcClient.windowSetFullscreen(false);
+      fullscreenGeneration += 1;
+      void ipcClient.windowSetFullscreen(false).catch((err) => get().showToast(String(err), "warn"));
     }
 
+    const roomChanged = prev.snapshot.imgBaseUrl !== next.imgBaseUrl || prev.snapshot.selfPeerId !== next.selfPeerId;
+    const phaseChanged = prev.snapshot.phase !== next.phase;
+    const shareChanged = prev.snapshot.coord?.share.shareEpoch !== next.coord?.share.shareEpoch;
+    const clearStats = roomChanged || phaseChanged || shareChanged || next.phase !== "active";
     const controlEnded =
       next.coord?.control.status !== "active" && next.coord?.control.status !== "paused";
     const enteredFocus = next.localControl.viewMode === "l3b_active";
@@ -255,6 +274,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     set({
       snapshot: next,
+      waitingEntry: next.phase === "connecting" ? prev.waitingEntry : null,
+      entryRequests: next.phase === "active" && !roomChanged ? prev.entryRequests : [],
+      audioLevels: clearStats ? { ...DEFAULT_AUDIO_LEVELS, peerSpeaking: {} } : prev.audioLevels,
+      mediaStats: clearStats ? null : prev.mediaStats,
+      videoFrameAvailable: clearStats ? false : prev.videoFrameAvailable,
       revealedKey: shouldClearKey ? null : prev.revealedKey,
       revealedKeyExpiresAtMs: shouldClearKey ? null : prev.revealedKeyExpiresAtMs,
       isFullscreen: nextFullscreen,
@@ -267,12 +291,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           : prev.decoderStallNotice,
       unreadChatCount: nextUnread,
       chatDraft: next.phase === "lobby" ? "" : prev.chatDraft,
-      chatSending: next.phase === "lobby" ? false : prev.chatSending,
+      chatSending: next.phase === "lobby" || roomChanged ? false : prev.chatSending,
     });
   },
 
-  setAudioLevels: (levels) => set({ audioLevels: levels }),
-  setMediaStats: (stats) => set({ mediaStats: stats }),
+  setAudioLevels: (levels) => {
+    const snap = get().snapshot;
+    if (snap.phase !== "active") return;
+    if ((isTauriRuntime() || levels.roomSessionId !== undefined) && levels.roomSessionId !== snap.imgBaseUrl) return;
+    set({ audioLevels: levels });
+  },
+  setMediaStats: (stats) => {
+    if (stats === null) { set({ mediaStats: null }); return; }
+    const snap = get().snapshot;
+    if (snap.phase !== "active") return;
+    if ((isTauriRuntime() || stats.roomSessionId !== undefined) && stats.roomSessionId !== snap.imgBaseUrl) return;
+    if (stats.shareEpoch !== undefined && stats.shareEpoch !== snap.coord?.share.shareEpoch) return;
+    set({ mediaStats: stats });
+  },
   setSettings: (settings) =>
     set({
       settings,
@@ -307,12 +343,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setFullscreen: (enabled) => {
-    set({
-      isFullscreen: enabled,
-      fullscreenChatOpen: enabled ? false : false,
-      fullscreenStatsOpen: false,
+    const generation = ++fullscreenGeneration;
+    if (!isTauriRuntime()) { get().syncFullscreen(enabled); return; }
+    void ipcClient.windowSetFullscreen(enabled).then((actual) => {
+      if (generation !== fullscreenGeneration) return;
+      get().syncFullscreen(actual);
+      if (actual !== enabled) get().showToast("窗口未能切换全屏状态", "warn");
+    }).catch((err) => {
+      if (generation === fullscreenGeneration) get().showToast(String(err), "warn");
     });
-    void ipcClient.windowSetFullscreen(enabled);
+  },
+  syncFullscreen: (actual) => {
+    if (actual && get().snapshot.coord?.share.status !== "active") {
+      if (isTauriRuntime()) void ipcClient.windowSetFullscreen(false).catch((err) => get().showToast(String(err), "warn"));
+      return;
+    }
+    if (actual === get().isFullscreen) return;
+    set({ isFullscreen: actual, fullscreenChatOpen: false, fullscreenStatsOpen: false });
   },
 
   setFullscreenChatOpen: (open) =>
@@ -341,12 +388,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setSelectedPreset: (preset) => set({ selectedPreset: preset }),
   setLocalPreviewExpanded: (expanded) => set({ localPreviewExpanded: expanded }),
   setDecoderStallNotice: (visible) => set({ decoderStallNotice: visible }),
+  setVideoFrameAvailable: (epoch, available) => {
+    const state = get();
+    if (state.snapshot.coord?.share.shareEpoch !== epoch || state.videoFrameAvailable === available) return;
+    set({ videoFrameAvailable: available });
+  },
   clearUnreadChat: () => set({ unreadChatCount: 0 }),
   setChatDraft: (draft) => set({ chatDraft: draft }),
   setChatSending: (sending) => set({ chatSending: sending }),
 
   setLobbyDraftKey: (key) => set({ lobbyDraftKey: key }),
   setLobbyError: (err) => set({ lobbyError: err }),
+  setWaitingEntry: (entry) => set({ waitingEntry: entry }),
+  addEntryRequest: (entry) => {
+    if (get().snapshot.phase !== "active") return;
+    set((s) => ({ entryRequests: [...s.entryRequests.filter((e) => e.requestId !== entry.requestId), entry] }));
+    if (get().isFullscreen) get().setFullscreen(false);
+  },
+  removeEntryRequest: (requestId) => set((s) => ({ entryRequests: s.entryRequests.filter((e) => e.requestId !== requestId) })),
 
   setRevealedKey: (plainKey, durationMs = 10_000) => {
     if (!get().snapshot.canRevealKey) {
@@ -416,18 +475,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           // ignore
         }
       }
-      void ipcClient.ctrlSetFocus({ focused: false, relativeMouse: false });
+      void ipcClient.ctrlSetFocus({ focused: false, relativeMouse: false }).catch((err) => get().showToast(String(err), "warn"));
       return { handled: true, level: 2, action: "release_control_focus" };
     }
 
     // Level 3: Exit immersive fullscreen
     if (state.isFullscreen) {
-      set({
-        isFullscreen: false,
-        fullscreenChatOpen: false,
-        fullscreenStatsOpen: false,
-      });
-      void ipcClient.windowSetFullscreen(false);
+      get().setFullscreen(false);
       return { handled: true, level: 3, action: "exit_fullscreen" };
     }
 
@@ -445,6 +499,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   resetForTests: () => {
+    fullscreenGeneration += 1;
     clearRevealTimer();
     clearToastTimer();
     set({
@@ -469,12 +524,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       sharePresetMenuOpen: false,
       selectedPreset: "office_1080p30",
       unreadChatCount: 0,
-  chatDraft: "",
-  chatSending: false,
+      chatDraft: "",
+      chatSending: false,
       localPreviewExpanded: false,
       decoderStallNotice: false,
+      videoFrameAvailable: false,
       lobbyDraftKey: "",
       lobbyError: null,
+      waitingEntry: null,
+      entryRequests: [],
       revealedKey: null,
       revealedKeyExpiresAtMs: null,
       toast: null,

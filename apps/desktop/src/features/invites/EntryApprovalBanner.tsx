@@ -59,7 +59,7 @@ export function EntryApprovalBanner({
   }
 
   const remainingSec = Math.max(0, Math.ceil((current.expiresAtMs - nowMs) / 1000));
-  const isBusy = busyRequestId === current.requestId;
+  const isBusy = busyRequestId === current.requestId || remainingSec === 0;
   const queuedMore = Math.max(0, requests.length - 1);
 
   const handleDeny = async () => {

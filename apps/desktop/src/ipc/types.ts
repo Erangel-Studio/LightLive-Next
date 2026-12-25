@@ -307,12 +307,15 @@ export interface AppUiSnapshot {
 }
 
 export interface AudioLevelsPayload {
+  roomSessionId?: string | null;
   selfRms: number;
   selfSpeaking: boolean;
   peerSpeaking: Record<string, boolean>;
 }
 
 export interface MediaStatsPayload {
+  roomSessionId?: string | null;
+  shareEpoch?: number;
   connectionType: "direct" | "relay";
   rttMs: number;
   lossPct: number;
@@ -552,3 +555,8 @@ export function extractErrorMessage(err: unknown): string {
   }
   return ERROR_MESSAGES_ZH.LL_E_INTERNAL;
 }
+
+export interface EntryWaitingPayload { requestId: string; expiresAtMs: number }
+export interface EntryRequestPayload extends EntryWaitingPayload { nickname: string; platform: Platform }
+export interface EntryRejectedPayload { requestId: string; reason: string }
+export interface EntryResolvedPayload { requestId: string; decision: "approved" | "denied" | "expired" | "cancelled" }

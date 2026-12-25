@@ -1,6 +1,6 @@
 import { Mic, MicOff, MousePointer2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ipcClient } from "../ipc/client";
+import { ipcClient, isTauriRuntime } from "../ipc/client";
 import {
   CONTROL_SCOPE_KM,
   extractErrorMessage,
@@ -80,9 +80,10 @@ export function PeerCard({
     (!isShareActive || isTargetSharer);
 
   const canRequestNow =
-    peer.capabilities.canBeControlledKm && !hasOtherPendingReq && !busy;
+    !isTauriRuntime() && peer.capabilities.canBeControlledKm && !hasOtherPendingReq && !busy;
 
   const handleRequestControl = async () => {
+    if (!canRequestNow) return;
     setBusy(true);
     try {
       await ipcClient.ctrlRequest({
@@ -174,7 +175,7 @@ export function PeerCard({
                 onClick={() => void handleRequestControl()}
                 aria-label={`请求远程控制 ${peer.nickname}`}
                 title={
-                  peer.capabilities.canBeControlledKm
+                  isTauriRuntime() ? "远程控制安全闭环未通过验收" : peer.capabilities.canBeControlledKm
                     ? "请求远程控制"
                     : "对方暂未就绪远程控制权限"
                 }
@@ -245,7 +246,7 @@ export function PeerCard({
               disabled={!canRequestNow}
               onClick={() => void handleRequestControl()}
               title={
-                peer.capabilities.canBeControlledKm
+                isTauriRuntime() ? "远程控制安全闭环未通过验收" : peer.capabilities.canBeControlledKm
                   ? "向对方发起远程控制申请"
                   : "对方暂未开启远程控制权限"
               }

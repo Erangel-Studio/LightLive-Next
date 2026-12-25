@@ -8,6 +8,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { WaitingLobbyView } from "../features/invites/WaitingLobbyView";
 import { ThemeSwitcher } from "../components/ThemeSwitcher";
 import { ipcClient } from "../ipc/client";
 import { ERROR_MESSAGES_ZH, extractErrorMessage } from "../ipc/types";
@@ -21,11 +22,13 @@ export function LobbyView() {
   const lobbyDraftKey = useAppStore((s) => s.lobbyDraftKey);
   const setLobbyDraftKey = useAppStore((s) => s.setLobbyDraftKey);
   const lobbyError = useAppStore((s) => s.lobbyError);
+  const waitingEntry = useAppStore((s) => s.waitingEntry);
   const setLobbyError = useAppStore((s) => s.setLobbyError);
   const openModal = useAppStore((s) => s.openModal);
   const showToast = useAppStore((s) => s.showToast);
 
   const [nickname, setNickname] = useState(settings.selfNickname);
+  const [inviteCode, setInviteCode] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [keyValidationError, setKeyValidationError] = useState<string | null>(null);
 
@@ -73,6 +76,10 @@ export function LobbyView() {
     if (e) e.preventDefault();
     if (joinPending.current || useAppStore.getState().snapshot.phase !== "lobby") return;
     const trimmedKey = lobbyDraftKey.trim();
+    if (inviteCode.trim() && !trimmedKey) {
+      setKeyValidationError("使用邀请码时，还需要原房间密钥");
+      return;
+    }
     if (trimmedKey.length > 0 && Array.from(trimmedKey).length < 6) {
       setKeyValidationError(ERROR_MESSAGES_ZH.LL_E_KEY_TOO_SHORT);
       return;
@@ -95,9 +102,10 @@ export function LobbyView() {
       await ipcClient.roomJoin({
         rawKey: trimmedKey,
         nickname: trimmedNick || undefined,
+        inviteCode: inviteCode.trim() || undefined,
       });
     } catch (err) {
-      if (generation === joinGeneration.current) setLobbyError(extractErrorMessage(err));
+      if (generation === joinGeneration.current && !useAppStore.getState().lobbyError) setLobbyError(extractErrorMessage(err));
     } finally {
       if (generation === joinGeneration.current) {
         joinPending.current = false;
@@ -113,6 +121,7 @@ export function LobbyView() {
     try {
       await ipcClient.roomCancelJoin();
       setLobbyError(null);
+      useAppStore.getState().setWaitingEntry(null);
     } catch (err) {
       setLobbyError(extractErrorMessage(err));
     } finally {
@@ -123,6 +132,8 @@ export function LobbyView() {
       }
     }
   };
+
+  if (waitingEntry) return <WaitingLobbyView expiresAtMs={waitingEntry.expiresAtMs} onCancel={() => void handleCancelJoin()} />;
 
   return (
     <div className="ll-shell">
@@ -247,6 +258,13 @@ export function LobbyView() {
                 onChange={(e) => setNickname(e.target.value)}
               />
             </div>
+          </div>
+
+          <div className="ll-field">
+            <label className="ll-field-label" htmlFor="ll-invite-code-input">临时邀请码（选填，仍需房间密钥）</label>
+            <input id="ll-invite-code-input" type="text" className="ll-input mono" autoComplete="off"
+              spellCheck={false} disabled={isConnecting} value={inviteCode}
+              onChange={(e) => setInviteCode(e.target.value)} />
           </div>
 
           {lobbyError && (

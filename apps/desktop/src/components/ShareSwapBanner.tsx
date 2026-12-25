@@ -1,6 +1,6 @@
 import { Monitor } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ipcClient } from "../ipc/client";
+import { ipcClient, isTauriRuntime } from "../ipc/client";
 import { extractErrorMessage } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
 
@@ -30,6 +30,7 @@ export function ShareSwapBanner() {
       ?.nickname ?? "好友";
 
   const handleDecide = async (decision: "approve" | "reject") => {
+    if (decision === "approve" && isTauriRuntime()) return;
     try {
       await ipcClient.shareSwapDecide(pendingSwap.swapId, decision);
     } catch (err) {
@@ -59,6 +60,7 @@ export function ShareSwapBanner() {
           <button
             type="button"
             className="ll-btn sm primary"
+            disabled={isTauriRuntime() || remainingSec === 0} title="安全换主尚未通过验收"
             onClick={() => void handleDecide("approve")}
           >
             同意换他共享
@@ -89,6 +91,7 @@ export function ShareSwapBanner() {
           <button
             type="button"
             className="ll-btn sm primary"
+            disabled={isTauriRuntime() || remainingSec === 0} title="安全换主尚未通过验收"
             onClick={() =>
               openModal("source_picker", {
                 sourcePickerMode: "swap_commit",

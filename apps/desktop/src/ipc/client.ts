@@ -14,6 +14,10 @@ import {
   type ControlDecision,
   type CtrlInputEvent,
   type ErrorCode,
+  type EntryWaitingPayload,
+  type EntryRequestPayload,
+  type EntryRejectedPayload,
+  type EntryResolvedPayload,
   type LlError,
   type LocalSettings,
   type MediaStatsPayload,
@@ -749,6 +753,33 @@ export const ipcClient = {
     return listen<MediaStatsPayload>("ll://media_stats", (e) => cb(e.payload));
   },
 
+  async onEntryEvents(handlers: {
+    waiting: (payload: EntryWaitingPayload) => void;
+    request: (payload: EntryRequestPayload) => void;
+    rejected: (payload: EntryRejectedPayload) => void;
+    resolved: (payload: EntryResolvedPayload) => void;
+    error: (payload: { code?: string }) => void;
+  }): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    const unlisteners: UnlistenFn[] = [];
+    try {
+      unlisteners.push(await listen<EntryWaitingPayload>("ll://entry_waiting", (e) => handlers.waiting(e.payload)));
+      unlisteners.push(await listen<EntryRequestPayload>("ll://entry_request", (e) => handlers.request(e.payload)));
+      unlisteners.push(await listen<EntryRejectedPayload>("ll://entry_rejected", (e) => handlers.rejected(e.payload)));
+      unlisteners.push(await listen<EntryResolvedPayload>("ll://entry_resolved", (e) => handlers.resolved(e.payload)));
+      unlisteners.push(await listen<{ code?: string }>("ll://signaling_error", (e) => handlers.error(e.payload)));
+    } catch (err) {
+      unlisteners.forEach((fn) => fn());
+      throw err;
+    }
+    return () => unlisteners.forEach((fn) => fn());
+  },
+
+  async roomEntryDecide(requestId: string, decision: "approve" | "deny"): Promise<void> {
+    if (!isTauriRuntime()) throw new Error("入房审批需要真实房间");
+    await invoke("room_entry_decide", { requestId, decision });
+  },
+
   // --- Bootstrap & Settings ---
   async appGetBootstrap(): Promise<BootstrapPayload> {
     if (!isTauriRuntime()) return mockBackend.bootstrap();
@@ -760,9 +791,14 @@ export const ipcClient = {
     return invoke<LocalSettings>("settings_update", { patch });
   },
 
-  async windowSetFullscreen(enabled: boolean): Promise<void> {
-    if (!isTauriRuntime()) return;
-    await invoke("window_set_fullscreen", { enabled });
+  async windowSetFullscreen(enabled: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return enabled;
+    return invoke<boolean>("window_set_fullscreen", { enabled });
+  },
+
+  async onWindowFullscreen(cb: (actual: boolean) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<boolean>("ll://window_fullscreen", (e) => cb(e.payload));
   },
 
   // --- Room & Key ---
@@ -771,8 +807,11 @@ export const ipcClient = {
     return invoke<string>("room_generate_key");
   },
 
-  async roomJoin(params: { rawKey: string; nickname?: string }): Promise<void> {
-    if (!isTauriRuntime()) return mockBackend.joinRoom(params.rawKey, params.nickname);
+  async roomJoin(params: { rawKey: string; nickname?: string; inviteCode?: string }): Promise<void> {
+    if (!isTauriRuntime()) {
+      if (params.inviteCode) throw new Error("浏览器预览不支持真实邀请码");
+      return mockBackend.joinRoom(params.rawKey, params.nickname);
+    }
     await invoke("room_join", params);
   },
 
