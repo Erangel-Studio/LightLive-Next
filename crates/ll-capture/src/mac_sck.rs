@@ -2,15 +2,13 @@
 //! (zero extra heavy crates) with ScreenCaptureKit-compatible `MacGlobalPt` geometry.
 
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use ll_proto::ports::CaptureSourceInfo;
-use ll_proto::{DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, QualityPresetId, ShareSourceKind};
-use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use ll_proto::{
+    DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, QualityPresetId, ShareSourceKind,
+};
 
 use crate::backend::{
     fit_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
@@ -61,18 +59,8 @@ extern "C" {
     fn CGDisplayModeRelease(mode: *mut c_void);
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
-    fn CGDisplayCreateImage(display_id: u32) -> *mut c_void;
-    fn CGImageGetWidth(image: *mut c_void) -> usize;
-    fn CGImageGetHeight(image: *mut c_void) -> usize;
-    fn CGImageGetBytesPerRow(image: *mut c_void) -> usize;
-    fn CGImageGetDataProvider(image: *mut c_void) -> *mut c_void;
-    fn CGDataProviderCopyData(provider: *mut c_void) -> *mut c_void;
-    fn CGImageRelease(image: *mut c_void);
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *mut c_void;
-    fn CGRectMakeWithDictionaryRepresentation(
-        dict: *const c_void,
-        rect: *mut CGRect,
-    ) -> bool;
+    fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
 
     static kCGWindowNumber: *const c_void;
     static kCGWindowLayer: *const c_void;
@@ -86,19 +74,13 @@ extern "C" {
     fn CFArrayGetCount(the_array: *const c_void) -> isize;
     fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
     fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
-    fn CFNumberGetValue(
-        number: *const c_void,
-        the_type: isize,
-        value_ptr: *mut c_void,
-    ) -> bool;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
     fn CFStringGetCString(
         the_string: *const c_void,
         buffer: *mut c_char,
         buffer_size: isize,
         encoding: u32,
     ) -> bool;
-    fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
-    fn CFDataGetLength(the_data: *const c_void) -> isize;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -165,9 +147,88 @@ fn read_cf_i64(cf_num: *const c_void) -> Option<i64> {
     ok.then_some(val)
 }
 
+struct SckContext {
+    source_id: String,
+    on_frame: FrameCallback,
+    on_event: CaptureEventCallback,
+}
+
+extern "C" {
+    fn ll_sck_start(
+        source_id: u32,
+        window: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        ctx: *mut c_void,
+        frame: extern "C" fn(*mut c_void, *const u8, u32, u32, usize, u64),
+        closed: extern "C" fn(*mut c_void),
+    ) -> *mut c_void;
+    fn ll_sck_stop(handle: *mut c_void);
+}
+
+extern "C" fn sck_frame(
+    ctx: *mut c_void,
+    data: *const u8,
+    width: u32,
+    height: u32,
+    stride: usize,
+    timestamp_us: u64,
+) {
+    // Native callback pointer is valid only while SCStream owns its locked CVPixelBuffer.
+    // Copy to tight rows before returning; never unwind into ObjC.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null()
+            || data.is_null()
+            || width < 2
+            || height < 2
+            || width > 8192
+            || height > 8192
+        {
+            return;
+        }
+        let row = width as usize * 4;
+        if stride < row || stride > 32768 {
+            return;
+        }
+        let src = unsafe { std::slice::from_raw_parts(data, stride * height as usize) };
+        let mut tight = Vec::with_capacity(row * height as usize);
+        for y in 0..height as usize {
+            tight.extend_from_slice(&src[y * stride..y * stride + row]);
+        }
+        let context = unsafe { &*ctx.cast::<SckContext>() };
+        (context.on_frame)(CapturedRawFrame {
+            width,
+            height,
+            timestamp_us,
+            format: RawFrameFormat::Bgra,
+            i420_or_bgra: tight,
+        });
+    }));
+}
+
+extern "C" fn sck_closed(ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
+        }
+        let context = unsafe { &*ctx.cast::<SckContext>() };
+        (context.on_event)(CaptureEvent::SourceClosed {
+            source_id: context.source_id.clone(),
+        });
+    }));
+}
+
 struct ActiveCaptureLoop {
-    stop_flag: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
+    // ObjC retained handle. ll_sck_stop synchronizes with callbacks and clears the raw
+    // context before returning; the Box must survive until then.
+    native: usize,
+    _context: Box<SckContext>,
+}
+impl Drop for ActiveCaptureLoop {
+    fn drop(&mut self) {
+        unsafe { ll_sck_stop(self.native as *mut c_void) };
+    }
 }
 
 /// Native macOS capture backend backed by CoreGraphics display/window enumeration
@@ -259,7 +320,8 @@ impl MacSckBackend {
 
     /// Enumerates visible normal-layer on-screen windows via `CGWindowListCopyWindowInfo`.
     pub fn enumerate_onscreen_windows() -> Vec<CaptureSourceInfo> {
-        let options = K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+        let options =
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
         // SAFETY: Standard CoreGraphics call returning a retained CFArrayRef (or null).
         let array = unsafe { CGWindowListCopyWindowInfo(options, K_CG_NULL_WINDOW_ID) };
         if array.is_null() {
@@ -328,106 +390,9 @@ impl MacSckBackend {
         windows
     }
 
-    fn parse_display_id(source_id: &str) -> Option<u32> {
-        source_id.strip_prefix("display:")?.parse::<u32>().ok()
-    }
-
-    fn is_display_active(display_id: u32) -> bool {
-        let mut display_ids = [0u32; MAX_ACTIVE_DISPLAYS];
-        let mut count: u32 = 0;
-        // SAFETY: Valid stack array and out-parameter.
-        let status = unsafe {
-            CGGetActiveDisplayList(
-                MAX_ACTIVE_DISPLAYS as u32,
-                display_ids.as_mut_ptr(),
-                std::ptr::addr_of_mut!(count),
-            )
-        };
-        if status != K_CG_ERROR_SUCCESS {
-            return false;
-        }
-        let valid_count = (count as usize).min(MAX_ACTIVE_DISPLAYS);
-        display_ids[..valid_count].contains(&display_id)
-    }
-
-    /// Captures a single BGRA frame from a macOS display via `CGDisplayCreateImage`.
-    /// Returns `None` if CoreGraphics cannot snapshot the display (e.g. headless / permission revoked).
-    fn capture_display_bgra(
-        display_id: u32,
-        timestamp_us: u64,
-    ) -> Option<CapturedRawFrame> {
-        // SAFETY: `display_id` is checked active; `CGDisplayCreateImage` returns null on failure.
-        let image = unsafe { CGDisplayCreateImage(display_id) };
-        if image.is_null() {
-            return None;
-        }
-
-        let result = (|| {
-            // SAFETY: `image` is a valid non-null CGImageRef until released below.
-            let width = unsafe { CGImageGetWidth(image) };
-            let height = unsafe { CGImageGetHeight(image) };
-            let bytes_per_row = unsafe { CGImageGetBytesPerRow(image) };
-            let provider = unsafe { CGImageGetDataProvider(image) };
-            if width == 0 || height == 0 || provider.is_null() {
-                return None;
-            }
-
-            let row_bytes = width.checked_mul(4)?;
-            if bytes_per_row < row_bytes {
-                return None;
-            }
-
-            // SAFETY: `provider` is owned by `image`; `CGDataProviderCopyData` returns a retained CFDataRef.
-            let cf_data = unsafe { CGDataProviderCopyData(provider) };
-            if cf_data.is_null() {
-                return None;
-            }
-
-            let frame = (|| {
-                // SAFETY: `cf_data` is a valid non-null CFDataRef.
-                let ptr = unsafe { CFDataGetBytePtr(cf_data) };
-                let len = unsafe { CFDataGetLength(cf_data) };
-                if ptr.is_null() || len <= 0 {
-                    return None;
-                }
-                let total_needed = height.checked_mul(bytes_per_row)?;
-                if (len as usize) < total_needed {
-                    return None;
-                }
-
-                // SAFETY: Verified `ptr` is non-null and `len >= height * bytes_per_row`.
-                let src = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-                let mut tight = Vec::with_capacity(height.checked_mul(row_bytes)?);
-                for y in 0..height {
-                    let start = y * bytes_per_row;
-                    tight.extend_from_slice(&src[start..start + row_bytes]);
-                }
-
-                Some(CapturedRawFrame {
-                    width: u32::try_from(width).ok()?,
-                    height: u32::try_from(height).ok()?,
-                    timestamp_us,
-                    format: RawFrameFormat::Bgra,
-                    i420_or_bgra: tight,
-                })
-            })();
-
-            // SAFETY: Release retained CFDataRef.
-            unsafe { CFRelease(cf_data.cast::<c_void>()) };
-            frame
-        })();
-
-        // SAFETY: Release retained CGImageRef.
-        unsafe { CGImageRelease(image) };
-        result
-    }
-
     fn stop_active_sync(&self) {
         let taken = self.active.lock().ok().and_then(|mut g| g.take());
-        if let Some(loop_state) = taken {
-            loop_state.stop_flag.store(true, Ordering::SeqCst);
-            loop_state.handle.abort();
-        }
+        drop(taken);
     }
 }
 
@@ -479,82 +444,78 @@ impl CaptureOsBackend for MacSckBackend {
             ));
         };
 
-        self.stop_active_sync();
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let loop_stop = Arc::clone(&stop_flag);
-        let target_source = source.clone();
-        let fps = u64::from(preset.spec().fps.max(1));
-        let frame_interval = Duration::from_micros(1_000_000 / fps);
-
-        let handle = tokio::spawn(async move {
-            let started = Instant::now();
-            let mut interval = tokio::time::interval(frame_interval);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            while !loop_stop.load(Ordering::SeqCst) {
-                interval.tick().await;
-                if loop_stop.load(Ordering::SeqCst) {
-                    break;
-                }
-
-                let timestamp_us = started.elapsed().as_micros() as u64;
-                match target_source.kind {
-                    ShareSourceKind::Display => {
-                        let Some(display_id) = Self::parse_display_id(&target_source.id) else {
-                            break;
-                        };
-                        if !Self::is_display_active(display_id) {
-                            warn!(source_id = %target_source.id, "macOS display disconnected");
-                            on_event(CaptureEvent::SourceClosed {
-                                source_id: target_source.id.clone(),
-                            });
-                            break;
-                        }
-                        if let Some(frame) = Self::capture_display_bgra(display_id, timestamp_us) {
-                            on_frame(frame);
-                        } else {
-                            debug!(display_id, "CGDisplayCreateImage returned null; waiting for next tick");
-                        }
-                    }
-                    ShareSourceKind::Window => {
-                        let still_exists = Self::enumerate_onscreen_windows()
-                            .iter()
-                            .any(|w| w.id == target_source.id);
-                        if !still_exists {
-                            warn!(source_id = %target_source.id, "macOS window closed");
-                            on_event(CaptureEvent::SourceClosed {
-                                source_id: target_source.id.clone(),
-                            });
-                            break;
-                        }
-                        // Fallback blank-sized frame until ScreenCaptureKit SCStream window frame tap is attached.
-                        let src_w = u32::try_from(target_source.bounds.width.max(2)).unwrap_or(2);
-                        let src_h = u32::try_from(target_source.bounds.height.max(2)).unwrap_or(2);
-                        let (w, h) = fit_dimensions_to_preset(src_w, src_h, preset);
-                        on_frame(CapturedRawFrame {
-                            width: w,
-                            height: h,
-                            timestamp_us,
-                            format: RawFrameFormat::Bgra,
-                            i420_or_bgra: vec![0u8; (w as usize) * (h as usize) * 4],
-                        });
-                    }
-                }
-            }
+        let id = source
+            .id
+            .split_once(':')
+            .and_then(|(_, id)| id.parse::<u32>().ok())
+            .ok_or_else(|| {
+                LlError::with_detail(ErrorCode::InvalidState, "invalid screen capture source")
+            })?;
+        let source_w = u32::try_from(source.bounds.width.max(2)).unwrap_or(2);
+        let source_h = u32::try_from(source.bounds.height.max(2)).unwrap_or(2);
+        let (width, height) = fit_dimensions_to_preset(source_w, source_h, preset);
+        let window = matches!(source_kind, ShareSourceKind::Window);
+        let context = Box::new(SckContext {
+            source_id: source.id.clone(),
+            on_frame,
+            on_event,
         });
-
-        let mut guard = self
-            .active
-            .lock()
-            .map_err(|_| LlError::with_detail(ErrorCode::Internal, "mac capture lock poisoned"))?;
-        *guard = Some(ActiveCaptureLoop { stop_flag, handle });
+        let capture = tokio::task::spawn_blocking(move || {
+            let ctx = (&*context as *const SckContext).cast_mut().cast::<c_void>();
+            let native = unsafe {
+                ll_sck_start(
+                    id,
+                    window,
+                    width,
+                    height,
+                    u32::from(preset.spec().fps),
+                    ctx,
+                    sck_frame,
+                    sck_closed,
+                )
+            };
+            if native.is_null() {
+                return Err(LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    "ScreenCaptureKit could not start or provide a complete frame",
+                ));
+            }
+            Ok(ActiveCaptureLoop {
+                native: native as usize,
+                _context: context,
+            })
+        })
+        .await
+        .map_err(|_| {
+            LlError::with_detail(ErrorCode::Internal, "ScreenCaptureKit worker stopped")
+        })??;
+        // Only replace the old stream after the new stream has successfully produced a frame.
+        let previous = {
+            let mut guard = self.active.lock().map_err(|_| {
+                LlError::with_detail(ErrorCode::Internal, "mac capture lock poisoned")
+            })?;
+            guard.replace(capture)
+        };
+        tokio::task::spawn_blocking(move || drop(previous))
+            .await
+            .map_err(|_| {
+                LlError::with_detail(ErrorCode::Internal, "ScreenCaptureKit stop worker failed")
+            })?;
 
         Ok(source)
     }
 
     async fn stop_capture(&self) -> Result<(), LlError> {
-        self.stop_active_sync();
+        let previous = self
+            .active
+            .lock()
+            .map_err(|_| LlError::with_detail(ErrorCode::Internal, "mac capture lock poisoned"))?
+            .take();
+        tokio::task::spawn_blocking(move || drop(previous))
+            .await
+            .map_err(|_| {
+                LlError::with_detail(ErrorCode::Internal, "ScreenCaptureKit stop worker failed")
+            })?;
         Ok(())
     }
 

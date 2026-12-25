@@ -24,6 +24,7 @@ pub const CHAT_ACK_TIMEOUT_MS: u64 = 5_000;
 pub const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 const MAX_SEEN_MSG_IDS: usize = 2048;
+const MAX_OUTBOUND_DELIVERY_RECORDS: usize = 2048;
 
 /// JSON messages sent on the reliable `chat` SCTP DataChannel (`binary = false`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,8 +87,9 @@ pub fn new_msg_id_v7() -> String {
 
 /// Parses a UUID string into its 16-byte RFC 9562 Big-Endian representation.
 pub fn parse_msg_id_uuid_bytes(msg_id: &str) -> Result<[u8; 16], LlError> {
-    let parsed = Uuid::parse_str(msg_id.trim())
-        .map_err(|e| LlError::with_detail(ErrorCode::InvalidState, format!("invalid msgId UUID: {e}")))?;
+    let parsed = Uuid::parse_str(msg_id.trim()).map_err(|e| {
+        LlError::with_detail(ErrorCode::InvalidState, format!("invalid msgId UUID: {e}"))
+    })?;
     Ok(*parsed.as_bytes())
 }
 
@@ -189,10 +191,8 @@ pub fn probe_image_dimensions(mime: &str, bytes: &[u8]) -> (u32, u32) {
                 && &bytes[8..12] == b"WEBP"
                 && &bytes[12..16] == b"VP8X" =>
         {
-            let w =
-                1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
-            let h =
-                1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
             return (w, h);
         }
         _ => {}
@@ -400,9 +400,10 @@ impl ImageReassembler {
     ) -> Result<Option<CompletedChatImage>, LlError> {
         self.gc_expired(now_ms);
 
-        let (msg_id_bytes, chunk_idx, payload) = decode_chat_img_chunk(raw_frame).ok_or_else(|| {
-            LlError::with_detail(ErrorCode::InvalidState, "malformed chat image chunk frame")
-        })?;
+        let (msg_id_bytes, chunk_idx, payload) =
+            decode_chat_img_chunk(raw_frame).ok_or_else(|| {
+                LlError::with_detail(ErrorCode::InvalidState, "malformed chat image chunk frame")
+            })?;
 
         if payload.len() > CHAT_IMG_MAX_CHUNK_PAYLOAD {
             return Err(LlError::with_detail(
@@ -424,7 +425,10 @@ impl ImageReassembler {
             if idx >= entry.chunk_count {
                 return Err(LlError::with_detail(
                     ErrorCode::InvalidState,
-                    format!("chunkIdx {idx} out of range (chunkCount={})", entry.chunk_count),
+                    format!(
+                        "chunkIdx {idx} out of range (chunkCount={})",
+                        entry.chunk_count
+                    ),
                 ));
             }
 
@@ -496,10 +500,7 @@ impl ImageReassembler {
     }
 
     pub fn active_count_for_peer(&self, peer_id: &str) -> usize {
-        self.inflight
-            .keys()
-            .filter(|(p, _)| p == peer_id)
-            .count()
+        self.inflight.keys().filter(|(p, _)| p == peer_id).count()
     }
 
     pub fn total_active_count(&self) -> usize {
@@ -534,6 +535,17 @@ impl OutboundDeliveryTracker {
     }
 
     pub fn register(&mut self, msg_id: &str, targets: &[PeerId], now_ms: u64) {
+        if !self.records.contains_key(msg_id) && self.records.len() >= MAX_OUTBOUND_DELIVERY_RECORDS
+        {
+            if let Some(oldest) = self
+                .records
+                .iter()
+                .min_by_key(|(_, r)| r.sent_at_ms)
+                .map(|(id, _)| id.clone())
+            {
+                self.records.remove(&oldest);
+            }
+        }
         let pending_peers = targets.iter().cloned().collect();
         self.records.insert(
             msg_id.to_owned(),
@@ -836,12 +848,20 @@ mod tests {
             *b = ((i.wrapping_mul(31)) ^ (i >> 8)) as u8;
         }
 
-        let transfer =
-            prepare_image_transfer(&msg_id, 1_766_640_002_000, "image/png", 1920, 1080, &payload)
-                .expect("prepare 10 MiB image");
+        let transfer = prepare_image_transfer(
+            &msg_id,
+            1_766_640_002_000,
+            "image/png",
+            1920,
+            1080,
+            &payload,
+        )
+        .expect("prepare 10 MiB image");
         assert_eq!(transfer.chunks.len(), 640);
         for chunk in &transfer.chunks {
-            assert!(chunk.len() <= ll_proto::CHAT_IMG_CHUNK_HEADER_LEN + CHAT_IMG_MAX_CHUNK_PAYLOAD);
+            assert!(
+                chunk.len() <= ll_proto::CHAT_IMG_CHUNK_HEADER_LEN + CHAT_IMG_MAX_CHUNK_PAYLOAD
+            );
         }
 
         let mut session = ChatDcSession::new();
@@ -930,9 +950,17 @@ mod tests {
             )
             .unwrap();
 
-        assert!(reassembler.on_chunk("peerB", &transfer.chunks[0], 1010).unwrap().is_none());
-        assert!(reassembler.on_chunk("peerB", &transfer.chunks[1], 1020).unwrap().is_none());
-        let err = reassembler.on_chunk("peerB", &transfer.chunks[2], 1030).unwrap_err();
+        assert!(reassembler
+            .on_chunk("peerB", &transfer.chunks[0], 1010)
+            .unwrap()
+            .is_none());
+        assert!(reassembler
+            .on_chunk("peerB", &transfer.chunks[1], 1020)
+            .unwrap()
+            .is_none());
+        let err = reassembler
+            .on_chunk("peerB", &transfer.chunks[2], 1030)
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidState);
         assert!(err.detail.as_deref().unwrap_or("").contains("SHA-256"));
         assert_eq!(reassembler.total_active_count(), 0);
@@ -1061,7 +1089,10 @@ mod tests {
 
         let timed_out = session.delivery.check_timeouts(7_000);
         assert_eq!(timed_out, vec![out_id.clone()]);
-        assert_eq!(session.delivery.failed_peers(&out_id), vec!["peerC".to_owned()]);
+        assert_eq!(
+            session.delivery.failed_peers(&out_id),
+            vec!["peerC".to_owned()]
+        );
 
         let retry_targets = session.delivery.prepare_retry(&out_id, 7_500);
         assert_eq!(retry_targets, vec!["peerC".to_owned()]);

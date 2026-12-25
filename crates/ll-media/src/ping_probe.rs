@@ -255,6 +255,9 @@ impl PingStatsWindow {
 }
 
 /// Mutual-consent P2P latency probe session controller.
+const MAX_REVOKED_PROBE_SESSIONS: usize = 1024;
+const MAX_INFLIGHT_PINGS: usize = 256;
+
 #[derive(Debug)]
 pub struct PingProbeSession {
     state: PingProbeState,
@@ -355,7 +358,10 @@ impl PingProbeSession {
                 "ping probe session is not idle",
             ));
         }
-        if session_id == 0 || self.revoked_sessions.contains(&session_id) {
+        if session_id == 0
+            || self.revoked_sessions.len() >= MAX_REVOKED_PROBE_SESSIONS
+            || self.revoked_sessions.contains(&session_id)
+        {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "invalid or revoked ping probe session_id",
@@ -407,7 +413,10 @@ impl PingProbeSession {
         session_id: u32,
         now_ms: u64,
     ) -> Result<(), LlError> {
-        if session_id == 0 || self.revoked_sessions.contains(&session_id) {
+        if session_id == 0
+            || self.revoked_sessions.len() >= MAX_REVOKED_PROBE_SESSIONS
+            || self.revoked_sessions.contains(&session_id)
+        {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "invalid or revoked ping probe session_id",
@@ -467,8 +476,12 @@ impl PingProbeSession {
 
     /// Handles a remote [`PingProbeControl::Stop`] message.
     pub fn handle_remote_stop(&mut self, session_id: u32) {
-        if session_id != 0 {
-            self.revoked_sessions.insert(session_id);
+        // Only revoke an actually active session. Unsolicited Stop cannot fill the ledger.
+        if matches!(self.state, PingProbeState::Active { session_id: id, .. } if session_id == 0 || id == session_id)
+        {
+            if let PingProbeState::Active { session_id: id, .. } = self.state {
+                self.revoked_sessions.insert(id);
+            }
         }
         match &self.state {
             PingProbeState::Active {
@@ -500,7 +513,18 @@ impl PingProbeSession {
                 ));
             }
         };
-        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.inflight_pings.len() >= MAX_INFLIGHT_PINGS {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "too many unanswered probe packets",
+            ));
+        }
+        self.next_seq = self.next_seq.checked_add(1).ok_or_else(|| {
+            LlError::with_detail(
+                ErrorCode::InvalidState,
+                "probe sequence exhausted; reconnect",
+            )
+        })?;
         let seq = self.next_seq;
         self.inflight_pings.insert(seq, now_us);
         Ok(PingProbePacket {
@@ -570,11 +594,10 @@ impl PingProbeSession {
             }));
         }
 
-        // Pong received: match against inflight timestamp (fallback to echoed sent_at_us).
-        let sent_us = self
-            .inflight_pings
-            .remove(&packet.seq)
-            .unwrap_or(packet.sent_at_us);
+        // Only a matching locally-issued sequence may contribute an RTT sample.
+        let sent_us = self.inflight_pings.remove(&packet.seq).ok_or_else(|| {
+            LlError::with_detail(ErrorCode::InvalidState, "unsolicited or duplicate pong")
+        })?;
         let rtt_us = now_us.saturating_sub(sent_us);
         self.stats.record_rtt_ms(rtt_us as f64 / 1000.0);
         Ok(None)
@@ -711,13 +734,8 @@ mod tests {
         for i in 5..40u64 {
             let t0 = i * 1_000_000;
             let ping = requester.next_ping_packet(t0).unwrap();
-            let pong = PingProbePacket {
-                is_pong: 1,
-                ..ping
-            };
-            requester
-                .handle_probe_packet(pong, t0 + i * 1_000)
-                .unwrap();
+            let pong = PingProbePacket { is_pong: 1, ..ping };
+            requester.handle_probe_packet(pong, t0 + i * 1_000).unwrap();
         }
 
         let snap = requester.stats();
@@ -734,7 +752,9 @@ mod tests {
 
         // Now send 3 pings that time out -> 3 lost out of 30 recent outcomes = 10.0%
         for k in 0..3u64 {
-            let _ = requester.next_ping_packet(100_000_000 + k * 10_000).unwrap();
+            let _ = requester
+                .next_ping_packet(100_000_000 + k * 10_000)
+                .unwrap();
         }
         let expired = requester.expire_timed_out_pings(105_000_000, DEFAULT_PING_TIMEOUT_US);
         assert_eq!(expired, 3);

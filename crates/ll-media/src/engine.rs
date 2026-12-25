@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use async_trait::async_trait;
@@ -11,15 +11,14 @@ use libwebrtc::audio_frame::AudioFrame;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::peer_connection_factory::{
-    ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory,
-    RtcConfiguration,
+    ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
 };
 use libwebrtc::video_frame::VideoFrame;
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use ll_proto::{
-    CtrlRealtimePacket, CtrlReliableMsg, EncodedVideoCallback, ErrorCode, LlError, MediaEpoch,
-    MediaEnginePort, MediaStatsSummary, PeerId, QualityPresetId, ShareEpoch, MAX_ROOM_PEERS,
+    CtrlRealtimePacket, CtrlReliableMsg, EncodedVideoCallback, ErrorCode, LlError, MediaEnginePort,
+    MediaEpoch, MediaStatsSummary, PeerId, QualityPresetId, ShareEpoch, MAX_ROOM_PEERS,
 };
 use tokio::sync::{mpsc, Mutex};
 use tracing::debug;
@@ -59,6 +58,10 @@ pub struct MediaEngine {
     video_tap: VideoTapHandle,
     factory: PeerConnectionFactory,
     audio_source: NativeAudioSource,
+    share_audio_source: NativeAudioSource,
+    share_audio_active: AtomicBool,
+    share_owner: Arc<RwLock<Option<PeerId>>>,
+    remote_share_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     remote_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     runtime: Arc<RwLock<RuntimeState>>,
     peers: Arc<Mutex<HashMap<PeerId, PeerSession>>>,
@@ -94,6 +97,16 @@ impl MediaEngine {
             1,
             0,
         );
+        let share_audio_source = NativeAudioSource::new(
+            AudioSourceOptions {
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
+            },
+            48_000,
+            1,
+            0,
+        );
         let (outbound_signal_tx, outbound_signal_rx) = mpsc::unbounded_channel();
         let (inbound_event_tx, inbound_event_rx) = mpsc::unbounded_channel();
 
@@ -101,6 +114,10 @@ impl MediaEngine {
             video_tap,
             factory,
             audio_source,
+            share_audio_source,
+            share_audio_active: AtomicBool::new(false),
+            share_owner: Arc::new(RwLock::new(None)),
+            remote_share_audio_cb: Arc::new(RwLock::new(None)),
             remote_audio_cb: Arc::new(RwLock::new(None)),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 ice_servers: config.ice_servers,
@@ -189,8 +206,35 @@ impl MediaEngine {
 
     /// Updates the `share_epoch` stamped into every outgoing 24-byte `VideoFramePacket`.
     pub fn set_share_epoch(&self, epoch: ShareEpoch) {
+        if epoch == 0 {
+            self.set_share_owner(0, None);
+            return;
+        }
         self.share_epoch.store(epoch, Ordering::Release);
         self.video_tap.set_share_epoch(epoch);
+    }
+
+    pub fn set_share_owner(&self, epoch: ShareEpoch, owner: Option<&PeerId>) {
+        // Revoke sender entitlement immediately before updating decoder routing.
+        if let Ok(mut g) = self.share_owner.write() {
+            *g = owner.cloned().filter(|_| epoch != 0);
+        }
+        self.share_epoch.store(epoch, Ordering::Release);
+        self.video_tap
+            .set_share_owner(epoch, owner.map(String::as_str));
+    }
+
+    fn may_send_share(&self) -> bool {
+        if self.share_epoch.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let owner = self.share_owner.read().ok().and_then(|g| g.clone());
+        let self_id = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|g| g.auth.as_ref().map(|a| a.self_peer_id.clone()));
+        owner.is_some() && owner == self_id
     }
 
     pub fn share_epoch(&self) -> ShareEpoch {
@@ -287,7 +331,7 @@ impl MediaEngine {
         };
 
         let current_epoch = self.share_epoch.load(Ordering::Acquire);
-        if current_epoch != 0 && share_epoch != current_epoch {
+        if current_epoch == 0 || share_epoch != current_epoch {
             debug!(
                 peer = %peer_id,
                 share_epoch,
@@ -377,12 +421,62 @@ impl MediaEngine {
         self.audio_source.capture_frame(&frame).await.is_ok()
     }
 
+    /// Separate application/system share audio; never mix into the voice track.
+    pub fn set_share_audio_active(&self, active: bool) {
+        self.share_audio_active.store(active, Ordering::Release);
+    }
+    pub fn set_remote_share_audio_callback(&self, cb: Option<RemoteAudioCallback>) {
+        if let Ok(mut guard) = self.remote_share_audio_cb.write() {
+            *guard = cb;
+        }
+    }
+    pub async fn push_share_audio_frame(&self, pcm_i16: &[i16]) -> bool {
+        if pcm_i16.len() != 480
+            || !self.share_audio_active.load(Ordering::Acquire)
+            || !self.may_send_share()
+        {
+            return false;
+        }
+        let frame = AudioFrame {
+            data: Cow::Borrowed(pcm_i16),
+            sample_rate: 48_000,
+            num_channels: 1,
+            samples_per_channel: 480,
+        };
+        self.share_audio_source.capture_frame(&frame).await.is_ok()
+    }
+    /// Sends bounded protocol frames over the negotiated reliable file channel.
+    pub async fn send_file_bytes(&self, peer_id: &PeerId, bytes: &[u8]) -> Result<(), LlError> {
+        if bytes.is_empty()
+            || bytes.len()
+                > crate::file_transfer::FILE_CHUNK_SIZE
+                    + crate::file_transfer::FILE_CHUNK_HEADER_LEN
+        {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        let dc = self
+            .peers
+            .lock()
+            .await
+            .get(peer_id)
+            .map(|p| p.file_channel())
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        PeerSession::send_binary_channel(&dc, bytes).await
+    }
+
     /// Injects a captured video frame into the active screen `NativeVideoSource`.
     pub fn push_video_frame<T: AsRef<dyn libwebrtc::video_frame::VideoBuffer>>(
         &self,
         frame: &VideoFrame<T>,
     ) -> bool {
-        let source = self.runtime.read().ok().and_then(|r| r.video_source.clone());
+        if !self.may_send_share() {
+            return false;
+        }
+        let source = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|r| r.video_source.clone());
         match source {
             Some(src) => src.capture_frame(frame),
             None => false,
@@ -433,6 +527,7 @@ impl MediaEngine {
 
     /// Stops screen video capture and detaches the video sender from connected peers.
     pub async fn stop_screen_video(&self) -> Result<(), LlError> {
+        self.set_share_audio_active(false);
         if let Ok(mut rt) = self.runtime.write() {
             rt.video_source = None;
         }
@@ -543,6 +638,9 @@ impl MediaEnginePort for MediaEngine {
             (rt.auth.clone(), rt.share_preset, rt.video_source.clone())
         };
 
+        if auth.is_none() {
+            return Err(LlError::new(ErrorCode::PeerDtlsAuthFail));
+        }
         let mut peers = self.peers.lock().await;
         if !peers.contains_key(peer_id) && peers.len() >= MAX_REMOTE_PEERS {
             return Err(LlError::new(ErrorCode::RoomFull));
@@ -560,14 +658,20 @@ impl MediaEnginePort for MediaEngine {
             ctrl.register_viewer(peer_id.clone());
         }
 
+        let source_tag = self.video_tap.register_source(peer_id);
+        webrtc_sys::encoded_decoder_tap::ffi::set_next_decoder_tap_source(source_tag);
+        let peer_factory = PeerConnectionFactory::with_zero_playout_delay();
         let mut session = PeerSession::new(
-            &self.factory,
+            &peer_factory,
             PeerSessionParams {
                 rtc_config,
                 peer_id: peer_id.clone(),
                 polite,
                 media_epoch: next_epoch,
                 audio_source: self.audio_source.clone(),
+                share_audio_source: self.share_audio_source.clone(),
+                share_owner: Arc::clone(&self.share_owner),
+                remote_share_audio_cb: Arc::clone(&self.remote_share_audio_cb),
                 remote_audio_cb: Arc::clone(&self.remote_audio_cb),
                 chat_session: Arc::clone(&self.chat_session),
                 bitrate_controller: Arc::clone(&self.bitrate_controller),
@@ -597,6 +701,7 @@ impl MediaEnginePort for MediaEngine {
         if let Some(session) = peers.remove(peer_id) {
             session.close();
         }
+        self.video_tap.unregister_source(peer_id);
         if let Ok(mut chat) = self.chat_session.lock() {
             chat.remove_peer(peer_id);
         }
@@ -668,6 +773,7 @@ impl MediaEnginePort for MediaEngine {
         let count = self.keyframe_requests.fetch_add(1, Ordering::AcqRel) + 1;
         debug!(count, "keyframe requested");
         self.video_tap.reset_stream_config();
+        self.video_tap.request_remote_keyframe();
 
         // Re-apply sender parameters if sharing locally to nudge encoder reconfiguration.
         let (share_preset, source_res) = {
@@ -732,10 +838,20 @@ impl MediaEnginePort for MediaEngine {
             chat.delivery.register(msg_id, peer_ids, now);
         }
 
-        let peers = self.peers.lock().await;
+        let channels: HashMap<_, _> = {
+            let peers = self.peers.lock().await;
+            peer_ids
+                .iter()
+                .filter_map(|id| {
+                    peers
+                        .get(id)
+                        .map(|session| (id.clone(), session.chat_channel()))
+                })
+                .collect()
+        };
         let mut last_err = None;
         for peer_id in peer_ids {
-            let Some(session) = peers.get(peer_id) else {
+            let Some(channel) = channels.get(peer_id) else {
                 if let Ok(mut chat) = self.chat_session.lock() {
                     chat.delivery.mark_send_failed(msg_id, peer_id);
                 }
@@ -746,7 +862,12 @@ impl MediaEnginePort for MediaEngine {
                 continue;
             };
 
-            if let Err(err) = session.send_chat_json(&transfer.meta_json) {
+            if let Err(err) = channel
+                .send(transfer.meta_json.as_bytes(), false)
+                .map_err(|e| {
+                    LlError::with_detail(ErrorCode::Internal, format!("send image metadata: {e}"))
+                })
+            {
                 if let Ok(mut chat) = self.chat_session.lock() {
                     chat.delivery.mark_send_failed(msg_id, peer_id);
                 }
@@ -756,7 +877,7 @@ impl MediaEnginePort for MediaEngine {
 
             let mut chunk_failed = None;
             for chunk in &transfer.chunks {
-                if let Err(err) = session.send_chat_binary_chunk(chunk).await {
+                if let Err(err) = PeerSession::send_binary_channel(channel, chunk).await {
                     chunk_failed = Some(err);
                     break;
                 }
@@ -832,11 +953,14 @@ impl MediaEnginePort for MediaEngine {
 
     async fn shutdown_all(&self) {
         self.video_tap.set_callback(None);
+        self.set_share_owner(0, None);
+        self.set_share_audio_active(false);
         if let Ok(mut rt) = self.runtime.write() {
             rt.video_source = None;
         }
         let mut peers = self.peers.lock().await;
-        for (_, session) in peers.drain() {
+        for (peer_id, session) in peers.drain() {
+            self.video_tap.unregister_source(&peer_id);
             session.close();
         }
         if let Ok(mut chat) = self.chat_session.lock() {
@@ -966,7 +1090,10 @@ mod tests {
         assert!(!is_polite_peer(&peer_a, &peer_b));
         assert!(is_polite_peer(&peer_b, &peer_a));
 
-        engine_b.connect_peer(&peer_a, true).await.expect("B polite");
+        engine_b
+            .connect_peer(&peer_a, true)
+            .await
+            .expect("B polite");
         engine_a
             .connect_peer(&peer_b, false)
             .await
@@ -1032,7 +1159,13 @@ mod tests {
         assert!(ans_proof.is_some());
 
         engine_a
-            .handle_remote_sdp(&peer_b, media_epoch, &ans_type, &ans_sdp, ans_proof.as_deref())
+            .handle_remote_sdp(
+                &peer_b,
+                media_epoch,
+                &ans_type,
+                &ans_sdp,
+                ans_proof.as_deref(),
+            )
             .await
             .expect("A accepts B's signed answer");
 
@@ -1080,7 +1213,9 @@ mod tests {
             loop {
                 if engine_a.is_data_channel_open(&peer_b, "chat").await
                     && engine_b.is_data_channel_open(&peer_a, "chat").await
-                    && engine_a.is_data_channel_open(&peer_b, "ctrl-realtime").await
+                    && engine_a
+                        .is_data_channel_open(&peer_b, "ctrl-realtime")
+                        .await
                 {
                     break;
                 }
@@ -1093,7 +1228,11 @@ mod tests {
         // 1. Send chat text A -> B and verify B receives text + A receives automatic ack
         let text_id = new_msg_id_v7();
         engine_a
-            .send_chat_text(std::slice::from_ref(&peer_b), &text_id, "你好 LightLive-Next!")
+            .send_chat_text(
+                std::slice::from_ref(&peer_b),
+                &text_id,
+                "你好 LightLive-Next!",
+            )
             .await
             .expect("send chat text");
 
@@ -1113,7 +1252,14 @@ mod tests {
         })
         .await
         .expect("chat text receive timeout");
-        assert_eq!(got_text, (peer_a.clone(), text_id.clone(), "你好 LightLive-Next!".to_owned()));
+        assert_eq!(
+            got_text,
+            (
+                peer_a.clone(),
+                text_id.clone(),
+                "你好 LightLive-Next!".to_owned()
+            )
+        );
 
         let got_ack = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(ev) = a_evt_rx.recv().await {
@@ -1138,7 +1284,12 @@ mod tests {
         let img_id = new_msg_id_v7();
         let img_bytes: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
         engine_a
-            .send_chat_image(std::slice::from_ref(&peer_b), &img_id, "image/png", &img_bytes)
+            .send_chat_image(
+                std::slice::from_ref(&peer_b),
+                &img_id,
+                "image/png",
+                &img_bytes,
+            )
             .await
             .expect("send chat image");
 
@@ -1227,9 +1378,18 @@ mod tests {
 
     #[tokio::test]
     async fn engine_enforces_max_two_remote_peers_and_preset_updates() {
-        let engine = MediaEngine::default();
-        engine.connect_peer(&"peer_1".to_owned(), true).await.unwrap();
-        engine.connect_peer(&"peer_2".to_owned(), true).await.unwrap();
+        let engine = MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("TestRoomKey#2026", "self")),
+            ..Default::default()
+        });
+        engine
+            .connect_peer(&"peer_1".to_owned(), true)
+            .await
+            .unwrap();
+        engine
+            .connect_peer(&"peer_2".to_owned(), true)
+            .await
+            .unwrap();
 
         // 3rd remote peer (4th room member) must fail with LL_E_ROOM_FULL
         let err = engine
@@ -1252,7 +1412,10 @@ mod tests {
 
         // Disconnecting frees a slot
         engine.disconnect_peer(&"peer_2".to_owned()).await.unwrap();
-        engine.connect_peer(&"peer_3".to_owned(), true).await.unwrap();
+        engine
+            .connect_peer(&"peer_3".to_owned(), true)
+            .await
+            .unwrap();
 
         engine.shutdown_all().await;
     }
@@ -1272,7 +1435,8 @@ mod tests {
             ..Default::default()
         }));
 
-        engine_b.set_share_epoch(11);
+        engine_b.set_share_owner(11, Some(&"peer_a".to_owned()));
+        engine_a.set_share_owner(11, Some(&"peer_a".to_owned()));
 
         let captured = Arc::new(StdMutex::new(Vec::<VideoFramePacket>::new()));
         let cap_cb = Arc::clone(&captured);
@@ -1338,7 +1502,8 @@ mod tests {
             }
         }
 
-        let kf = got_kf.expect("did not receive H.264 Annex-B VideoFramePacket on EncodedVideoCallback");
+        let kf =
+            got_kf.expect("did not receive H.264 Annex-B VideoFramePacket on EncodedVideoCallback");
         assert_eq!(kf.codec, VIDEO_CODEC_H264_ANNEXB);
         assert_eq!(kf.share_epoch, 11);
         assert_ne!(kf.flags & VIDEO_FLAG_KEYFRAME, 0);
@@ -1351,7 +1516,10 @@ mod tests {
 
         let codec_str = parse_h264_sps_codec_string(&kf.payload)
             .expect("H.264 keyframe must contain inline SPS");
-        assert!(codec_str.starts_with("avc1."), "unexpected codec_str: {codec_str}");
+        assert!(
+            codec_str.starts_with("avc1."),
+            "unexpected codec_str: {codec_str}"
+        );
 
         // Verify 24B wire header roundtrip
         let wire = kf.encode();
@@ -1359,7 +1527,10 @@ mod tests {
 
         // Verify collect_stats works on active connection
         let stats = engine_a.collect_stats().await;
-        assert!(stats.is_some(), "expected MediaStatsSummary from active connection");
+        assert!(
+            stats.is_some(),
+            "expected MediaStatsSummary from active connection"
+        );
 
         h1.abort();
         h2.abort();
@@ -1369,7 +1540,9 @@ mod tests {
 
     #[tokio::test]
     async fn engine_multi_viewer_isolation_and_hysteresis_recovery() {
-        use crate::bitrate::{QUALITY_STATE_DEGRADED, QUALITY_STATE_RECOVERED, QUALITY_STATE_STABLE};
+        use crate::bitrate::{
+            QUALITY_STATE_DEGRADED, QUALITY_STATE_RECOVERED, QUALITY_STATE_STABLE,
+        };
         use crate::latency::{LatencyMetricsWindow, PRD_MAX_HEALTHY_FPS_JITTER_PCT};
 
         let engine = MediaEngine::new(MediaEngineConfig {
@@ -1424,7 +1597,8 @@ mod tests {
 
             // Healthy Viewer A maintains locked 60fps interval (~16.67ms) with <5% jitter
             let base = 1000.0 / allocs[0].target_fps as f64;
-            healthy_a_metrics.record_frame_interval_ms(base + if tick % 2 == 0 { 0.2 } else { -0.2 });
+            healthy_a_metrics
+                .record_frame_interval_ms(base + if tick % 2 == 0 { 0.2 } else { -0.2 });
             healthy_a_metrics.record_e2e_latency_ms(62.0 + tick as f64);
         }
         assert!(healthy_a_metrics.fps_jitter_pct().unwrap() < PRD_MAX_HEALTHY_FPS_JITTER_PCT);
@@ -1531,7 +1705,7 @@ mod tests {
             ..Default::default()
         }));
 
-        engine_a.set_share_epoch(3);
+        engine_a.set_share_owner(3, Some(&"peer_a".to_owned()));
         let _src = engine_a
             .start_screen_video(1280, 720, QualityPresetId::High1440p60)
             .await
@@ -1599,7 +1773,13 @@ mod tests {
         );
 
         engine_a
-            .handle_remote_sdp(&peer_b, ans_epoch, &ans_type, &ans_sdp, ans_proof.as_deref())
+            .handle_remote_sdp(
+                &peer_b,
+                ans_epoch,
+                &ans_type,
+                &ans_sdp,
+                ans_proof.as_deref(),
+            )
             .await
             .expect("A handles answer");
 
@@ -1615,8 +1795,12 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if engine_b.is_data_channel_open(&peer_a, "ctrl-reliable").await
-                    && engine_a.is_data_channel_open(&peer_b, "ctrl-reliable").await
+                if engine_b
+                    .is_data_channel_open(&peer_a, "ctrl-reliable")
+                    .await
+                    && engine_a
+                        .is_data_channel_open(&peer_b, "ctrl-reliable")
+                        .await
                 {
                     break;
                 }
@@ -1663,8 +1847,8 @@ mod tests {
 
     #[test]
     fn benchmark_multi_viewer_isolation_1000_ticks_fast_and_deterministic() {
-        use std::time::Instant;
         use crate::bitrate::MultiViewerBitrateController;
+        use std::time::Instant;
 
         let mut ctrl_ab = MultiViewerBitrateController::new(QualityPresetId::High1440p60);
         let mut ctrl_ba = MultiViewerBitrateController::new(QualityPresetId::High1440p60);
@@ -1675,8 +1859,10 @@ mod tests {
         for tick in 0..1_000u32 {
             let b_loss = if (100..400).contains(&tick) { 8.0 } else { 0.2 };
             let b_rtt = if (100..400).contains(&tick) { 180 } else { 24 };
-            let r_ab = ctrl_ab.evaluate(16_000, &[(a.clone(), 0.1, 18), (b.clone(), b_loss, b_rtt)]);
-            let r_ba = ctrl_ba.evaluate(16_000, &[(b.clone(), b_loss, b_rtt), (a.clone(), 0.1, 18)]);
+            let r_ab =
+                ctrl_ab.evaluate(16_000, &[(a.clone(), 0.1, 18), (b.clone(), b_loss, b_rtt)]);
+            let r_ba =
+                ctrl_ba.evaluate(16_000, &[(b.clone(), b_loss, b_rtt), (a.clone(), 0.1, 18)]);
             assert_eq!(r_ab, r_ba, "allocation diverged at tick {tick}");
             // Healthy Viewer A never degrades below its 8 Mbps fair share or 60 fps
             assert_eq!(r_ab[0].target_fps, 60);
