@@ -843,6 +843,38 @@ impl FileTransferSession {
         Ok(entry.summary())
     }
 
+    /// Revoke a peer's consent and discard its buffered transfers at room departure.
+    pub fn forget_peer(&mut self, peer_id: &str) {
+        self.consents.remove(peer_id);
+        self.inbound.retain(|(peer, _), _| peer != peer_id);
+    }
+
+    /// Borrow verified bytes for an explicit manual save, without consuming them if I/O fails.
+    pub fn completed_bytes_for_manual_save(
+        &self,
+        peer_id: &str,
+        transfer_id: &str,
+        acknowledged_warning: bool,
+    ) -> Result<&[u8], LlError> {
+        let id = parse_transfer_uuid(transfer_id)?;
+        let entry = self
+            .inbound
+            .get(&(peer_id.to_owned(), id))
+            .filter(|e| e.state == InboundTransferState::ManualSaveRequired)
+            .ok_or_else(|| {
+                LlError::with_detail(ErrorCode::InvalidState, "file transfer is not complete")
+            })?;
+        if entry.requires_manual_warning && !acknowledged_warning {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "executable warning not acknowledged",
+            ));
+        }
+        entry.completed_bytes.as_deref().ok_or_else(|| {
+            LlError::with_detail(ErrorCode::Internal, "missing assembled bytes buffer")
+        })
+    }
+
     /// Consumes a completed transfer in `ManualSaveRequired` state when the user explicitly
     /// clicks "手动保存". Returns `ErrorCode::InvalidState` if not yet complete.
     pub fn take_completed_for_manual_save(

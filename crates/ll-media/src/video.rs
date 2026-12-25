@@ -2,7 +2,7 @@
 //! Polite Peer negotiation rule, TURN refresh scheduling, and preset bitrate math.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use libwebrtc::rtp_parameters::DegradationPreference as RtcDegradationPreference;
@@ -25,13 +25,29 @@ struct StreamConfig {
     height: u16,
 }
 
+struct TapRouting {
+    epoch: ShareEpoch,
+    owner: Option<String>,
+    sources: BTreeMap<String, u64>,
+}
+
+impl TapRouting {
+    fn current_source(&self) -> Option<u64> {
+        if self.epoch == 0 {
+            None
+        } else {
+            self.owner
+                .as_ref()
+                .and_then(|p| self.sources.get(p).copied())
+        }
+    }
+}
+
 struct TapSubscriber {
-    share_epoch: Arc<AtomicU32>,
+    routing: Mutex<TapRouting>,
     callback: Arc<RwLock<Option<EncodedVideoCallback>>>,
     last_config: Mutex<Option<StreamConfig>>,
     last_keyframe: Mutex<Option<VideoFramePacket>>,
-    owner: Mutex<Option<String>>,
-    sources: Mutex<BTreeMap<String, u64>>,
 }
 
 struct TapRegistry {
@@ -78,16 +94,15 @@ fn dispatch_tapped_frame(
         };
 
         for sub in reg.subscribers.values() {
-            if source == 0 || sub.share_epoch.load(Ordering::Acquire) == 0 {
+            // One coherent snapshot binds immutable decoder factory source to
+            // coordinator owner/epoch. Never re-read epoch when constructing packet.
+            let Ok(routing) = sub.routing.lock() else {
+                continue;
+            };
+            if source == 0 || routing.current_source() != Some(source) {
                 continue;
             }
-            let owner = sub.owner.lock().ok().and_then(|g| g.clone());
-            let expected = owner
-                .as_ref()
-                .and_then(|peer| sub.sources.lock().ok().and_then(|g| g.get(peer).copied()));
-            if expected != Some(source) {
-                continue;
-            }
+            let epoch = routing.epoch;
             let config_changed = match sub.last_config.lock() {
                 Ok(mut last) => {
                     if *last != Some(cfg) {
@@ -111,7 +126,7 @@ fn dispatch_tapped_frame(
             let pkt = VideoFramePacket {
                 codec,
                 flags,
-                share_epoch: sub.share_epoch.load(Ordering::Acquire),
+                share_epoch: epoch,
                 width,
                 height,
                 timestamp_us,
@@ -172,12 +187,14 @@ impl VideoTapHandle {
     pub fn register(initial_share_epoch: ShareEpoch) -> Self {
         let id = NEXT_TAP_SUB_ID.fetch_add(1, Ordering::Relaxed);
         let subscriber = Arc::new(TapSubscriber {
-            share_epoch: Arc::new(AtomicU32::new(initial_share_epoch)),
+            routing: Mutex::new(TapRouting {
+                epoch: initial_share_epoch,
+                owner: None,
+                sources: BTreeMap::new(),
+            }),
             callback: Arc::new(RwLock::new(None)),
             last_config: Mutex::new(None),
             last_keyframe: Mutex::new(None),
-            owner: Mutex::new(None),
-            sources: Mutex::new(BTreeMap::new()),
         });
 
         let mut reg = registry().lock().expect("tap registry mutex poisoned");
@@ -195,92 +212,103 @@ impl VideoTapHandle {
     }
 
     pub fn set_callback(&self, cb: Option<EncodedVideoCallback>) {
-        if let Ok(mut guard) = self.subscriber.callback.write() {
-            *guard = cb.clone();
-        }
-        self.reset_stream_config();
-        // Immediately replay the cached keyframe so a late-mounting WebCodecsCanvas renders
-        // without stalling until the next periodic IDR.
-        if let Some(callback) = cb {
-            let cached = self
-                .subscriber
+        // Keep cache replay in lock order routing -> config/cache. Invoke outside locks.
+        let cached = if let Ok(routing) = self.subscriber.routing.lock() {
+            if let Ok(mut guard) = self.subscriber.callback.write() {
+                *guard = cb.clone();
+            }
+            self.reset_stream_config();
+            self.subscriber
                 .last_keyframe
                 .lock()
                 .ok()
-                .and_then(|g| g.clone());
-            if let Some(pkt) = cached {
-                if pkt.share_epoch == self.subscriber.share_epoch.load(Ordering::Acquire) {
-                    callback(pkt);
-                }
-            }
+                .and_then(|g| g.clone())
+                .filter(|pkt| {
+                    pkt.share_epoch == routing.epoch && routing.current_source().is_some()
+                })
+        } else {
+            None
+        };
+        if let (Some(callback), Some(packet)) = (cb, cached) {
+            callback(packet);
         }
     }
 
     pub fn set_share_owner(&self, epoch: ShareEpoch, owner: Option<&str>) {
-        let _registry = registry().lock().expect("tap registry mutex poisoned");
-        let owner_changed = if let Ok(mut g) = self.subscriber.owner.lock() {
-            let changed = g.as_deref() != owner;
-            *g = owner.map(str::to_owned);
-            changed
-        } else {
-            true
+        let Ok(mut route) = self.subscriber.routing.lock() else {
+            return;
         };
-        let prev = self.subscriber.share_epoch.swap(epoch, Ordering::AcqRel);
-        if prev != epoch || owner_changed {
-            if let Ok(mut kf_slot) = self.subscriber.last_keyframe.lock() {
-                *kf_slot = None;
+        let epoch = if owner.is_some() { epoch } else { 0 };
+        if route.epoch != epoch || route.owner.as_deref() != owner {
+            route.epoch = epoch;
+            route.owner = owner.map(str::to_owned);
+            self.reset_stream_config();
+            if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
+                *cached = None;
             }
         }
-        self.reset_stream_config();
     }
 
     pub fn set_share_epoch(&self, epoch: ShareEpoch) {
-        let owner = self.subscriber.owner.lock().ok().and_then(|g| g.clone());
-        self.set_share_owner(epoch, owner.as_deref());
+        let Ok(mut route) = self.subscriber.routing.lock() else {
+            return;
+        };
+        if route.epoch != epoch {
+            route.epoch = epoch;
+            if epoch == 0 {
+                route.owner = None;
+            }
+            self.reset_stream_config();
+            if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
+                *cached = None;
+            }
+        }
     }
 
     pub(crate) fn register_source(&self, peer_id: &str) -> u64 {
         let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut sources) = self.subscriber.sources.lock() {
-            if let Some(old) = sources.insert(peer_id.to_owned(), tag) {
+        if let Ok(mut route) = self.subscriber.routing.lock() {
+            let previous = route.current_source();
+            let old = route.sources.insert(peer_id.to_owned(), tag);
+            if previous != route.current_source() {
+                self.reset_stream_config();
+                if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
+                    *cached = None;
+                }
+            }
+            drop(route);
+            if let Some(old) = old {
                 webrtc_sys::encoded_decoder_tap::ffi::forget_decoder_source(old);
             }
-        }
-        self.reset_stream_config();
-        if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
-            *cached = None;
         }
         tag
     }
 
     pub(crate) fn unregister_source(&self, peer_id: &str) {
-        if let Ok(mut sources) = self.subscriber.sources.lock() {
-            if let Some(tag) = sources.remove(peer_id) {
+        if let Ok(mut route) = self.subscriber.routing.lock() {
+            let previous = route.current_source();
+            let old = route.sources.remove(peer_id);
+            if previous != route.current_source() {
+                self.reset_stream_config();
+                if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
+                    *cached = None;
+                }
+            }
+            drop(route);
+            if let Some(tag) = old {
                 webrtc_sys::encoded_decoder_tap::ffi::forget_decoder_source(tag);
             }
-        }
-        if self
-            .subscriber
-            .owner
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .as_deref()
-            == Some(peer_id)
-        {
-            self.set_share_owner(0, None);
         }
     }
 
     pub(crate) fn request_remote_keyframe(&self) -> bool {
-        let owner = self.subscriber.owner.lock().ok().and_then(|g| g.clone());
-        let Some(tag) = owner.as_ref().and_then(|peer| {
-            self.subscriber
-                .sources
-                .lock()
-                .ok()
-                .and_then(|g| g.get(peer).copied())
-        }) else {
+        let Some(tag) = self
+            .subscriber
+            .routing
+            .lock()
+            .ok()
+            .and_then(|route| route.current_source())
+        else {
             return false;
         };
         webrtc_sys::encoded_decoder_tap::ffi::request_decoder_keyframe(tag);
@@ -288,7 +316,7 @@ impl VideoTapHandle {
     }
 
     pub fn share_epoch(&self) -> ShareEpoch {
-        self.subscriber.share_epoch.load(Ordering::Acquire)
+        self.subscriber.routing.lock().map(|r| r.epoch).unwrap_or(0)
     }
 
     pub fn reset_stream_config(&self) {
@@ -534,6 +562,31 @@ mod tests {
         assert!(needs_turn_refresh(3_300_000, expires));
         assert!(needs_turn_refresh(4_000_000, expires));
         assert!(needs_turn_refresh(0, 100_000));
+    }
+
+    #[test]
+    fn tap_does_not_relabel_previous_owner_as_current() {
+        let handle = VideoTapHandle::register(0);
+        let old = handle.register_source("old");
+        let new = handle.register_source("new");
+        let received = Arc::new(Mutex::new(Vec::<VideoFramePacket>::new()));
+        let target = Arc::clone(&received);
+        handle.set_callback(Some(Arc::new(move |pkt| target.lock().unwrap().push(pkt))));
+        handle.set_share_owner(1, Some("old"));
+        dispatch_tapped_frame(old, VIDEO_CODEC_H264_ANNEXB, true, 10, 10, 1, &[1]);
+        handle.set_share_owner(2, Some("new"));
+        dispatch_tapped_frame(old, VIDEO_CODEC_H264_ANNEXB, true, 10, 10, 2, &[2]);
+        dispatch_tapped_frame(new, VIDEO_CODEC_H264_ANNEXB, true, 10, 10, 3, &[3]);
+        let frames = received.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            (frames[0].share_epoch, frames[0].payload.as_slice()),
+            (1, &[1u8][..])
+        );
+        assert_eq!(
+            (frames[1].share_epoch, frames[1].payload.as_slice()),
+            (2, &[3u8][..])
+        );
     }
 
     #[test]
