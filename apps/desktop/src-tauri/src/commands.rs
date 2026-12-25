@@ -2035,7 +2035,26 @@ pub async fn ctrl_set_focus(
     relative_mouse: bool,
     smart_cross_os_map: Option<bool>,
 ) -> Result<AppUiSnapshot, LlError> {
-    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
+    if runtime.real_media.is_some() {
+        let snapshot=runtime.ui_snapshot();
+        let control=snapshot.coord.as_ref().map(|c|&c.control).filter(|c| c.controller_peer_id.is_some() && c.controller_peer_id==snapshot.self_peer_id)
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let host=control.host_peer_id.as_ref().ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        if focused && (snapshot.phase!=RoomPhase::Active || control.status!=ControlCoordStatus::Active || control.granted_scope!=SCOPE_KM) {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        let win=app.get_webview_window("main").ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
+        if focused && relative_mouse {
+            win.set_cursor_grab(true).map_err(|e|LlError::with_detail(ErrorCode::InvalidState,format!("cursor grab: {e}")))?;
+            if let Err(e)=win.set_cursor_visible(false) { let _=win.set_cursor_grab(false);return Err(LlError::with_detail(ErrorCode::InvalidState,e.to_string())); }
+        } else {let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);}
+        let result=runtime.media.send_ctrl_reliable(host,&CtrlReliableMsg::FocusState{control_epoch:control.control_epoch,focused,relative_mouse:focused&&relative_mouse}).await;
+        if let Err(err)=result {
+            let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);
+            if let Ok(mut session)=runtime.session.write() {let _=session.set_control_focus(false,false);}
+            runtime.emit_current_snapshot(); return Err(err);
+        }
+    }
     let snap = {
         let mut sess = runtime
             .session
@@ -2051,11 +2070,11 @@ pub async fn ctrl_set_focus(
         sess.ui_snapshot()
     };
 
-    if let Some(win) = app.get_webview_window("main") {
+    if runtime.real_media.is_none() { if let Some(win) = app.get_webview_window("main") {
         let grab = focused && relative_mouse;
         let _ = win.set_cursor_grab(grab);
         let _ = win.set_cursor_visible(!grab);
-    }
+    }}
 
     emit_snapshot(&app, &snap);
     Ok(snap)
@@ -2066,7 +2085,6 @@ pub async fn ctrl_send_input(
     runtime: State<'_, Arc<AppRuntime>>,
     event: serde_json::Value,
 ) -> Result<(), LlError> {
-    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     let (host_peer_id, control_epoch, smart_cross_os) = {
         let sess = runtime
             .session
@@ -2076,6 +2094,11 @@ pub async fn ctrl_send_input(
             .coord
             .as_ref()
             .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        if sess.phase!=RoomPhase::Active || sess.local_control.view_mode!=ControlViewMode::L3bActive ||
+            coord.control.controller_peer_id!=sess.self_peer_id || coord.control.status!=ControlCoordStatus::Active ||
+            coord.control.granted_scope!=SCOPE_KM {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         let host = coord
             .control
             .host_peer_id
@@ -2098,8 +2121,8 @@ pub async fn ctrl_send_input(
         .unwrap_or("");
     match kind {
         "absMove" => {
-            let x_norm = event.get("xNorm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let y_norm = event.get("yNorm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let x_norm = event.get("xNorm").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+            let y_norm = event.get("yNorm").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
             let pkt = ll_proto::CtrlRealtimePacket {
                 flags: 0,
                 control_epoch,
@@ -2112,8 +2135,8 @@ pub async fn ctrl_send_input(
             runtime.media.send_ctrl_realtime(&host_peer_id, &pkt).await?;
         }
         "relDelta" => {
-            let dx = event.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i16;
-            let dy = event.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i16;
+            let dx = event.get("dx").and_then(|v| v.as_i64()).map(|v|v.clamp(i16::MIN as i64,i16::MAX as i64) as i16).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+            let dy = event.get("dy").and_then(|v| v.as_i64()).map(|v|v.clamp(i16::MIN as i64,i16::MAX as i64) as i16).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
             let pkt = ll_proto::CtrlRealtimePacket {
                 flags: 1,
                 control_epoch,
@@ -2126,7 +2149,7 @@ pub async fn ctrl_send_input(
             let msg = ll_proto::CtrlReliableMsg::Key {
                 control_epoch,
                 seq,
-                down: event.get("down").and_then(|v| v.as_bool()).unwrap_or(true),
+                down: event.get("down").and_then(|v| v.as_bool()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
                 code: event
                     .get("code")
                     .and_then(|v| v.as_str())
@@ -2144,20 +2167,21 @@ pub async fn ctrl_send_input(
             runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
         }
         "mouseBtn" => {
-            let btn = match event.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
+            let btn = match event.get("button").and_then(|v| v.as_str()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))? {
                 "right" => ll_proto::MouseButton::Right,
                 "middle" => ll_proto::MouseButton::Middle,
                 "x1" => ll_proto::MouseButton::X1,
                 "x2" => ll_proto::MouseButton::X2,
-                _ => ll_proto::MouseButton::Left,
+                "left" => ll_proto::MouseButton::Left,
+                _ => return Err(LlError::new(ErrorCode::InvalidState)),
             };
             let msg = ll_proto::CtrlReliableMsg::MouseBtn {
                 control_epoch,
                 seq,
-                down: event.get("down").and_then(|v| v.as_bool()).unwrap_or(true),
+                down: event.get("down").and_then(|v| v.as_bool()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
                 button: btn,
-                x_norm: event.get("xNorm").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                y_norm: event.get("yNorm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                x_norm: event.get("xNorm").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
+                y_norm: event.get("yNorm").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
             };
             runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
         }
@@ -2165,10 +2189,10 @@ pub async fn ctrl_send_input(
             let msg = ll_proto::CtrlReliableMsg::Wheel {
                 control_epoch,
                 seq,
-                dx: event.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                dy: event.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                x_norm: event.get("xNorm").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                y_norm: event.get("yNorm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                dx: event.get("dx").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
+                dy: event.get("dy").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
+                x_norm: event.get("xNorm").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
+                y_norm: event.get("yNorm").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
             };
             runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
         }
@@ -2184,7 +2208,7 @@ pub async fn ctrl_send_input(
             };
             runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
         }
-        _ => {}
+        _ => return Err(LlError::new(ErrorCode::InvalidState)),
     }
     Ok(())
 }
@@ -2194,7 +2218,6 @@ pub async fn ctrl_pause(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     let (snap, control_epoch) = {
         let mut sess = runtime
             .session
@@ -2220,7 +2243,7 @@ pub async fn ctrl_pause(
         (sess.ui_snapshot(), prev_epoch)
     };
     if runtime.has_live_signaling() {
-        runtime.send_signaling("ctrl_pause", json!({ "controlEpoch": control_epoch }));
+        runtime.send_signaling_checked("ctrl_pause", json!({ "controlEpoch": control_epoch }))?;
     }
     emit_snapshot(&app, &snap);
     Ok(snap)
@@ -2231,7 +2254,25 @@ pub async fn ctrl_resume(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
+    if runtime.real_media.is_some() {
+        let _op=runtime.room_op.try_lock().map_err(|_|LlError::new(ErrorCode::InvalidState))?;
+        let snap=runtime.ui_snapshot();
+        let c=snap.coord.as_ref().filter(|c| c.control.status==ControlCoordStatus::Paused && c.control.host_peer_id==snap.self_peer_id
+            && c.share.sharer_peer_id==snap.self_peer_id && c.share.source_kind==Some(ShareSourceKind::Display))
+            .ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
+        let display=c.share.source_display_id.as_ref().ok_or_else(||LlError::new(ErrorCode::CtrlWindowOnlyDeny))?;
+        let controller=c.control.controller_peer_id.clone().ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
+        let expected=c.control.control_epoch.saturating_add(1);
+        runtime.prepare_control_grant(controller,c.control.granted_scope,display,c.share.share_epoch,expected).await?;
+        if let Err(err)=runtime.send_signaling_checked("ctrl_resume",json!({"controlEpoch":c.control.control_epoch})) {runtime.clear_local_grant();return Err(err);}
+        if tokio::time::timeout(std::time::Duration::from_secs(5),async {
+            loop {
+                if runtime.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active && s.guard.control_epoch==expected).unwrap_or(false) {break;}
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.is_err(){runtime.clear_local_grant();return Err(LlError::new(ErrorCode::CtrlRequestTimeout));}
+        return Ok(runtime.ui_snapshot());
+    }
     let (snap, control_epoch) = {
         let mut sess = runtime
             .session

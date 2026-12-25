@@ -766,6 +766,16 @@ impl AppRuntime {
             && self.pill_ready.load(Ordering::Acquire)
     }
 
+    pub fn can_accept_native_input(&self) -> bool {
+        if !self.can_host_control() { return false; }
+        let active=self.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active && s.local_control.mini_pill_visible && s.guard.pill_rect.is_some()).unwrap_or(false);
+        if !active {return false;}
+        self.app_handle.read().ok().and_then(|g|g.clone()).and_then(|app| {
+            use tauri::Manager;
+            app.get_webview_window(crate::remote_pill::MINI_PILL_LABEL)
+        }).is_some_and(|w|w.is_visible().unwrap_or(false))
+    }
+
     pub fn hide_control_pill(&self) {
         if let Ok(handle) = self.app_handle.read() {
             if let Some(app) = handle.as_ref() { crate::remote_pill::hide_mini_pill(app); }
@@ -812,9 +822,9 @@ impl AppRuntime {
         let mut error = None;
         let eligible = self.can_host_control();
         let pending = self.pending_local_grant.lock().ok().and_then(|mut slot| {
-            if snapshot.control.status == ControlCoordStatus::Active { slot.take() }
-            else if snapshot.control.status == ControlCoordStatus::None { *slot=None; None }
-            else { None }
+            if slot.as_ref().is_some_and(|p| snapshot.control.control_epoch >= p.expected_epoch) {
+                slot.take()
+            } else {None}
         });
         let epoch = snapshot.control.control_epoch;
         if let Ok(mut session) = self.session.write() {
@@ -1120,7 +1130,7 @@ impl AppRuntime {
                             }
                             continue;
                         }
-                        if rt.real_media.is_some() && !rt.can_host_control() { rt.emergency_remote_stop(); continue; }
+                        if rt.real_media.is_some() && !rt.can_accept_native_input() { if rt.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active).unwrap_or(false) {rt.emergency_remote_stop();} continue; }
                         if let Err(err) = crate::remote_safety::handle_reliable_locked(
                             &rt.session, rt.input.as_ref(), &peer_id, &msg, Self::now_ms()) {
                             rt.emit_custom_event("ll://signaling_error",err);
@@ -1128,7 +1138,7 @@ impl AppRuntime {
                         }
                     }
                     InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
-                        if rt.real_media.is_some() && !rt.can_host_control() { rt.emergency_remote_stop(); continue; }
+                        if rt.real_media.is_some() && !rt.can_accept_native_input() { if rt.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active).unwrap_or(false) {rt.emergency_remote_stop();} continue; }
                         match crate::remote_safety::handle_realtime_locked(&rt.session, rt.input.as_ref(), &peer_id, &packet, Self::now_ms()) {
                             Ok(Some(GuardAction::Pong {control_epoch, seq, sent_ts_ms})) => {
                                 let pong = CtrlRealtimePacket {flags:0, control_epoch, seq,
