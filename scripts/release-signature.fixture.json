@@ -1,0 +1,25 @@
+{
+  "publicKeyHex": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61",
+  "manifest": {
+    "schemaVersion": 1,
+    "channel": "beta",
+    "version": "1.2.3-beta.1",
+    "publishedAtMs": 1780000000123,
+    "notesMd": "LightLive 1.2.3-beta.1",
+    "assets": {
+      "windows-x64": {
+        "fileName": "LightLive-1.2.3-beta.1-Windows-x64-setup.exe",
+        "url": "https://updates.example.invalid/releases/beta/1.2.3-beta.1/LightLive-1.2.3-beta.1-Windows-x64-setup.exe",
+        "sizeBytes": 29,
+        "sha256": "d3448e04913afae1d38d80ae76dcfcfb3623d760255ff34cfa04b3ce8ae0f933"
+      },
+      "macos-aarch64": {
+        "fileName": "LightLive-1.2.3-beta.1-macOS-arm64.pkg",
+        "url": "https://updates.example.invalid/releases/beta/1.2.3-beta.1/LightLive-1.2.3-beta.1-macOS-arm64.pkg",
+        "sizeBytes": 29,
+        "sha256": "6a302d881c6ce1c2aea4c74ded9db91d13a16c02fa77f41e205b5b82fbddf785"
+      }
+    },
+    "signatureEd25519": "4quLymIfcGJGJ0dKr/nXZPjTaIlQWLRpxlt1aVIZCB6uFgo3wkwVIDG29pgCNEiBd5PqH7cHzl4zkkjndESBCQ=="
+  }
+}

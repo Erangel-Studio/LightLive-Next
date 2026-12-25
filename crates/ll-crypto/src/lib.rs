@@ -260,6 +260,35 @@ mod tests {
     }
 
     #[test]
+    fn release_script_full_manifest_matches_rust_canonical_signature() {
+        // Checked-in fixture comes from the actual JS prepareArtifacts signer;
+        // the deterministic seed is synthetic and never a production key.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../scripts/release-signature.fixture.json"
+        )).unwrap();
+        let vk: [u8; 32] = hex::decode(fixture["publicKeyHex"].as_str().unwrap())
+            .unwrap().try_into().unwrap();
+        let manifest: UpdateManifest = serde_json::from_value(fixture["manifest"].clone()).unwrap();
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.channel, UpdateChannel::Beta);
+        assert_eq!(manifest.assets.len(), 2);
+        verify_update_manifest(&manifest, &vk).expect("verify JS release manifest");
+
+        // Reverse direction: sign the same full schema in Rust. Ed25519 is
+        // deterministic, so the signature bytes must exactly match JS.
+        let sk = SigningKey::from_bytes(&[42; 32]);
+        assert_eq!(sk.verifying_key().to_bytes(), vk);
+        let mut rust_signed = manifest.clone();
+        rust_signed.signature_ed25519 = None;
+        sign_update_manifest(&mut rust_signed, &sk).unwrap();
+        assert_eq!(rust_signed, manifest);
+
+        let mut tampered = manifest;
+        tampered.assets.get_mut("windows-x64").unwrap().size_bytes += 1;
+        assert_eq!(verify_update_manifest(&tampered, &vk).unwrap_err().code, ErrorCode::UpdateVerifyFail);
+    }
+
+    #[test]
     fn ed25519_manifest_verify_and_reject_tamper() {
         let sk = SigningKey::generate(&mut OsRng);
         let vk = sk.verifying_key().to_bytes();

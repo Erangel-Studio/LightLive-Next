@@ -1,10 +1,10 @@
 import { strict as assert } from 'node:assert';
-import { generateKeyPairSync } from 'node:crypto';
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkVersions, compareVersions, createR2Reader, makeSigned, planR2, signingKey, trackedPublicKey, turnSecrets, validateChannel, verifyManifest } from './release-quality.mjs';
+import { artifactNames, checkVersions, compareVersions, createR2Reader, makeSigned, planR2, prepareArtifacts, signingKey, trackedPublicKey, turnSecrets, validateChannel, verifyManifest } from './release-quality.mjs';
 
 const pair = generateKeyPairSync('ed25519');
 const privatePem = pair.privateKey.export({format:'pem',type:'pkcs8'});
@@ -103,4 +103,28 @@ test('TURN deployment requires both values and Cloudflare auth before producing 
   const fixture={CLOUDFLARE_ACCOUNT_ID:'account',CLOUDFLARE_API_TOKEN:'api',CF_TURN_TOKEN_ID:'id',CF_TURN_API_TOKEN:'turn'};
   assert.deepEqual(turnSecrets(fixture),{CF_TURN_TOKEN_ID:'id',CF_TURN_API_TOKEN:'turn'});
   for(const name of Object.keys(fixture)) assert.throws(()=>turnSecrets({...fixture,[name]:' '}),new RegExp(name));
+});
+
+test('full production-schema manifest matches the Rust canonical Ed25519 fixture', t => {
+  // Synthetic deterministic test seed; never use this key to sign a release.
+  const key=createPrivateKey({key:Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),Buffer.alloc(32,42)]),format:'der',type:'pkcs8'});
+  const pub=createPublicKey(key);
+  const fixture=JSON.parse(readFileSync(new URL('./release-signature.fixture.json',import.meta.url),'utf8'));
+  assert.equal(pub.export({format:'der',type:'spki'}).subarray(-32).toString('hex'),fixture.publicKeyHex);
+  t.mock.method(Date,'now',()=>fixture.manifest.publishedAtMs);
+  const dir=mkdtempSync(join(tmpdir(),'ll-full-schema-signature-'));
+  try {
+    const {version,channel}=fixture.manifest;
+    for (const [i,name] of artifactNames(version).entries()) {
+      const platform=join(dir,i===0?'lightlive-windows-x64':'lightlive-macos-aarch64');
+      mkdirSync(platform,{recursive:true});
+      writeFileSync(join(platform,name),Buffer.from('synthetic-installable-asset-'+i));
+    }
+    const {manifest}=prepareArtifacts(dir,version,channel,'https://updates.example.invalid/releases',key,pub);
+    assert.deepEqual(manifest,fixture.manifest);
+    verifyManifest(fixture.manifest,pub,channel);
+    const tampered=structuredClone(fixture.manifest);
+    tampered.assets['windows-x64'].sizeBytes++;
+    assert.throws(()=>verifyManifest(tampered,pub,channel),/invalid/);
+  } finally {rmSync(dir,{recursive:true,force:true});}
 });
