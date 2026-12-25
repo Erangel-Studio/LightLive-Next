@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ClipboardEvent,
@@ -67,6 +68,34 @@ function renderTextWithSafeLinks(text: string): ReactNode[] {
   });
 }
 
+function ChatImageThumbnail({
+  src, width, height, sender, time, onOpen,
+}: {
+  src: string; width: number; height: number; sender: string; time: string; onOpen: () => void;
+}) {
+  const [status, setStatus] = useState<"loading" | "ready" | "failed">(src ? "loading" : "failed");
+  const sourceWidth = Number.isFinite(width) && width > 0 ? width : 160;
+  const sourceHeight = Number.isFinite(height) && height > 0 ? height : 90;
+  const scale = Math.min(1, 280 / sourceWidth, 180 / sourceHeight);
+  // Reserve the bounded aspect ratio before lazy loading; keep tiny images tappable.
+  const boxWidth = Math.max(28, Math.round(sourceWidth * scale));
+  const boxHeight = Math.max(28, Math.round(sourceHeight * scale));
+  return (
+    <div>
+      <button type="button" className="ll-chat-img-btn"
+        style={{ width: boxWidth, height: boxHeight }}
+        onClick={onOpen} aria-label={`查看大图：${sender} 于 ${time} 发送的图片`} title="查看原图">
+        {status !== "ready" && <span className="ll-chat-img-placeholder" aria-hidden="true"><ImageIcon size={20} strokeWidth={1.75} /></span>}
+        {src && status !== "failed" && (
+          <img src={src} alt="聊天图片缩略图" className={`ll-chat-img-thumb${status === "loading" ? " is-loading" : ""}`}
+            loading="lazy" onLoad={() => setStatus("ready")} onError={() => setStatus("failed")} />
+        )}
+      </button>
+      {status === "failed" && <span className="ll-chat-img-error">缩略图暂不可用，点击查看原图</span>}
+    </div>
+  );
+}
+
 export interface ChatPanelProps {
   headerRight?: ReactNode;
 }
@@ -95,6 +124,11 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
   const isSolo = peers.length < 2;
   const isReconnecting = snapshot.phase === "reconnecting";
   const canCompose = snapshot.chat.canSend && !isSolo && !isReconnecting;
+
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
 
   useEffect(() => {
     const nextCount = snapshot.chat.messages.length;
@@ -230,106 +264,99 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
         </div>
       </div>
 
-      <div
-        ref={listRef}
-        className="ll-chat-list"
-        onScroll={handleScroll}
-        role="log"
-        aria-label="临时聊天消息列表"
-      >
-        {snapshot.chat.messages.length === 0 ? (
-          <div className="ll-chat-empty">
-            暂无消息 · 仅支持文字与图片 · 退出房间即清空
-          </div>
-        ) : (
-          snapshot.chat.messages.map((msg) => {
-            const label = senderLabels.get(msg.senderPeerId);
-            const isSelf = label?.isSelf ?? msg.senderPeerId === snapshot.selfPeerId;
-            const senderName = label?.nickname ?? "房间成员";
-            const thumbSrc = imgBase ? `${imgBase}/${msg.msgId}/thumb` : "";
+      <div className="ll-chat-list-wrap">
+        <div
+          ref={listRef}
+          className="ll-chat-list"
+          onScroll={handleScroll}
+          role="log"
+          aria-label="临时聊天消息列表"
+        >
+          {snapshot.chat.messages.length === 0 ? (
+            <div className="ll-chat-empty">
+              暂无消息 · 仅支持文字与图片 · 退出房间即清空
+            </div>
+          ) : (
+            snapshot.chat.messages.map((msg) => {
+              const label = senderLabels.get(msg.senderPeerId);
+              const isSelf = label?.isSelf ?? msg.senderPeerId === snapshot.selfPeerId;
+              const senderName = label?.nickname ?? "房间成员";
+              const thumbSrc = imgBase ? `${imgBase}/${msg.msgId}/thumb` : "";
 
-            return (
-              <div
-                key={msg.msgId}
-                className={`ll-chat-msg${isSelf ? " is-self" : ""}`}
-              >
-                <div className="ll-chat-msg-meta">
-                  <span className="truncate" style={{ fontWeight: "var(--ll-weight-medium)", color: "var(--ll-ink-secondary)" }} title={senderName}>
-                    {senderName}
-                    {isSelf ? "（我）" : ""}
-                  </span>
-                  <span className="tabular-nums">{formatTime(msg.sentAtMs)}</span>
-                  {msg.status === "sending" && <span>发送中…</span>}
-                  {msg.status === "failed" && (
-                    <span style={{ color: "var(--ll-danger-ink)", fontWeight: "var(--ll-weight-semibold)" }}>
-                      发送失败
+              return (
+                <div
+                  key={msg.msgId}
+                  className={`ll-chat-msg${isSelf ? " is-self" : ""}`}
+                >
+                  <div className="ll-chat-msg-meta">
+                    <span className="truncate" style={{ fontWeight: "var(--ll-weight-medium)", color: "var(--ll-ink-secondary)" }} title={senderName}>
+                      {senderName}
+                      {isSelf ? "（我）" : ""}
                     </span>
+                    <span className="tabular-nums">{formatTime(msg.sentAtMs)}</span>
+                    {msg.status === "sending" && <span>发送中…</span>}
+                    {msg.status === "failed" && (
+                      <span style={{ color: "var(--ll-danger-ink)", fontWeight: "var(--ll-weight-semibold)" }}>
+                        发送失败
+                      </span>
+                    )}
+                  </div>
+
+                  {msg.kind === "text" && (
+                    <div className="ll-chat-bubble">
+                      {renderTextWithSafeLinks(msg.text ?? "")}
+                    </div>
+                  )}
+
+                  {msg.kind === "image" && msg.image && (
+                    <ChatImageThumbnail
+                      key={thumbSrc}
+                      src={thumbSrc}
+                      width={msg.image.width}
+                      height={msg.image.height}
+                      sender={senderName}
+                      time={formatTime(msg.sentAtMs)}
+                      onOpen={() => setLightboxMsgId(msg.msgId)}
+                    />
+                  )}
+
+                  {msg.status === "failed" && isSelf && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <button
+                        type="button"
+                        className="ll-btn sm"
+                        onClick={() => void handleRetryOrDelete(msg, "retry")}
+                      >
+                        <RotateCw size={13} strokeWidth={1.75} aria-hidden="true" />
+                        <span>重试</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ll-btn sm ghost"
+                        onClick={() => void handleRetryOrDelete(msg, "delete")}
+                      >
+                        <Trash2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                        <span>删除</span>
+                      </button>
+                    </div>
                   )}
                 </div>
+              );
+            })
+          )}
+        </div>
 
-                {msg.kind === "text" && (
-                  <div className="ll-chat-bubble">
-                    {renderTextWithSafeLinks(msg.text ?? "")}
-                  </div>
-                )}
-
-                {msg.kind === "image" && msg.image && (
-                  <div>
-                    <button
-                      type="button"
-                      className="ll-chat-img-btn"
-                      onClick={() => setLightboxMsgId(msg.msgId)}
-                      aria-label="查看大图"
-                      title="点击查看大图"
-                    >
-                      <img
-                        src={thumbSrc}
-                        alt="聊天图片缩略图"
-                        className="ll-chat-img-thumb"
-                        width={Math.min(msg.image.width, 280)}
-                        height={Math.min(msg.image.height, 180)}
-                        loading="lazy"
-                      />
-                    </button>
-                  </div>
-                )}
-
-                {msg.status === "failed" && isSelf && (
-                  <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                    <button
-                      type="button"
-                      className="ll-btn sm"
-                      onClick={() => void handleRetryOrDelete(msg, "retry")}
-                    >
-                      <RotateCw size={13} strokeWidth={1.75} aria-hidden="true" />
-                      <span>重试</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="ll-btn sm ghost"
-                      onClick={() => void handleRetryOrDelete(msg, "delete")}
-                    >
-                      <Trash2 size={13} strokeWidth={1.75} aria-hidden="true" />
-                      <span>删除</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })
+        {scrolledUnread > 0 && (
+          <button
+            type="button"
+            className="ll-btn sm primary ll-chat-unread-pill"
+            onClick={scrollToBottom}
+          >
+            <ArrowDown size={13} strokeWidth={1.75} aria-hidden="true" />
+            <span className="tabular-nums">有 {scrolledUnread} 条新消息</span>
+          </button>
         )}
       </div>
-
-      {scrolledUnread > 0 && (
-        <button
-          type="button"
-          className="ll-btn sm primary ll-chat-unread-pill"
-          onClick={scrollToBottom}
-        >
-          <ArrowDown size={13} strokeWidth={1.75} aria-hidden="true" />
-          <span className="tabular-nums">有 {scrolledUnread} 条新消息</span>
-        </button>
-      )}
 
       <div
         className={`ll-chat-composer${isDragging ? " is-dragging" : ""}`}

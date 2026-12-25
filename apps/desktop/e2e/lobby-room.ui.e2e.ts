@@ -106,3 +106,61 @@ test("minimum-width controls remain clickable and immersive controls are not hid
   await exitFullscreen.click();
   await expect(page.getByRole("button", { name: "退出房间", exact: true })).toBeVisible();
 });
+
+test("chat history returns to latest and unread notice stays inside the list; failed thumbnail is actionable", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  await page.goto("/");
+  await page.locator("#ll-room-key-input").fill("SYNTHETIC-CHAT-UI");
+  await page.getByRole("button", { name: "进入房间", exact: true }).click();
+  const input = page.getByRole("textbox", { name: "聊天消息输入框" });
+  await input.waitFor();
+  const list = page.getByRole("log", { name: "临时聊天消息列表" });
+  for (let i = 0; i < 15; i++) {
+    await input.fill(`Synthetic chat ${i} — ${"long body ".repeat(20)}`);
+    await input.press("Enter");
+    await expect(input).toHaveValue("");
+  }
+  const bottomDistance = () => list.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop);
+  await expect.poll(bottomDistance).toBeLessThan(3);
+  await page.getByRole("button", { name: "收起右侧协作栏", exact: true }).click();
+  await page.getByRole("button", { name: "展开右侧协作栏", exact: true }).click();
+  await expect.poll(bottomDistance).toBeLessThan(3);
+
+  await list.evaluate((node) => { node.scrollTop = 0; });
+  await expect.poll(() => list.evaluate((node) => node.scrollTop)).toBe(0);
+  // Wait for the browser scroll event before sending another message.
+  await page.waitForTimeout(100);
+  await input.fill("a new message while reading history");
+  await input.press("Enter");
+  const unread = page.getByRole("button", { name: /有 1 条新消息/ });
+  await expect(unread).toBeVisible();
+  expect(await unread.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const listRect = node.parentElement!.getBoundingClientRect();
+    const composer = document.querySelector(".ll-chat-composer")!.getBoundingClientRect();
+    return rect.bottom <= composer.top && rect.bottom <= listRect.bottom &&
+      node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  })).toBe(true);
+  await unread.click();
+  await expect.poll(bottomDistance).toBeLessThan(3);
+
+  // The browser mock stores only metadata, so its native thumbnail URI intentionally fails.
+  // This tests the real visual fallback without contacting a room or sending a real image.
+  await page.locator("input[type=file]").setInputFiles({
+    name: "synthetic.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlZ9kAAAAAASUVORK5CYII=", "base64"),
+  });
+  const image = page.getByRole("button", { name: /查看大图：/ });
+  await expect(image).toBeVisible();
+  await expect(page.getByText("缩略图暂不可用，点击查看原图")).toBeVisible();
+  expect(await image.evaluate((node) => {
+    const r = node.getBoundingClientRect();
+    return r.width >= 28 && r.height >= 28 && r.height <= 180;
+  })).toBe(true);
+  await image.click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page.getByText("暂时无法加载图片预览")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+});

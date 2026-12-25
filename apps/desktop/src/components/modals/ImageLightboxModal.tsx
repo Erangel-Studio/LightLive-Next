@@ -13,11 +13,14 @@ export function ImageLightboxModal() {
     s.snapshot.chat.messages.find((m) => m.msgId === s.lightboxMsgId),
   );
   const showToast = useAppStore((s) => s.showToast);
+  const isFullscreen = useAppStore((s) => s.isFullscreen);
 
   const [fallbackToThumb, setFallbackToThumb] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
 
   useEffect(() => {
     setFallbackToThumb(false);
+    setPreviewFailed(false);
   }, [lightboxMsgId]);
 
   const open = lightboxMsgId !== null && message?.kind === "image" && Boolean(message.image);
@@ -44,9 +47,10 @@ export function ImageLightboxModal() {
       onOpenChange={(v) => (!v ? setLightboxMsgId(null) : undefined)}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="ll-modal-overlay" />
+        <Dialog.Overlay className="ll-modal-overlay" data-theme={isFullscreen ? "dark" : undefined} />
         <Dialog.Content
           className="ll-modal-content lightbox"
+          data-theme={isFullscreen ? "dark" : undefined}
           onEscapeKeyDown={(e) => {
             e.preventDefault();
             useAppStore.getState().handleEscapeKey();
@@ -85,13 +89,20 @@ export function ImageLightboxModal() {
           </div>
 
           <div className="ll-modal-body" style={{ alignItems: "center", background: "var(--ll-bg-stage)" }}>
-            {usingThumb && (
+            {usingThumb && !previewFailed && (
               <div className="ll-pill warn" role="status">
-                原图已为节省内存自动释放，当前展示缩略图
+                {isEvicted ? "原图已为节省内存自动释放，当前展示缩略图" : "原图暂不可用，正在尝试展示缩略图"}
               </div>
             )}
-            {src && (
+            {previewFailed || !src ? (
+              <div className="ll-mirror-guard" role="status">
+                <ImageIcon size={28} strokeWidth={1.75} aria-hidden="true" />
+                <span>暂时无法加载图片预览</span>
+                <p>可返回聊天，或尝试保存图片到本机。</p>
+              </div>
+            ) : (
               <img
+                key={src}
                 src={src}
                 alt="高清图片预览"
                 style={{
@@ -103,6 +114,8 @@ export function ImageLightboxModal() {
                 onError={() => {
                   if (!usingThumb) {
                     setFallbackToThumb(true);
+                  } else {
+                    setPreviewFailed(true);
                   }
                 }}
               />
