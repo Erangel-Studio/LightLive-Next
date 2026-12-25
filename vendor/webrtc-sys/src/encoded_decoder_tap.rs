@@ -1,0 +1,18 @@
+// LightLive-Next passthrough compressed video decoder tap (H.264 / HEVC Annex-B)
+
+#[cxx::bridge(namespace = "livekit_ffi")]
+pub mod ffi {
+    unsafe extern "C++" {
+        include!("livekit/encoded_decoder_tap.h");
+
+        /// Enable passthrough compressed-frame tap on VideoDecoderFactory.
+        /// Callback args: (codec: 1=H264|2=HEVC, is_keyframe, width, height, timestamp_us, payload).
+        fn set_encoded_video_tap(
+            enabled: bool,
+            cb: fn(u8, bool, u16, u16, u64, &[u8]),
+        );
+
+        fn clear_encoded_video_tap();
+        fn is_encoded_video_tap_enabled() -> bool;
+    }
+}

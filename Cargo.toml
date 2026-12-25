@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/ll-proto",
+  "crates/ll-crypto",
+  "crates/ll-room",
+  "crates/ll-audio",
+  "crates/ll-capture",
+  "crates/ll-media",
+  "crates/ll-input",
+  "crates/ll-updater",
+  "probes/webrtc-annexb",
+]
+exclude = ["vendor/webrtc-sys"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+ll-proto = { path = "crates/ll-proto" }
+ll-crypto = { path = "crates/ll-crypto" }
+ll-room = { path = "crates/ll-room" }
+ll-audio = { path = "crates/ll-audio" }
+ll-capture = { path = "crates/ll-capture" }
+ll-media = { path = "crates/ll-media" }
+ll-input = { path = "crates/ll-input" }
+ll-updater = { path = "crates/ll-updater" }
+
+# Serialization & Error handling
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+uuid = { version = "1.16", features = ["v7", "serde"] }
+semver = { version = "1.0", features = ["serde"] }
+regex = "1.11"
+
+# Async & Network
+tokio = { version = "1.44", features = ["sync", "macros", "time", "rt-multi-thread", "fs", "io-util"] }
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+
+# Cryptography
+argon2 = "0.5"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# WebRTC (prebuilt static binary + patched PassthroughTapVideoDecoder)
+libwebrtc = "0.5.2"
+webrtc-sys = "0.4.2"
+
+[patch.crates-io]
+webrtc-sys = { path = "vendor/webrtc-sys" }

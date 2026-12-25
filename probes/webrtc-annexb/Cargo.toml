@@ -1,0 +1,12 @@
+[package]
+name = "webrtc-annexb-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+webrtc-sys = { workspace = true }
+
+[dev-dependencies]
+libwebrtc = { workspace = true }
+tokio = { workspace = true, features = ["full"] }

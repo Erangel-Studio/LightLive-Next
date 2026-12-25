@@ -1,0 +1,12 @@
+[package]
+name = "ll-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+libwebrtc = { workspace = true }
+ll-proto = { workspace = true }
+tokio = { workspace = true }
+webrtc-sys = { workspace = true }

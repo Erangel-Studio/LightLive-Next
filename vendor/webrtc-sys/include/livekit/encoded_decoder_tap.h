@@ -1,0 +1,37 @@
+/*
+ * LightLive-Next minimal passthrough VideoDecoder tap for webrtc-sys 0.4.2.
+ * Emits compressed H.264 / HEVC Annex-B frames before CPU/GPU decode so
+ * WebView WebCodecs VideoDecoder can hardware-decode directly to <canvas>.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_decoder.h"
+#include "rust/cxx.h"
+
+namespace livekit_ffi {
+
+void set_encoded_video_tap(
+    bool enabled,
+    rust::Fn<void(uint8_t,
+                  bool,
+                  uint16_t,
+                  uint16_t,
+                  uint64_t,
+                  rust::Slice<const uint8_t>)> cb);
+
+void clear_encoded_video_tap();
+
+bool is_encoded_video_tap_enabled();
+
+std::vector<webrtc::SdpVideoFormat> get_encoded_tap_supported_formats();
+
+std::unique_ptr<webrtc::VideoDecoder> create_encoded_tap_video_decoder(
+    const webrtc::SdpVideoFormat& format);
+
+}  // namespace livekit_ffi

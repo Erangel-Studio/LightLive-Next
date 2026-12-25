@@ -1,0 +1,22 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+
+# Node / Frontend / Workers
+node_modules/
+dist/
+.wrangler/
+.vite/
+playwright-report/
+test-results/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.log
+
+# Local secrets / dev artifacts
+.env
+.env.local
+.dev.vars
