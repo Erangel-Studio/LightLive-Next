@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use libwebrtc::audio_source::native::NativeAudioSource;
@@ -159,6 +159,52 @@ fn negotiated_dc_init(id: i32, ordered: bool, max_retransmits: Option<i32>) -> D
 /// Callback invoked with decoded remote 48 kHz mono `i16` PCM audio frames from a peer.
 pub type RemoteAudioCallback = Arc<dyn Fn(&PeerId, &[i16], u32, u32) + Send + Sync>;
 
+/// Per-connection measured outbound RTP payload rate. The encoder's target is
+/// not evidence of bytes sent. Reset at source/epoch changes and counter resets.
+#[derive(Default)]
+struct SentVideoRate {
+    generation: u64,
+    epoch: u32,
+    last: Option<(Instant, u64)>,
+    kbps: u32,
+}
+
+impl SentVideoRate {
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last = None;
+        self.kbps = 0;
+    }
+
+    fn sample(&mut self, generation: u64, epoch: u32, at: Instant, bytes: u64) -> u32 {
+        if generation != self.generation || epoch == 0 {
+            return 0;
+        }
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.last = None;
+            self.kbps = 0;
+        }
+        if let Some((before, previous)) = self.last {
+            let elapsed = at.saturating_duration_since(before);
+            if bytes >= previous && elapsed < Duration::from_millis(100) {
+                // Additional diagnostics queries must not shorten the 1 Hz rate interval.
+                return self.kbps;
+            }
+            self.kbps = if bytes >= previous && elapsed <= Duration::from_secs(5) {
+                let bits = (bytes - previous).saturating_mul(8);
+                ((bits as f64) / elapsed.as_secs_f64() / 1000.0).round() as u32
+            } else {
+                0
+            };
+        } else {
+            self.kbps = 0;
+        }
+        self.last = Some((at, bytes));
+        self.kbps
+    }
+}
+
 /// Parameters for creating a [`PeerSession`].
 pub struct PeerSessionParams {
     pub rtc_config: RtcConfiguration,
@@ -196,6 +242,8 @@ pub struct PeerSession {
     video_sender: Arc<Mutex<Option<RtpSender>>>,
     viewer_max_preset: Arc<Mutex<Option<QualityPresetId>>>,
     last_allocation: Arc<Mutex<Option<ViewerBitrateAllocation>>>,
+    share_epoch: Arc<AtomicU32>,
+    sent_video_rate: Arc<Mutex<SentVideoRate>>,
     remote_description_set: bool,
     making_offer: bool,
     pending_remote_ice: Vec<IceCandidatePayload>,
@@ -383,7 +431,7 @@ impl PeerSession {
             &dc_ctrl_reliable,
             &peer_id,
             bitrate_controller,
-            share_epoch,
+            Arc::clone(&share_epoch),
             share_owner,
             local_peer_id,
             tap_source,
@@ -411,6 +459,8 @@ impl PeerSession {
             video_sender,
             viewer_max_preset,
             last_allocation,
+            share_epoch,
+            sent_video_rate: Arc::new(Mutex::new(SentVideoRate::default())),
             remote_description_set: false,
             making_offer: false,
             pending_remote_ice: Vec::new(),
@@ -648,6 +698,9 @@ impl PeerSession {
         source: &NativeVideoSource,
         share_preset: QualityPresetId,
     ) -> Result<(), LlError> {
+        if let Ok(mut rate) = self.sent_video_rate.lock() {
+            rate.reset();
+        }
         let already_attached = self
             .video_sender
             .lock()
@@ -690,6 +743,9 @@ impl PeerSession {
 
     /// Removes the attached screen video track if present.
     pub fn detach_video_track(&mut self) -> Result<(), LlError> {
+        if let Ok(mut rate) = self.sent_video_rate.lock() {
+            rate.reset();
+        }
         let sender = self
             .video_sender
             .lock()
@@ -1156,6 +1212,10 @@ impl PeerSession {
         let pc = self.pc.clone();
         let allocation = self.last_allocation();
         let viewer_preset = self.viewer_max_preset();
+        let sent_rate = Arc::clone(&self.sent_video_rate);
+        let share_epoch = Arc::clone(&self.share_epoch);
+        let epoch = share_epoch.load(Ordering::Acquire);
+        let generation = sent_rate.lock().ok().map(|rate| rate.generation);
         async move {
             let stats = tokio::time::timeout(Duration::from_secs(2), pc.get_stats())
                 .await
@@ -1181,7 +1241,7 @@ impl PeerSession {
             let mut width = 0u32;
             let mut height = 0u32;
             let mut fps = 0u32;
-            let mut bitrate_kbps = 0u32;
+            let mut video_bytes_sent = 0u64;
             let mut loss_pct = 0.0f32;
             let mut limited = false;
 
@@ -1218,9 +1278,7 @@ impl PeerSession {
                         if ob.outbound.frames_per_second > 0.0 {
                             fps = ob.outbound.frames_per_second.round() as u32;
                         }
-                        if ob.outbound.target_bitrate > 0.0 {
-                            bitrate_kbps = (ob.outbound.target_bitrate / 1000.0).round() as u32;
-                        }
+                        video_bytes_sent = video_bytes_sent.saturating_add(ob.sent.bytes_sent);
                         if ob.outbound.quality_limitation_reason != QualityLimitationReason::None {
                             limited = true;
                         }
@@ -1252,6 +1310,17 @@ impl PeerSession {
                     _ => {}
                 }
             }
+
+            let bitrate_kbps =
+                if let (Some(generation), Ok(mut rate)) = (generation, sent_rate.lock()) {
+                    if share_epoch.load(Ordering::Acquire) == epoch {
+                        rate.sample(generation, epoch, Instant::now(), video_bytes_sent)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
 
             let quality_state = if limited || loss_pct >= 5.0 || rtt_ms >= 250 {
                 "degraded".to_owned()
@@ -1323,4 +1392,44 @@ fn apply_allocation_to_sender(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn outbound_video_rate_uses_measured_bytes_and_resets() {
+        let mut rate = SentVideoRate::default();
+        let now = Instant::now();
+        assert_eq!(rate.sample(0, 1, now, 10_000), 0);
+        assert_eq!(
+            rate.sample(0, 1, now + Duration::from_secs(1), 135_000),
+            1000
+        );
+        assert_eq!(
+            rate.sample(0, 1, now + Duration::from_millis(1050), 135_000),
+            1000
+        );
+        assert_eq!(rate.sample(0, 1, now + Duration::from_secs(2), 135_000), 0);
+        assert_eq!(rate.sample(0, 1, now + Duration::from_secs(3), 5), 0);
+        assert_eq!(rate.sample(0, 2, now + Duration::from_secs(4), 500_000), 0);
+        rate.reset();
+        assert_eq!(
+            rate.sample(0, 2, now + Duration::from_secs(5), 1_000_000),
+            0
+        );
+        assert_eq!(
+            rate.sample(1, 2, now + Duration::from_secs(5), 1_000_000),
+            0
+        );
+        assert_eq!(
+            rate.sample(1, 2, now + Duration::from_secs(6), 1_250_000),
+            2000
+        );
+        assert_eq!(
+            rate.sample(1, 2, now + Duration::from_secs(20), 9_250_000),
+            0
+        );
+    }
 }
