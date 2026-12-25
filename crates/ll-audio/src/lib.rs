@@ -18,8 +18,41 @@ pub use mixer::{
     compute_rms, soft_clip, AudioFrame10ms, AudioLevelsSnapshot, AudioMixer, ChannelLayout,
     LevelMeter, MixerGainState, RenderReferenceRingBuffer, DEFAULT_RENDER_REF_CAPACITY,
     DEFAULT_SPEAKING_RMS_THRESHOLD, FRAMES_PER_10MS, FRAME_DURATION_MS, LEVEL_THROTTLE_MS,
-    MAX_PEER_GAIN, MAX_SHARE_GAIN, MIN_PEER_GAIN, MIN_SHARE_GAIN, MONO_CHANNELS,
-    MONO_SAMPLES_10MS, SAMPLE_RATE_HZ, STEREO_CHANNELS, STEREO_SAMPLES_10MS,
+    MAX_PEER_GAIN, MAX_SHARE_GAIN, MIN_PEER_GAIN, MIN_SHARE_GAIN, MONO_CHANNELS, MONO_SAMPLES_10MS,
+    SAMPLE_RATE_HZ, STEREO_CHANNELS, STEREO_SAMPLES_10MS,
 };
 pub use mock::MockAudioBackend;
 pub use pipeline::{AudioPipeline, NativeAudioBackend};
+
+pub mod pcm_playout;
+pub use pcm_playout::PcmPlayoutMixer;
+
+#[cfg(target_os = "macos")]
+pub mod mac_io;
+#[cfg(target_os = "macos")]
+pub use mac_io::MacMicCapture as NativeMicCapture;
+#[cfg(target_os = "windows")]
+pub use win_io::WinMicCapture as NativeMicCapture;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub struct NativeSpeakerPlayback {
+    mixer: pcm_playout::ClockedPcmOutput,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl NativeSpeakerPlayback {
+    pub fn start(device_id: Option<&str>) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let output = mac_io::MacSpeakerPlayback::start(device_id)?;
+        #[cfg(target_os = "windows")]
+        let output = win_io::WinSpeakerPlayback::start(device_id)?;
+        let mixer = pcm_playout::ClockedPcmOutput::start(move |pcm| output.play_pcm(pcm))?;
+        Ok(Self { mixer })
+    }
+    pub fn play_peer_pcm(&self, peer_id: &str, samples: &[i16]) -> bool {
+        self.mixer.push(peer_id, samples)
+    }
+    pub fn clear_peer(&self, peer_id: &str) {
+        self.mixer.clear_source(peer_id);
+    }
+}
