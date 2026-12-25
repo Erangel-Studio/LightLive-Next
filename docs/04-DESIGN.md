@@ -109,7 +109,7 @@
 | **底部固定控栏** | `h: 60px`, 三段 `1fr auto 1fr` | `bg: --ll-bg-surface`, `border-t: 1px --ll-border` | 主按钮 `--ll-accent`/`--ll-accent-fg`, 停共享 `--ll-stop-bg`/`--ll-stop-fg`, 退房 `--ll-danger`/`--ll-danger-fg` |
 | **成员卡片（语音态）** | `r: 12px`, `p: 20px 16px` | `bg: --ll-bg-surface`, `border: 1px --ll-border` | 说话态 `border: 1.5px --ll-accent`; 本机开麦头像加 `--ll-accent` 收音脉冲环 |
 | **右侧协作栏** | `w: 320px`, `gap: 12px` | 共享态顶部收纳紧凑成员卡，下方全高聊天面板 | 聊天他人气泡 `--ll-bg-subtle`, 自己气泡 `--ll-accent-soft` + `--ll-accent-soft-border` |
-| **就地调音气泡** | `w: 228px`, `r: 10px`, `z: 20` | `bg: --ll-bg-surface`, `border: 1px --ll-border`, `--ll-shadow-popover` | 0%–150% 滑块 + 本地静音（静音态 `--ll-warn-soft` + `--ll-warn-ink`） |
+| **就地调音气泡** | `w: 228px`, `r: 10px`, `z: 20` | `bg: --ll-bg-surface`, `border: 1px --ll-border`, `--ll-shadow-popover` | 0%–200% 滑块 + 本地静音（静音态 `--ll-warn-soft` + `--ll-warn-ink`） |
 | **被控端控制横幅** | `p: 9px 18px` | 控中 `--ll-control-soft`/`--ll-control-border`; 暂停 `--ll-warn-soft`/`--ll-warn-border` | 控中字 `--ll-control-ink`; 暂停字 `--ll-warn-ink`; 结束控制按钮 `--ll-control`/`--ll-control-fg` |
 | **后台置顶迷你条** | `h: 34px`, `r: 999px`, 顶部居中 | 局部 `data-theme="dark"`, `bg: --ll-bg-surface`, `border: 1.5px --ll-control-accent` | 拒绝响应远端点击；含操作者 + 暂停 + 结束控制 + 急停热键 |
 | **急停防呆红条** | `p: 10px 18px`, `z: 70` | `bg: --ll-danger-soft`（全屏用深红实底）, `border-b: 1px --ll-danger-border` | 文字 `--ll-danger-ink` + 一键 `--ll-danger`「立即停止共享」按钮，不可自动隐藏 |
