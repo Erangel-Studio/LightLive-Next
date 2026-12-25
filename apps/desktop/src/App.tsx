@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { ToastBar } from "./components/ToastBar";
 import { AudioDeviceModal } from "./components/modals/AudioDeviceModal";
 import { ExitRoomModal } from "./components/modals/ExitRoomModal";
@@ -6,12 +6,22 @@ import { ImageLightboxModal } from "./components/modals/ImageLightboxModal";
 import { SettingsHelpModal } from "./components/modals/SettingsHelpModal";
 import { ShareDetailsModal } from "./components/modals/ShareDetailsModal";
 import { SourcePickerModal } from "./components/modals/SourcePickerModal";
+import { HostGrantModal } from "./features/remote/HostGrantModal";
+import { MiniPill } from "./features/remote/MiniPill";
+import { RemoteApprovalModal } from "./features/remote/RemoteApprovalModal";
 import { ipcClient } from "./ipc/client";
 import { extractErrorMessage } from "./ipc/types";
 import { useAppStore } from "./store/useAppStore";
 import { FullscreenStage } from "./views/FullscreenStage";
 import { LobbyView } from "./views/LobbyView";
 import { RoomWorkbench } from "./views/RoomWorkbench";
+
+function checkIsMiniPillRoute(): boolean {
+  if (typeof window === "undefined") return false;
+  if (window.location.hash === "#mini-pill") return true;
+  const params = new URLSearchParams(window.location.search);
+  return params.get("view") === "mini-pill";
+}
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -29,6 +39,13 @@ export function App() {
   const theme = useAppStore((s) => s.settings.theme);
   const isFullscreen = useAppStore((s) => s.isFullscreen);
   const shareActive = useAppStore((s) => s.snapshot.coord?.share.status === "active");
+  const [isMiniPill, setIsMiniPill] = useState<boolean>(() => checkIsMiniPillRoute());
+
+  useEffect(() => {
+    const onHashChange = () => setIsMiniPill(checkIsMiniPillRoute());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   // Sync root data-theme attribute
   useEffect(() => {
@@ -80,6 +97,7 @@ export function App() {
 
   // Global keyboard shortcuts: 4-level Escape stack + M (mic) + F (fullscreen)
   useEffect(() => {
+    if (isMiniPill) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         const res = useAppStore.getState().handleEscapeKey();
@@ -119,7 +137,16 @@ export function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [isMiniPill]);
+
+  if (isMiniPill) {
+    return (
+      <>
+        <MiniPill />
+        <ToastBar />
+      </>
+    );
+  }
 
   const inRoom = phase === "active" || phase === "reconnecting";
 
@@ -139,6 +166,8 @@ export function App() {
       <SettingsHelpModal />
       <ExitRoomModal />
       <ImageLightboxModal />
+      <RemoteApprovalModal />
+      <HostGrantModal />
       <ToastBar />
     </>
   );

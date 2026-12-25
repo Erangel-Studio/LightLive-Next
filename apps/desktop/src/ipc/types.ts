@@ -172,6 +172,63 @@ export type ControlViewMode =
   | "host_active"
   | "host_paused";
 
+export const CONTROL_SCOPE_NONE = 0;
+export const CONTROL_SCOPE_KM = 1;
+export const CONTROL_SCOPE_GAMEPAD = 2;
+
+export type ControlDecision = "approve" | "downgrade_share_only" | "reject";
+
+export type RemoteMouseButton = "left" | "right" | "middle" | "x1" | "x2";
+
+export type CtrlInputEvent =
+  | {
+      kind: "absMove";
+      controlEpoch: number;
+      seq: number;
+      xNorm: number;
+      yNorm: number;
+    }
+  | {
+      kind: "relDelta";
+      controlEpoch: number;
+      seq: number;
+      dx: number;
+      dy: number;
+    }
+  | {
+      kind: "mouseBtn";
+      controlEpoch: number;
+      seq: number;
+      down: boolean;
+      button: RemoteMouseButton;
+      xNorm: number;
+      yNorm: number;
+    }
+  | {
+      kind: "wheel";
+      controlEpoch: number;
+      seq: number;
+      dx: number;
+      dy: number;
+      xNorm: number;
+      yNorm: number;
+    }
+  | {
+      kind: "key";
+      controlEpoch: number;
+      seq: number;
+      down: boolean;
+      code: string;
+      repeat: boolean;
+      smartCrossOsMap: boolean;
+    }
+  | {
+      kind: "imeCommit";
+      controlEpoch: number;
+      seq: number;
+      text: string;
+    };
+
 export interface ChatImageMeta {
   width: number;
   height: number;

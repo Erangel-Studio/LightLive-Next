@@ -6,14 +6,20 @@ import {
   Minimize2,
   Monitor,
   MonitorOff,
+  MousePointer2,
   Volume2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatPanel } from "../components/ChatPanel";
+import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
+import { EmergencyStillSharingBanner } from "../features/remote/EmergencyStillSharingBanner";
 import { ipcClient } from "../ipc/client";
-import { extractErrorMessage, getPresetSpec } from "../ipc/types";
-import { WebCodecsCanvas } from "../renderer/WebCodecsCanvas";
+import {
+  CONTROL_SCOPE_KM,
+  extractErrorMessage,
+  getPresetSpec,
+} from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
 
 const HUD_IDLE_HIDE_MS = 2_500;
@@ -30,14 +36,19 @@ export function FullscreenStage() {
   const unreadChatCount = useAppStore((s) => s.unreadChatCount);
   const showToast = useAppStore((s) => s.showToast);
 
-  const [hudVisible, setHudVisible] = useState(true);
-  const hudHoveredRef = useRef(false);
-  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   const share = snapshot.coord?.share;
+  const control = snapshot.coord?.control;
   const peers = snapshot.coord?.peers ?? [];
   const isSharer = share?.sharerPeerId === snapshot.selfPeerId;
   const isControlFocused = snapshot.localControl.viewMode === "l3b_active";
+  const isSelfController =
+    (control?.status === "active" || control?.status === "paused") &&
+    control.controllerPeerId === snapshot.selfPeerId;
+
+  const [hudVisible, setHudVisible] = useState(!isControlFocused);
+  const hudHoveredRef = useRef(false);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevControlFocusedRef = useRef(isControlFocused);
 
   const scheduleHudHide = useCallback(() => {
     if (hideTimerRef.current !== null) {
@@ -69,6 +80,34 @@ export function FullscreenStage() {
     setHudVisible(true);
     scheduleHudHide();
   }, [scheduleHudHide]);
+
+  // Hide HUD immediately when entering active control focus; wake HUD when focus is released
+  useEffect(() => {
+    const wasFocused = prevControlFocusedRef.current;
+    prevControlFocusedRef.current = isControlFocused;
+    if (isControlFocused) {
+      if (hideTimerRef.current !== null) {
+        clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      setHudVisible(false);
+    } else if (wasFocused && !isControlFocused) {
+      wakeHud();
+    }
+  }, [isControlFocused, wakeHud]);
+
+  // Fallback Escape handler when FullscreenStage is mounted without App shell
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const res = useAppStore.getState().handleEscapeKey();
+      if (res.handled) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const activeSpeakers = useMemo(() => {
     const names: string[] = [];
@@ -109,6 +148,19 @@ export function FullscreenStage() {
     }
   };
 
+  const handleRequestControl = async () => {
+    if (!share?.sharerPeerId) return;
+    try {
+      await ipcClient.ctrlRequest({
+        targetPeerId: share.sharerPeerId,
+        requestedScope: CONTROL_SCOPE_KM,
+      });
+      showToast("已发送远程控制申请，等待对方确认", "info");
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
   return (
     <div
       className="ll-fullscreen-root"
@@ -121,17 +173,21 @@ export function FullscreenStage() {
         }
       }}
     >
+      {/* Persistent red emergency banner at top when active */}
+      <EmergencyStillSharingBanner fullscreen />
+
       {/* Top 6px hotzone always wakes HUD even during active control focus */}
       <div
         className="ll-fullscreen-hotzone"
+        data-testid="fullscreen-top-hotzone"
         onMouseEnter={wakeHud}
         aria-hidden="true"
       />
 
-      {/* 16:9 contain video canvas */}
-      <WebCodecsCanvas
+      {/* 16:9 contain video canvas wrapped with controller focus overlay */}
+      <ControllerFocusOverlay
         shareEpoch={share?.shareEpoch ?? 0}
-        isControlFocused={isControlFocused}
+        inFullscreen
       />
 
       {/* Pointer-events-none active speaker pill */}
@@ -233,6 +289,17 @@ export function FullscreenStage() {
             </>
           )}
         </button>
+
+        {!isSharer && !isSelfController && (
+          <button
+            type="button"
+            className="ll-btn sm control-soft"
+            onClick={() => void handleRequestControl()}
+          >
+            <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>请求远程控制</span>
+          </button>
+        )}
 
         <button
           type="button"

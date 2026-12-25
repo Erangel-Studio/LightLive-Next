@@ -28,11 +28,15 @@ mod tests {
     use serde_json::{json, Value};
     use tokio_tungstenite::tungstenite::Message;
 
-    struct WranglerGuard(Child);
+    struct WranglerGuard {
+        child: Child,
+        persist_dir: PathBuf,
+    }
     impl Drop for WranglerGuard {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.persist_dir);
         }
     }
 
@@ -46,6 +50,10 @@ mod tests {
             .join("../../workers/signaling")
             .canonicalize()
             .expect("workers/signaling path");
+        let persist_dir = std::env::temp_dir().join(format!(
+            "ll-wrangler-smoke-{}-{port}",
+            std::process::id()
+        ));
 
         let child = Command::new("pnpm")
             .args([
@@ -58,6 +66,8 @@ mod tests {
                 &port.to_string(),
                 "--inspector-port",
                 &pick_free_port().to_string(),
+                "--persist-to",
+                persist_dir.to_str().expect("utf8 temp dir"),
             ])
             .current_dir(&worker_dir)
             .stdout(Stdio::null())
@@ -65,7 +75,7 @@ mod tests {
             .spawn()
             .expect("spawn wrangler dev");
 
-        let guard = WranglerGuard(child);
+        let guard = WranglerGuard { child, persist_dir };
         let http = reqwest::Client::new();
         let health_url = format!("http://127.0.0.1:{port}/v1/health");
         for _ in 0..80 {
@@ -518,6 +528,287 @@ mod tests {
         assert!(sess_a.chat.messages_meta().is_empty());
         assert_eq!(sess_a.local_voice.send_share_gain, 1.0);
         let _ = QualityPresetId::Office1080p30;
+
+        engine_a.shutdown_all().await;
+        engine_b.shutdown_all().await;
+        let _ = ws_a.close(None).await;
+        let _ = ws_b.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn w2_m_real_wire_remote_control_guard_and_multi_viewer_isolation_smoke() {
+        use ll_input::{execute_guard_action, execute_releases, MockInputInjector};
+        use ll_media::MultiViewerBitrateController;
+        use ll_proto::{
+            ControlCoordStatus, CtrlRealtimePacket, CtrlRealtimePayload, CtrlReliableMsg,
+            DisplayBounds, DisplayCoordSpace, MouseButton, SCOPE_GAMEPAD, SCOPE_KM,
+        };
+
+        let port = pick_free_port();
+        let _wrangler = spawn_wrangler(port).await;
+
+        let raw_key = generate_random_room_key();
+        let derived = derive_room_keys(&raw_key).expect("derive_room_keys");
+        let ws_url = format!("ws://127.0.0.1:{port}/v1/rooms/{}/ws", derived.room_id);
+
+        let (mut ws_a, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut ws_b, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        ws_send(&mut ws_a, "hello", hello_payload("HostA")).await;
+        let welcome_a = ws_recv_until_type(&mut ws_a, "welcome").await;
+        let peer_a = welcome_a.payload["selfPeerId"].as_str().unwrap().to_owned();
+
+        ws_send(&mut ws_b, "hello", hello_payload("HelperB")).await;
+        let welcome_b = ws_recv_until_type(&mut ws_b, "welcome").await;
+        let peer_b = welcome_b.payload["selfPeerId"].as_str().unwrap().to_owned();
+        let _ = ws_recv_until_type(&mut ws_a, "state_sync").await;
+
+        // 1. Real libwebrtc P2P + SCTP ctrl-reliable & ctrl-realtime through live DO
+        let auth_key = Arc::new(derived.room_auth_key);
+        let engine_a = MediaEngine::new(MediaEngineConfig {
+            auth: Some(RoomMediaAuth {
+                room_id: derived.room_id.clone(),
+                self_peer_id: peer_a.clone(),
+                room_auth_key: auth_key.clone(),
+            }),
+            ..Default::default()
+        });
+        let engine_b = MediaEngine::new(MediaEngineConfig {
+            auth: Some(RoomMediaAuth {
+                room_id: derived.room_id.clone(),
+                self_peer_id: peer_b.clone(),
+                room_auth_key: auth_key,
+            }),
+            ..Default::default()
+        });
+        let mut out_a = engine_a.take_outbound_signals().unwrap();
+        let mut out_b = engine_b.take_outbound_signals().unwrap();
+        let mut in_a = engine_a.take_inbound_events().unwrap();
+
+        engine_a
+            .connect_peer(&peer_b, is_polite_peer(&peer_a, &peer_b))
+            .await
+            .unwrap();
+        engine_b
+            .connect_peer(&peer_a, is_polite_peer(&peer_b, &peer_a))
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            if engine_a.is_data_channel_open(&peer_b, "ctrl-reliable").await
+                && engine_b.is_data_channel_open(&peer_a, "ctrl-reliable").await
+                && engine_a.is_data_channel_open(&peer_b, "ctrl-realtime").await
+                && engine_b.is_data_channel_open(&peer_a, "ctrl-realtime").await
+            {
+                break;
+            }
+            tokio::select! {
+                Some(sig) = out_a.recv() => { forward_signal(&mut ws_a, sig).await; }
+                Some(sig) = out_b.recv() => { forward_signal(&mut ws_b, sig).await; }
+                Some(Ok(Message::Text(txt))) = ws_a.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        apply_inbound_rtc_signal(&engine_a, &env).await;
+                    }
+                }
+                Some(Ok(Message::Text(txt))) = ws_b.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        apply_inbound_rtc_signal(&engine_b, &env).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(engine_b.is_data_channel_open(&peer_a, "ctrl-reliable").await);
+
+        // 2. L1 -> L3 direct upgrade via live DO + anti-escalation check
+        ws_send(
+            &mut ws_b,
+            "ctrl_req",
+            json!({ "targetPeerId": peer_a, "requestedScope": SCOPE_KM }),
+        )
+        .await;
+        let sync_req = ws_recv_until_type(&mut ws_a, "state_sync").await;
+        let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
+        let req_id = sync_req.payload["snapshot"]["control"]["pendingRequest"]["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Attempt privilege escalation (KM | GAMEPAD > KM) -> DO MUST reject!
+        ws_send(
+            &mut ws_a,
+            "ctrl_decide",
+            json!({
+                "requestId": req_id,
+                "decision": "approve",
+                "grantedScope": SCOPE_KM | SCOPE_GAMEPAD,
+                "sharePayload": {
+                    "presetId": "high_1440p60",
+                    "sourceKind": "display",
+                    "sourceDisplayId": "D1",
+                    "displayWidth": 2560,
+                    "displayHeight": 1440,
+                    "hasAudio": false
+                }
+            }),
+        )
+        .await;
+        let esc_err = ws_recv_until_type(&mut ws_a, "error").await;
+        assert_eq!(esc_err.payload["code"], "LL_E_CTRL_PRIVILEGE_ESCALATION");
+
+        // Approve cleanly with SCOPE_KM + full display sharePayload (L1 -> L3 atomic!)
+        ws_send(
+            &mut ws_a,
+            "ctrl_decide",
+            json!({
+                "requestId": req_id,
+                "decision": "approve",
+                "grantedScope": SCOPE_KM,
+                "sharePayload": {
+                    "presetId": "high_1440p60",
+                    "sourceKind": "display",
+                    "sourceDisplayId": "D1",
+                    "displayWidth": 2560,
+                    "displayHeight": 1440,
+                    "hasAudio": false
+                }
+            }),
+        )
+        .await;
+        let sync_l3 = ws_recv_until_type(&mut ws_a, "state_sync").await;
+        let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
+        let snap_l3: RoomCoordSnapshot =
+            serde_json::from_value(sync_l3.payload["snapshot"].clone()).unwrap();
+        assert_eq!(snap_l3.share.status, ShareCoordStatus::Active);
+        assert_eq!(snap_l3.control.status, ControlCoordStatus::Active);
+
+        // 3. Activate Host RemoteGuard + 34px pill + MockInputInjector and send real SCTP inputs!
+        let mut sess_a = RoomSession::new();
+        sess_a.begin_join("••••-••••".into(), "ll-img://localhost/n".into());
+        sess_a.on_welcome(peer_a.clone(), snap_l3.clone());
+        let display = DisplayBounds {
+            x: -2560,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            coord_space: DisplayCoordSpace::WinVirtualPx,
+        };
+        // 34px pill at top-center of negative-coord monitor
+        sess_a.guard.update_pill_rect(Some(DisplayBounds {
+            x: -1460,
+            y: 0,
+            width: 360,
+            height: 34,
+            coord_space: DisplayCoordSpace::WinVirtualPx,
+        }));
+        sess_a.guard.set_hotkey_registered(true);
+        let (ep, _) = sess_a
+            .guard
+            .activate(peer_b.clone(), SCOPE_KM, SCOPE_KM, Some(display), 10_000)
+            .unwrap();
+
+        // Helper B sends: (a) click inside pill (must be blocked!), (b) KeyW down, (c) ABS_MOVE + PING
+        engine_b
+            .send_ctrl_reliable(
+                &peer_a,
+                &CtrlReliableMsg::MouseBtn {
+                    control_epoch: ep,
+                    seq: 1,
+                    down: true,
+                    button: MouseButton::Left,
+                    x_norm: 0.5,
+                    y_norm: 10.0 / 1439.0,
+                },
+            )
+            .await
+            .unwrap();
+        engine_b
+            .send_ctrl_reliable(
+                &peer_a,
+                &CtrlReliableMsg::Key {
+                    control_epoch: ep,
+                    seq: 2,
+                    down: true,
+                    code: "KeyW".into(),
+                    repeat: false,
+                    smart_cross_os_map: false,
+                },
+            )
+            .await
+            .unwrap();
+        engine_b
+            .send_ctrl_realtime(
+                &peer_a,
+                &CtrlRealtimePacket {
+                    flags: 0,
+                    control_epoch: ep,
+                    seq: 1,
+                    payload: CtrlRealtimePayload::Ping { sent_ts_ms: 10_100 },
+                },
+            )
+            .await
+            .unwrap();
+
+        let injector = MockInputInjector::new(ll_proto::Platform::Windows);
+        let mut saw_key = false;
+        let mut saw_ping = false;
+        let ctrl_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while (!saw_key || !saw_ping) && tokio::time::Instant::now() < ctrl_deadline {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(400), in_a.recv()).await
+            {
+                match ev {
+                    InboundMediaEvent::CtrlReliable { peer_id, msg } => {
+                        if let Some(action) = sess_a.guard.handle_reliable(&peer_id, &msg, 10_150) {
+                            execute_guard_action(&injector, &action).unwrap();
+                            if matches!(action, ll_room::GuardAction::Key { .. }) {
+                                saw_key = true;
+                            }
+                        }
+                    }
+                    InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
+                        if let Some(action) =
+                            sess_a.guard.handle_realtime(&peer_id, &packet, 10_200)
+                        {
+                            if matches!(action, ll_room::GuardAction::Pong { .. }) {
+                                saw_ping = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_key, "KeyW down must arrive over SCTP ctrl-reliable");
+        assert!(saw_ping, "PING must arrive over SCTP ctrl-realtime");
+        // Pill click must have been 100% blocked (0 mouse buttons held!)
+        assert_eq!(injector.held_button_count(), 0);
+        assert!(injector.held_keys().iter().any(|k| k == "KeyW"));
+
+        // Global emergency hotkey releases KeyW (0 stuck keys) & raises persistent red banner!
+        let releases = sess_a.on_emergency_hotkey();
+        assert!(execute_releases(&injector, &releases).is_empty());
+        assert!(injector.held_keys().is_empty());
+        assert!(sess_a.local_control.emergency_still_sharing_banner);
+
+        // 4. Multi-viewer 8% packet loss isolation check
+        let mut bw = MultiViewerBitrateController::new(QualityPresetId::High1440p60);
+        bw.register_viewer("viewerA".into());
+        bw.register_viewer("viewerB".into());
+        bw.set_viewer_receiver_cap_kbps(&"viewerB".to_owned(), Some(2000));
+        let allocs = bw.evaluate(
+            20_000,
+            &[
+                ("viewerA".to_owned(), 0.1, 18),
+                ("viewerB".to_owned(), 8.5, 160),
+            ],
+        );
+        let a = allocs.iter().find(|x| x.peer_id == "viewerA").unwrap();
+        let b = allocs.iter().find(|x| x.peer_id == "viewerB").unwrap();
+        assert_eq!(a.target_bitrate_kbps, 10_000);
+        assert_eq!(a.quality_state, "stable");
+        assert!(b.target_bitrate_kbps <= 2000);
+        assert_eq!(b.quality_state, "degraded");
 
         engine_a.shutdown_all().await;
         engine_b.shutdown_all().await;

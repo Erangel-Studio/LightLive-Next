@@ -14,24 +14,29 @@ import {
   MicOff,
   Monitor,
   MonitorOff,
+  MousePointer2,
   PanelRightClose,
   PanelRightOpen,
   SlidersHorizontal,
   Volume2,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { ChatPanel } from "../components/ChatPanel";
 import { PeerCard } from "../components/PeerCard";
 import { ShareSwapBanner } from "../components/ShareSwapBanner";
+import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
+import { EmergencyStillSharingBanner } from "../features/remote/EmergencyStillSharingBanner";
+import { HostControlBanner } from "../features/remote/HostControlBanner";
 import { ipcClient } from "../ipc/client";
 import {
+  CONTROL_SCOPE_KM,
   ERROR_MESSAGES_ZH,
   extractErrorMessage,
   getPresetSpec,
   QUALITY_PRESETS,
   type QualityPresetId,
 } from "../ipc/types";
-import { WebCodecsCanvas } from "../renderer/WebCodecsCanvas";
 import { useAppStore } from "../store/useAppStore";
 
 export function RoomWorkbench() {
@@ -57,22 +62,37 @@ export function RoomWorkbench() {
 
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  useEffect(() => {
-    if (!revealedKey || !revealedKeyExpiresAtMs) return;
-    setNowMs(Date.now());
-    const t = setInterval(() => setNowMs(Date.now()), 500);
-    return () => clearInterval(t);
-  }, [revealedKey, revealedKeyExpiresAtMs]);
-
   const coord = snapshot.coord;
   const peers = coord?.peers ?? [];
   const share = coord?.share;
+  const control = coord?.control;
   const isSharing = share?.status === "active";
   const isSharer = isSharing && share?.sharerPeerId === snapshot.selfPeerId;
   const isSolo = peers.length <= 1;
   const isReconnecting = snapshot.phase === "reconnecting";
-  const isControlActive = coord?.control.status === "active" || coord?.control.status === "paused";
-  const isControlFocused = snapshot.localControl.viewMode === "l3b_active";
+  const isControlActive = control?.status === "active" || control?.status === "paused";
+  const isSelfController =
+    isControlActive && control?.controllerPeerId === snapshot.selfPeerId;
+  const pendingCtrlReq = control?.pendingRequest ?? null;
+  const isRequestingSharer = Boolean(
+    pendingCtrlReq &&
+      snapshot.selfPeerId &&
+      pendingCtrlReq.requesterPeerId === snapshot.selfPeerId &&
+      share?.sharerPeerId &&
+      pendingCtrlReq.targetPeerId === share.sharerPeerId,
+  );
+
+  useEffect(() => {
+    if ((!revealedKey || !revealedKeyExpiresAtMs) && !isRequestingSharer) return;
+    setNowMs(Date.now());
+    const t = setInterval(() => setNowMs(Date.now()), 250);
+    return () => clearInterval(t);
+  }, [revealedKey, revealedKeyExpiresAtMs, isRequestingSharer]);
+
+  const requestRemainingSec =
+    isRequestingSharer && pendingCtrlReq
+      ? Math.max(0, Math.ceil((pendingCtrlReq.expiresAtMs - nowMs) / 1000))
+      : 0;
 
   const sharerName = useMemo(() => {
     if (!share?.sharerPeerId) return "";
@@ -158,6 +178,29 @@ export function RoomWorkbench() {
     try {
       await ipcClient.shareSetViewerPreset(presetId);
       showToast(`已调整观看清晰度为 ${getPresetSpec(presetId).shortLabel}`, "success");
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
+  const handleRequestSharerControl = async () => {
+    if (!share?.sharerPeerId) return;
+    try {
+      await ipcClient.ctrlRequest({
+        targetPeerId: share.sharerPeerId,
+        requestedScope: CONTROL_SCOPE_KM,
+      });
+      showToast(`已向 ${sharerName} 发送远程控制申请`, "info");
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
+  const handleCancelControlRequest = async () => {
+    if (!pendingCtrlReq) return;
+    try {
+      await ipcClient.ctrlCancel(pendingCtrlReq.requestId);
+      showToast("已取消远程控制申请", "info");
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
     }
@@ -289,6 +332,12 @@ export function RoomWorkbench() {
         </div>
       )}
 
+      {/* Emergency Still-Sharing Anti-Fool Banner (never auto-hides) */}
+      <EmergencyStillSharingBanner />
+
+      {/* Host-side Active / Paused Remote Control Banner */}
+      <HostControlBanner />
+
       {/* Share Swap Approval Banner */}
       <ShareSwapBanner />
 
@@ -360,21 +409,56 @@ export function RoomWorkbench() {
 
                 <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                   {isSharer ? (
-                    <button
-                      type="button"
-                      className="ll-btn sm"
-                      onClick={() => openModal("source_picker", { sourcePickerMode: "switch" })}
-                    >
-                      切换画面
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="ll-btn sm"
+                        onClick={() => openModal("source_picker", { sourcePickerMode: "switch" })}
+                      >
+                        切换画面
+                      </button>
+                      <button
+                        type="button"
+                        className="ll-btn sm control"
+                        disabled={peers.length <= 1 || isControlActive}
+                        onClick={() => openModal("host_grant")}
+                      >
+                        <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                        <span>授权控制</span>
+                      </button>
+                    </>
                   ) : (
-                    <button
-                      type="button"
-                      className="ll-btn sm"
-                      onClick={() => void handleRequestSwapShare()}
-                    >
-                      换我共享屏幕
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="ll-btn sm"
+                        onClick={() => void handleRequestSwapShare()}
+                      >
+                        换我共享屏幕
+                      </button>
+                      {!isSelfController &&
+                        (isRequestingSharer ? (
+                          <button
+                            type="button"
+                            className="ll-btn sm warn-soft"
+                            onClick={() => void handleCancelControlRequest()}
+                          >
+                            <X size={13} strokeWidth={1.75} aria-hidden="true" />
+                            <span className="tabular-nums">
+                              取消请求 ({requestRemainingSec}s)
+                            </span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ll-btn sm control-soft"
+                            onClick={() => void handleRequestSharerControl()}
+                          >
+                            <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                            <span>请求远程控制</span>
+                          </button>
+                        ))}
+                    </>
                   )}
                   <button
                     type="button"
@@ -407,10 +491,7 @@ export function RoomWorkbench() {
                   </div>
                 ) : (
                   <>
-                    <WebCodecsCanvas
-                      shareEpoch={share?.shareEpoch ?? 0}
-                      isControlFocused={isControlFocused}
-                    />
+                    <ControllerFocusOverlay shareEpoch={share?.shareEpoch ?? 0} />
                     {isSharer && snapshot.localShare.hideLocalMirror && localPreviewExpanded && (
                       <button
                         type="button"

@@ -19,6 +19,7 @@ hex = "0.4"
 ll-audio = { path = "../../../crates/ll-audio" }
 ll-capture = { path = "../../../crates/ll-capture" }
 ll-crypto = { path = "../../../crates/ll-crypto" }
+ll-input = { path = "../../../crates/ll-input" }
 ll-media = { path = "../../../crates/ll-media" }
 ll-proto = { path = "../../../crates/ll-proto" }
 ll-room = { path = "../../../crates/ll-room" }

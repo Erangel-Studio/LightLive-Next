@@ -2146,6 +2146,7 @@ dependencies = [
  "ll-audio",
  "ll-capture",
  "ll-crypto",
+ "ll-input",
  "ll-media",
  "ll-proto",
  "ll-room",
@@ -2222,6 +2223,14 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "zeroize",
+]
+
+[[package]]
+name = "ll-input"
+version = "0.1.0"
+dependencies = [
+ "ll-proto",
+ "ll-room",
 ]
 
 [[package]]

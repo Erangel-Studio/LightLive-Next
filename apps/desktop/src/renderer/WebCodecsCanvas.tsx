@@ -8,6 +8,7 @@ import {
 export interface WebCodecsCanvasProps {
   shareEpoch: number;
   isControlFocused?: boolean;
+  onDecoderStall?: (stalledMs: number) => void;
   className?: string;
 }
 
@@ -18,6 +19,7 @@ const PLI_THROTTLE_MS = 400;
 export function WebCodecsCanvas({
   shareEpoch,
   isControlFocused = false,
+  onDecoderStall,
   className = "ll-video-canvas",
 }: WebCodecsCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -28,6 +30,9 @@ export function WebCodecsCanvas({
 
   const isControlFocusedRef = useRef(isControlFocused);
   isControlFocusedRef.current = isControlFocused;
+
+  const onDecoderStallRef = useRef(onDecoderStall);
+  onDecoderStallRef.current = onDecoderStall;
 
   useEffect(() => {
     const decoderRef: {
@@ -229,6 +234,7 @@ export function WebCodecsCanvas({
       const stalledMs = Date.now() - decoderRef.lastDecodedFrameAtMs;
       if (stalledMs >= DECODER_STALL_THRESHOLD_MS && !decoderRef.stallReported) {
         decoderRef.stallReported = true;
+        onDecoderStallRef.current?.(stalledMs);
         void ipcClient.ctrlReportDecoderStall(stalledMs);
       }
     }, 250);

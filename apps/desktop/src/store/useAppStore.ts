@@ -19,7 +19,8 @@ export type ActiveModalKind =
   | "details"
   | "settings"
   | "exit"
-  | "source_picker";
+  | "source_picker"
+  | "host_grant";
 
 export type SettingsTabKind = "appearance" | "help" | "permissions" | "update";
 export type SourcePickerMode = "start" | "switch" | "swap_commit";
@@ -83,6 +84,7 @@ export interface AppStoreState {
   selectedPreset: QualityPresetId;
   unreadChatCount: number;
   localPreviewExpanded: boolean;
+  decoderStallNotice: boolean;
 
   // Lobby memory-only draft & error
   lobbyDraftKey: string;
@@ -124,6 +126,7 @@ export interface AppStoreState {
   setSharePresetMenuOpen: (open: boolean) => void;
   setSelectedPreset: (preset: QualityPresetId) => void;
   setLocalPreviewExpanded: (expanded: boolean) => void;
+  setDecoderStallNotice: (visible: boolean) => void;
   clearUnreadChat: () => void;
 
   setLobbyDraftKey: (key: string) => void;
@@ -176,6 +179,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   selectedPreset: "office_1080p30",
   unreadChatCount: 0,
   localPreviewExpanded: false,
+  decoderStallNotice: false,
 
   lobbyDraftKey: "",
   lobbyError: null,
@@ -211,16 +215,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       next.coord.share.sharerPeerId === next.selfPeerId &&
       !next.coord.share.pendingSwap.approved;
 
-    // Exit fullscreen automatically if share ends or sharer receives swap approval request
+    const incomingControlApproval =
+      next.localControl.viewMode === "incoming_approval" ||
+      (next.coord?.control.pendingRequest !== null &&
+        next.coord?.control.pendingRequest !== undefined &&
+        next.coord.control.pendingRequest.targetPeerId === next.selfPeerId);
+
+    // Exit fullscreen automatically if share ends, swap approval arrives, or remote approval arrives
     let nextFullscreen = prev.isFullscreen;
     let nextFullscreenChat = prev.fullscreenChatOpen;
     let nextFullscreenStats = prev.fullscreenStatsOpen;
-    if (prev.isFullscreen && (shareEnded || swappedToSharer)) {
+    if (prev.isFullscreen && (shareEnded || swappedToSharer || incomingControlApproval)) {
       nextFullscreen = false;
       nextFullscreenChat = false;
       nextFullscreenStats = false;
       void ipcClient.windowSetFullscreen(false);
     }
+
+    const controlEnded =
+      next.coord?.control.status !== "active" && next.coord?.control.status !== "paused";
+    const enteredFocus = next.localControl.viewMode === "l3b_active";
 
     // Track unread chat messages when chat is hidden
     const prevCount = prev.snapshot.chat.messages.length;
@@ -241,6 +255,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       fullscreenChatOpen: nextFullscreenChat,
       fullscreenStatsOpen: nextFullscreenStats,
       localPreviewExpanded: shareEnded ? false : prev.localPreviewExpanded,
+      decoderStallNotice:
+        controlEnded || enteredFocus || next.phase === "lobby"
+          ? false
+          : prev.decoderStallNotice,
       unreadChatCount: nextUnread,
     });
   },
@@ -314,6 +332,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setSharePresetMenuOpen: (open) => set({ sharePresetMenuOpen: open }),
   setSelectedPreset: (preset) => set({ selectedPreset: preset }),
   setLocalPreviewExpanded: (expanded) => set({ localPreviewExpanded: expanded }),
+  setDecoderStallNotice: (visible) => set({ decoderStallNotice: visible }),
   clearUnreadChat: () => set({ unreadChatCount: 0 }),
 
   setLobbyDraftKey: (key) => set({ lobbyDraftKey: key }),
@@ -441,6 +460,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       selectedPreset: "office_1080p30",
       unreadChatCount: 0,
       localPreviewExpanded: false,
+      decoderStallNotice: false,
       lobbyDraftKey: "",
       lobbyError: null,
       revealedKey: null,

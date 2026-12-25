@@ -9,6 +9,7 @@
 
 pub mod commands;
 pub mod protocols;
+pub mod remote_pill;
 pub mod settings;
 pub mod wiring;
 
@@ -152,10 +153,23 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            let app = window.app_handle();
+            if window.label() == remote_pill::MINI_PILL_LABEL {
+                if let (Some(wv), Some(runtime)) = (
+                    app.get_webview_window(remote_pill::MINI_PILL_LABEL),
+                    app.try_state::<Arc<AppRuntime>>(),
+                ) {
+                    remote_pill::handle_mini_pill_window_event(&wv, event, |bounds| {
+                        if let Ok(mut sess) = runtime.session.write() {
+                            sess.guard.update_pill_rect(bounds);
+                        }
+                    });
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
-            let app = window.app_handle();
             match event {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if let (Some(wv), Some(runtime)) = (
@@ -221,6 +235,7 @@ pub fn run() {
             commands::ctrl_decide,
             commands::ctrl_grant_direct,
             commands::ctrl_set_focus,
+            commands::ctrl_send_input,
             commands::ctrl_pause,
             commands::ctrl_resume,
             commands::ctrl_revoke_only,

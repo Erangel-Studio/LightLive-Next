@@ -16,12 +16,14 @@ use ll_proto::ports::{
 };
 use ll_proto::{
     AppUiSnapshot, AudioPipelinePort, CtrlRealtimePacket, CtrlReliableMsg, DiagTimelineEntry,
-    DiagnosticReport, DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, LocalSettings,
-    MediaEnginePort, MediaStatsSummary, MicPermState, PeerId, Platform, QualityPresetId,
-    RoomPhase, ShareCoordStatus, ShareSourceKind, UpdateManifest, UpdaterPort, VideoCapturePort,
+    DiagnosticReport, DisplayBounds, DisplayCoordSpace, ErrorCode, InputInjectorPort, LlError,
+    LocalSettings, MediaEnginePort, MediaStatsSummary, MicPermState, PeerId, Platform,
+    QualityPresetId, RoomPhase, ShareCoordStatus, ShareSourceKind, UpdateManifest, UpdaterPort,
+    VideoCapturePort,
 };
 use ll_audio::AudioPipeline;
 use ll_capture::CaptureManager;
+use ll_input::{create_native_injector, MockInputInjector};
 use ll_media::{MediaEngine, MediaEngineConfig};
 use ll_room::{export_sanitized_json, RoomSession, SensitiveSecrets};
 use ll_updater::{R2Updater, R2UpdaterConfig};
@@ -359,7 +361,9 @@ pub struct AppRuntime {
     pub audio: Arc<dyn AudioPipelinePort>,
     pub capture: Arc<dyn VideoCapturePort>,
     pub media: Arc<dyn MediaEnginePort>,
+    pub input: Arc<dyn InputInjectorPort>,
     pub updater: Arc<dyn UpdaterPort>,
+    pub ctrl_input_seq: AtomicU32,
     pub r2_updater: Option<Arc<R2Updater>>,
     pub wake_lock: Arc<WakeLockGuard>,
     pub timeline: RwLock<Vec<DiagTimelineEntry>>,
@@ -393,25 +397,28 @@ impl AppRuntime {
         );
         let updater_port: Arc<dyn UpdaterPort> = r2.clone();
 
-        let (audio, capture, media): (
-            Arc<dyn AudioPipelinePort>,
-            Arc<dyn VideoCapturePort>,
-            Arc<dyn MediaEnginePort>,
-        ) = if enable_os_hooks {
-            (
-                Arc::new(AudioPipeline::new_native()),
-                Arc::new(CaptureManager::new_native()),
-                Arc::new(MediaEngine::new(MediaEngineConfig::default())),
-            )
+        let audio: Arc<dyn AudioPipelinePort> = if enable_os_hooks {
+            Arc::new(AudioPipeline::new_native())
         } else {
-            (
-                Arc::new(MockAudioPipeline::default()),
-                Arc::new(MockVideoCapture::default()),
-                Arc::new(MockMediaEngine::default()),
-            )
+            Arc::new(MockAudioPipeline::default())
+        };
+        let capture: Arc<dyn VideoCapturePort> = if enable_os_hooks {
+            Arc::new(CaptureManager::new_native())
+        } else {
+            Arc::new(MockVideoCapture::default())
+        };
+        let media: Arc<dyn MediaEnginePort> = if enable_os_hooks {
+            Arc::new(MediaEngine::new(MediaEngineConfig::default()))
+        } else {
+            Arc::new(MockMediaEngine::default())
+        };
+        let input: Arc<dyn InputInjectorPort> = if enable_os_hooks {
+            create_native_injector().into()
+        } else {
+            Arc::new(MockInputInjector::new(Self::current_platform()))
         };
 
-        Self::with_ports(
+        let mut rt = Self::with_ports(
             env!("CARGO_PKG_VERSION").to_owned(),
             settings_path,
             settings,
@@ -421,7 +428,9 @@ impl AppRuntime {
             updater_port,
             Some(r2),
             enable_os_hooks,
-        )
+        );
+        rt.input = input;
+        rt
     }
 
     /// Dependency injection constructor used by tests and `Wave 1-Merge` (`W1-M1`).
@@ -448,7 +457,9 @@ impl AppRuntime {
             audio,
             capture,
             media,
+            input: Arc::new(MockInputInjector::new(Self::current_platform())),
             updater,
+            ctrl_input_seq: AtomicU32::new(1),
             r2_updater,
             wake_lock: Arc::new(WakeLockGuard::new(enable_os_hooks)),
             timeline: RwLock::new(Vec::new()),

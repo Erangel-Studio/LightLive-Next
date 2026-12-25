@@ -1,6 +1,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  CONTROL_SCOPE_KM,
+  CONTROL_SCOPE_NONE,
   DEFAULT_LOCAL_SETTINGS,
   ERROR_MESSAGES_ZH,
   INITIAL_UI_SNAPSHOT,
@@ -9,6 +11,8 @@ import {
   type AudioLevelsPayload,
   type BootstrapPayload,
   type CaptureSourceInfo,
+  type ControlDecision,
+  type CtrlInputEvent,
   type ErrorCode,
   type LlError,
   type LocalSettings,
@@ -71,6 +75,8 @@ class MockDesktopBackend {
   private statsListeners = new Set<MediaStatsListener>();
   private videoListeners = new Set<VideoPacketListener>();
   private joinTimer: ReturnType<typeof setTimeout> | null = null;
+  private blockedRequesters = new Set<string>();
+  private inputLog: CtrlInputEvent[] = [];
 
   private emitSnapshot() {
     const copy = structuredClone(this.snapshot);
@@ -471,15 +477,237 @@ class MockDesktopBackend {
     this.emitSnapshot();
   }
 
-  async setFocus(focused: boolean, relativeMouse: boolean): Promise<void> {
+  async setFocus(
+    focused: boolean,
+    relativeMouse: boolean,
+    smartCrossOsMap?: boolean,
+  ): Promise<AppUiSnapshot> {
     if (this.snapshot.localControl.viewMode === "l3b_active" && !focused) {
       this.snapshot.localControl.viewMode = "l3a_standby";
       this.snapshot.localControl.relativeMouseLocked = false;
+      if (typeof smartCrossOsMap === "boolean") {
+        this.snapshot.localControl.smartCrossOsMap = smartCrossOsMap;
+      }
       this.emitSnapshot();
-    } else if (this.snapshot.localControl.viewMode === "l3a_standby" && focused) {
+    } else if (
+      (this.snapshot.localControl.viewMode === "l3a_standby" ||
+        this.snapshot.localControl.viewMode === "l3b_active") &&
+      focused
+    ) {
       this.snapshot.localControl.viewMode = "l3b_active";
       this.snapshot.localControl.relativeMouseLocked = relativeMouse;
+      if (relativeMouse) {
+        this.snapshot.localControl.smartCrossOsMap = false;
+      } else if (typeof smartCrossOsMap === "boolean") {
+        this.snapshot.localControl.smartCrossOsMap = smartCrossOsMap;
+      }
       this.emitSnapshot();
+    }
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlRequest(params: {
+    targetPeerId: string;
+    requestedScope: number;
+  }): Promise<AppUiSnapshot> {
+    const coord = this.snapshot.coord;
+    const selfId = this.snapshot.selfPeerId;
+    if (!coord || !selfId) throw makeError("LL_E_INVALID_STATE");
+    if (
+      coord.share.status === "active" &&
+      coord.share.sharerPeerId !== params.targetPeerId
+    ) {
+      throw makeError("LL_E_CTRL_CONFLICT_SHARER");
+    }
+    coord.stateEpoch += 1;
+    coord.control.status = "pending";
+    coord.control.pendingRequest = {
+      requestId: `req-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      requesterPeerId: selfId,
+      targetPeerId: params.targetPeerId,
+      requestedScope: params.requestedScope,
+      expiresAtMs: Date.now() + 30_000,
+    };
+    this.snapshot.localControl.viewMode = "requesting";
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlCancel(requestId: string): Promise<AppUiSnapshot> {
+    const coord = this.snapshot.coord;
+    if (coord && coord.control.pendingRequest?.requestId === requestId) {
+      coord.stateEpoch += 1;
+      coord.control.status = "none";
+      coord.control.pendingRequest = null;
+      this.snapshot.localControl.viewMode = "none";
+      this.emitSnapshot();
+    }
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlDecide(params: {
+    requestId: string;
+    decision: ControlDecision;
+    grantedScope: number;
+    displayId?: string | null;
+    blockFuture?: boolean;
+  }): Promise<AppUiSnapshot> {
+    const coord = this.snapshot.coord;
+    const selfId = this.snapshot.selfPeerId;
+    if (!coord || !selfId) throw makeError("LL_E_INVALID_STATE");
+    const pending = coord.control.pendingRequest;
+    if (!pending || pending.requestId !== params.requestId) {
+      throw makeError("LL_E_INVALID_STATE");
+    }
+
+    if (params.decision === "reject") {
+      if (params.blockFuture) {
+        this.blockedRequesters.add(pending.requesterPeerId);
+      }
+      coord.control.status = "none";
+      coord.control.pendingRequest = null;
+      this.snapshot.localControl.viewMode = "none";
+    } else if (params.decision === "downgrade_share_only") {
+      coord.control.status = "none";
+      coord.control.pendingRequest = null;
+      this.snapshot.localControl.viewMode = "none";
+      if (coord.share.status === "idle") {
+        await this.startShare({
+          presetId: this.settings.audio.defaultSharePreset,
+          sourceKind: "display",
+          sourceId: params.displayId ?? "display-1",
+          withAudio: true,
+        });
+      }
+    } else if (params.decision === "approve") {
+      if (
+        (params.grantedScope & ~pending.requestedScope) !== 0 ||
+        params.grantedScope === CONTROL_SCOPE_NONE
+      ) {
+        throw makeError("LL_E_CTRL_PRIVILEGE_ESCALATION");
+      }
+      if ((params.grantedScope & CONTROL_SCOPE_KM) !== 0 && !params.displayId) {
+        throw makeError("LL_E_CTRL_WINDOW_ONLY_DENY");
+      }
+      if (coord.share.status === "idle") {
+        await this.startShare({
+          presetId: this.settings.audio.defaultSharePreset,
+          sourceKind: "display",
+          sourceId: params.displayId ?? "display-1",
+          withAudio: true,
+        });
+      }
+      coord.control.status = "active";
+      coord.control.controlEpoch += 1;
+      coord.control.hostPeerId = selfId;
+      coord.control.controllerPeerId = pending.requesterPeerId;
+      coord.control.grantedScope = params.grantedScope;
+      coord.control.pendingRequest = null;
+      this.snapshot.canRevealKey = false;
+      this.snapshot.localControl.viewMode = "host_active";
+    }
+    coord.stateEpoch += 1;
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlGrantDirect(params: {
+    controllerPeerId: string;
+    grantedScope: number;
+    displayId?: string | null;
+  }): Promise<AppUiSnapshot> {
+    if ((params.grantedScope & CONTROL_SCOPE_KM) !== 0 && !params.displayId) {
+      throw makeError("LL_E_CTRL_WINDOW_ONLY_DENY");
+    }
+    const coord = this.snapshot.coord;
+    const selfId = this.snapshot.selfPeerId;
+    if (!coord || !selfId) throw makeError("LL_E_INVALID_STATE");
+    coord.stateEpoch += 1;
+    coord.control.status = "active";
+    coord.control.controlEpoch += 1;
+    coord.control.hostPeerId = selfId;
+    coord.control.controllerPeerId = params.controllerPeerId;
+    coord.control.grantedScope = params.grantedScope;
+    coord.control.pendingRequest = null;
+    this.snapshot.canRevealKey = false;
+    this.snapshot.localControl.viewMode = "host_active";
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlPause(): Promise<AppUiSnapshot> {
+    const coord = this.snapshot.coord;
+    if (!coord) throw makeError("LL_E_INVALID_STATE");
+    if (coord.control.hostPeerId !== this.snapshot.selfPeerId) {
+      throw makeError("LL_E_CTRL_HOST_ONLY");
+    }
+    coord.stateEpoch += 1;
+    coord.control.controlEpoch += 1;
+    coord.control.status = "paused";
+    this.snapshot.localControl.viewMode = "host_paused";
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlResume(): Promise<AppUiSnapshot> {
+    const coord = this.snapshot.coord;
+    if (!coord) throw makeError("LL_E_INVALID_STATE");
+    if (coord.control.hostPeerId !== this.snapshot.selfPeerId) {
+      throw makeError("LL_E_CTRL_HOST_ONLY");
+    }
+    coord.stateEpoch += 1;
+    coord.control.controlEpoch += 1;
+    coord.control.status = "active";
+    this.snapshot.localControl.viewMode = "host_active";
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlRevokeOnly(): Promise<AppUiSnapshot> {
+    const coord = this.snapshot.coord;
+    if (coord) {
+      coord.stateEpoch += 1;
+      coord.control = {
+        status: "none",
+        controlEpoch: coord.control.controlEpoch + 1,
+        hostPeerId: null,
+        controllerPeerId: null,
+        grantedScope: CONTROL_SCOPE_NONE,
+        gamepadSlots: [],
+        pendingRequest: null,
+      };
+    }
+    this.snapshot.localControl.viewMode = "none";
+    this.snapshot.localControl.relativeMouseLocked = false;
+    this.snapshot.localControl.miniPillVisible = false;
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlStopAll(): Promise<AppUiSnapshot> {
+    await this.ctrlRevokeOnly();
+    await this.stopShare();
+    this.snapshot.localControl.emergencyStillSharingBanner = false;
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async ctrlDismissEmergencyBanner(): Promise<AppUiSnapshot> {
+    this.snapshot.localControl.emergencyStillSharingBanner = false;
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async setViewerPreset(maxPresetId: QualityPresetId): Promise<AppUiSnapshot> {
+    this.snapshot.localShare.viewerMaxPreset = maxPresetId;
+    this.emitSnapshot();
+    return structuredClone(this.snapshot);
+  }
+
+  async sendCtrlInput(event: CtrlInputEvent): Promise<void> {
+    this.inputLog.push(event);
+    if (this.inputLog.length > 200) {
+      this.inputLog.shift();
     }
   }
 
@@ -697,7 +925,10 @@ export const ipcClient = {
   },
 
   async shareSetViewerPreset(maxPresetId: QualityPresetId): Promise<void> {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      await mockBackend.setViewerPreset(maxPresetId);
+      return;
+    }
     await invoke("share_set_viewer_preset", { maxPresetId });
   },
 
@@ -721,24 +952,94 @@ export const ipcClient = {
     await invoke("video_request_keyframe", { shareEpoch });
   },
 
-  // --- Control & Stall Hook ---
+  // --- Safe Remote Control ---
+  async ctrlRequest(params: {
+    targetPeerId: string;
+    requestedScope: number;
+  }): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlRequest(params);
+    return invoke<AppUiSnapshot>("ctrl_request", params);
+  },
+
+  async ctrlCancel(requestId: string): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlCancel(requestId);
+    return invoke<AppUiSnapshot>("ctrl_cancel", { requestId });
+  },
+
+  async ctrlDecide(params: {
+    requestId: string;
+    decision: ControlDecision;
+    grantedScope: number;
+    displayId?: string | null;
+    blockFuture?: boolean;
+  }): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlDecide(params);
+    return invoke<AppUiSnapshot>("ctrl_decide", params);
+  },
+
+  async ctrlGrantDirect(params: {
+    controllerPeerId: string;
+    grantedScope: number;
+    displayId?: string | null;
+  }): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlGrantDirect(params);
+    return invoke<AppUiSnapshot>("ctrl_grant_direct", params);
+  },
+
   async ctrlSetFocus(params: {
     focused: boolean;
     relativeMouse: boolean;
     smartCrossOsMap?: boolean;
-  }): Promise<void> {
-    if (!isTauriRuntime()) return mockBackend.setFocus(params.focused, params.relativeMouse);
-    await invoke("ctrl_set_focus", params);
+  }): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) {
+      return mockBackend.setFocus(
+        params.focused,
+        params.relativeMouse,
+        params.smartCrossOsMap,
+      );
+    }
+    return invoke<AppUiSnapshot>("ctrl_set_focus", params);
   },
 
-  async ctrlReportDecoderStall(stalledMs: number): Promise<void> {
+  async ctrlPause(): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlPause();
+    return invoke<AppUiSnapshot>("ctrl_pause");
+  },
+
+  async ctrlResume(): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlResume();
+    return invoke<AppUiSnapshot>("ctrl_resume");
+  },
+
+  async ctrlRevokeOnly(): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlRevokeOnly();
+    return invoke<AppUiSnapshot>("ctrl_revoke_only");
+  },
+
+  async ctrlStopAll(): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlStopAll();
+    return invoke<AppUiSnapshot>("ctrl_stop_all");
+  },
+
+  async ctrlReportDecoderStall(stalledMs: number): Promise<AppUiSnapshot | void> {
     if (!isTauriRuntime()) return mockBackend.setFocus(false, false);
-    await invoke("ctrl_report_decoder_stall", { stalledMs });
+    return invoke<AppUiSnapshot>("ctrl_report_decoder_stall", { stalledMs });
   },
 
-  async ctrlDismissEmergencyBanner(): Promise<void> {
-    if (!isTauriRuntime()) return;
-    await invoke("ctrl_dismiss_emergency_banner");
+  async ctrlDismissEmergencyBanner(): Promise<AppUiSnapshot | void> {
+    if (!isTauriRuntime()) return mockBackend.ctrlDismissEmergencyBanner();
+    return invoke<AppUiSnapshot>("ctrl_dismiss_emergency_banner");
+  },
+
+  async ctrlSendInput(event: CtrlInputEvent): Promise<void> {
+    if (!isTauriRuntime()) {
+      return mockBackend.sendCtrlInput(event);
+    }
+    try {
+      await invoke("ctrl_send_input", { event });
+    } catch {
+      // Gracefully tolerate if native input channel is handled separately
+    }
   },
 
   // --- Diagnostics, Permissions & Updater ---

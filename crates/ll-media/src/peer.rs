@@ -5,6 +5,7 @@
 //! - 1 Hz `MediaStatsSummary` extraction
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
+use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
 use crate::chat_dc::{ChatDcSession, ChatInboundAction, CompletedChatImage};
+use crate::latency::{inject_playout_delay_ext, verify_zero_playout_delay};
 use crate::video::{
     effective_viewer_preset, extract_sdp_dtls_fingerprint, map_degradation_preference,
 };
@@ -155,6 +158,9 @@ pub struct PeerSessionParams {
     pub polite: bool,
     pub media_epoch: MediaEpoch,
     pub chat_session: Arc<Mutex<ChatDcSession>>,
+    pub bitrate_controller: Arc<Mutex<MultiViewerBitrateController>>,
+    pub share_epoch: Arc<AtomicU32>,
+    pub source_resolution: Arc<Mutex<Option<VideoResolution>>>,
     pub outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     pub inbound_event_tx: mpsc::UnboundedSender<InboundMediaEvent>,
 }
@@ -169,8 +175,9 @@ pub struct PeerSession {
     dc_ctrl_reliable: DataChannel,
     dc_ctrl_realtime: DataChannel,
     dc_file: DataChannel,
-    video_sender: Option<RtpSender>,
-    viewer_max_preset: Option<QualityPresetId>,
+    video_sender: Arc<Mutex<Option<RtpSender>>>,
+    viewer_max_preset: Arc<Mutex<Option<QualityPresetId>>>,
+    last_allocation: Arc<Mutex<Option<ViewerBitrateAllocation>>>,
     remote_description_set: bool,
     making_offer: bool,
     pending_remote_ice: Vec<IceCandidatePayload>,
@@ -187,6 +194,9 @@ impl PeerSession {
             polite,
             media_epoch,
             chat_session,
+            bitrate_controller,
+            share_epoch,
+            source_resolution,
             outbound_signal_tx,
             inbound_event_tx,
         } = params;
@@ -254,8 +264,23 @@ impl PeerSession {
             .create_data_channel(DC_LABEL_FILE, negotiated_dc_init(DC_ID_FILE, true, None))
             .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("create dc file: {e}")))?;
 
+        let video_sender: Arc<Mutex<Option<RtpSender>>> = Arc::new(Mutex::new(None));
+        let viewer_max_preset: Arc<Mutex<Option<QualityPresetId>>> = Arc::new(Mutex::new(None));
+        let last_allocation: Arc<Mutex<Option<ViewerBitrateAllocation>>> =
+            Arc::new(Mutex::new(None));
+
         Self::wire_chat_dc(&dc_chat, &peer_id, chat_session, inbound_event_tx.clone());
-        Self::wire_ctrl_reliable_dc(&dc_ctrl_reliable, &peer_id, inbound_event_tx.clone());
+        Self::wire_ctrl_reliable_dc(
+            &dc_ctrl_reliable,
+            &peer_id,
+            bitrate_controller,
+            share_epoch,
+            source_resolution,
+            Arc::clone(&video_sender),
+            Arc::clone(&viewer_max_preset),
+            Arc::clone(&last_allocation),
+            inbound_event_tx.clone(),
+        );
         Self::wire_ctrl_realtime_dc(&dc_ctrl_realtime, &peer_id, inbound_event_tx.clone());
         Self::wire_file_dc(&dc_file, &peer_id, inbound_event_tx);
 
@@ -268,8 +293,9 @@ impl PeerSession {
             dc_ctrl_reliable,
             dc_ctrl_realtime,
             dc_file,
-            video_sender: None,
-            viewer_max_preset: None,
+            video_sender,
+            viewer_max_preset,
+            last_allocation,
             remote_description_set: false,
             making_offer: false,
             pending_remote_ice: Vec::new(),
@@ -350,9 +376,16 @@ impl PeerSession {
         })));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wire_ctrl_reliable_dc(
         dc: &DataChannel,
         peer_id: &str,
+        bitrate_controller: Arc<Mutex<MultiViewerBitrateController>>,
+        share_epoch: Arc<AtomicU32>,
+        source_resolution: Arc<Mutex<Option<VideoResolution>>>,
+        video_sender: Arc<Mutex<Option<RtpSender>>>,
+        viewer_max_preset: Arc<Mutex<Option<QualityPresetId>>>,
+        last_allocation: Arc<Mutex<Option<ViewerBitrateAllocation>>>,
         tx: mpsc::UnboundedSender<InboundMediaEvent>,
     ) {
         Self::wire_open_event(dc, peer_id, DC_LABEL_CTRL_RELIABLE, tx.clone());
@@ -362,6 +395,52 @@ impl PeerSession {
                 return;
             }
             if let Ok(msg) = serde_json::from_slice::<CtrlReliableMsg>(buf.data) {
+                if let CtrlReliableMsg::ViewerQualityPref {
+                    share_epoch: msg_epoch,
+                    max_preset_id,
+                } = msg
+                {
+                    let current_epoch = share_epoch.load(Ordering::Acquire);
+                    if current_epoch == 0 || msg_epoch == current_epoch {
+                        if let Ok(mut max_guard) = viewer_max_preset.lock() {
+                            *max_guard = Some(max_preset_id);
+                        }
+                        let applied = bitrate_controller.lock().ok().map(|mut ctrl| {
+                            let eff = ctrl.set_viewer_quality_pref(&peer, max_preset_id);
+                            let alloc = ctrl.allocation_for_viewer(&peer);
+                            (eff, alloc)
+                        });
+                        if let Some((eff_preset, alloc)) = applied {
+                            if let Ok(mut alloc_guard) = last_allocation.lock() {
+                                *alloc_guard = Some(alloc.clone());
+                            }
+                            let src_res = source_resolution.lock().ok().and_then(|g| g.clone());
+                            if let Ok(sender_guard) = video_sender.lock() {
+                                if let Some(sender) = sender_guard.as_ref() {
+                                    if let Err(err) = apply_allocation_to_sender(
+                                        sender,
+                                        &alloc,
+                                        eff_preset,
+                                        src_res,
+                                    ) {
+                                        warn!(
+                                            peer = %peer,
+                                            error = %err,
+                                            "failed to apply inbound viewerQualityPref"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        debug!(
+                            peer = %peer,
+                            msg_epoch,
+                            current_epoch,
+                            "ignoring stale inbound viewerQualityPref"
+                        );
+                    }
+                }
                 let _ = tx.send(InboundMediaEvent::CtrlReliable {
                     peer_id: peer.clone(),
                     msg,
@@ -427,7 +506,12 @@ impl PeerSession {
         source: &NativeVideoSource,
         share_preset: QualityPresetId,
     ) -> Result<(), LlError> {
-        if self.video_sender.is_some() {
+        let already_attached = self
+            .video_sender
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if already_attached {
             return self.apply_video_preset(share_preset, Some(source.video_resolution()));
         }
 
@@ -440,13 +524,20 @@ impl PeerSession {
             })?;
 
         self.prefer_h264_on_video_transceivers(factory);
-        self.video_sender = Some(sender);
+        if let Ok(mut guard) = self.video_sender.lock() {
+            *guard = Some(sender);
+        }
         self.apply_video_preset(share_preset, Some(source.video_resolution()))
     }
 
     /// Removes the attached screen video track if present.
     pub fn detach_video_track(&mut self) -> Result<(), LlError> {
-        if let Some(sender) = self.video_sender.take() {
+        let taken = self
+            .video_sender
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(sender) = taken {
             self.pc.remove_track(sender).map_err(|e| {
                 LlError::with_detail(ErrorCode::Internal, format!("remove video track: {e}"))
             })?;
@@ -474,14 +565,55 @@ impl PeerSession {
         }
     }
 
+    pub fn viewer_max_preset(&self) -> Option<QualityPresetId> {
+        self.viewer_max_preset.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn last_allocation(&self) -> Option<ViewerBitrateAllocation> {
+        self.last_allocation.lock().ok().and_then(|g| g.clone())
+    }
+
     pub fn set_viewer_max_preset(
         &mut self,
         max_preset: QualityPresetId,
         share_preset: QualityPresetId,
         source_resolution: Option<VideoResolution>,
     ) -> Result<(), LlError> {
-        self.viewer_max_preset = Some(max_preset);
+        if let Ok(mut guard) = self.viewer_max_preset.lock() {
+            *guard = Some(max_preset);
+        }
         self.apply_video_preset(share_preset, source_resolution)
+    }
+
+    /// Applies an independent [`ViewerBitrateAllocation`] to this peer's video `RtpSender`
+    /// and PeerConnection bandwidth estimator without affecting any other viewer.
+    pub fn apply_bitrate_allocation(
+        &self,
+        alloc: &ViewerBitrateAllocation,
+        effective_preset: QualityPresetId,
+        source_resolution: Option<VideoResolution>,
+    ) -> Result<(), LlError> {
+        if let Ok(mut guard) = self.last_allocation.lock() {
+            *guard = Some(alloc.clone());
+        }
+
+        let sender_guard = self.video_sender.lock().map_err(|_| {
+            LlError::with_detail(ErrorCode::Internal, "video_sender mutex poisoned")
+        })?;
+        if let Some(sender) = sender_guard.as_ref() {
+            apply_allocation_to_sender(sender, alloc, effective_preset, source_resolution)?;
+        }
+
+        let spec = effective_preset.spec();
+        let min_bps = spec.min_bitrate_kbps.min(alloc.target_bitrate_kbps) as u64 * 1000;
+        let max_bps = alloc.target_bitrate_kbps as u64 * 1000;
+        let _ = self.pc.set_bitrate(BitrateSettings {
+            min_bitrate_bps: Some(min_bps),
+            start_bitrate_bps: None,
+            max_bitrate_bps: Some(max_bps),
+        });
+
+        Ok(())
     }
 
     /// Applies preset bitrate/framerate/degradation parameters to this peer's video `RtpSender`
@@ -491,47 +623,16 @@ impl PeerSession {
         share_preset: QualityPresetId,
         source_resolution: Option<VideoResolution>,
     ) -> Result<(), LlError> {
-        let eff_preset = effective_viewer_preset(share_preset, self.viewer_max_preset);
+        let eff_preset = effective_viewer_preset(share_preset, self.viewer_max_preset());
         let spec = eff_preset.spec();
-
-        let Some(sender) = &self.video_sender else {
-            return Ok(());
+        let alloc = ViewerBitrateAllocation {
+            peer_id: self.peer_id.clone(),
+            target_bitrate_kbps: spec.max_bitrate_kbps,
+            target_fps: spec.fps,
+            scale_resolution_down_by: 1.0,
+            quality_state: crate::bitrate::QUALITY_STATE_STABLE.to_owned(),
         };
-
-        let mut params = sender.parameters();
-        params.set_degradation_preference(map_degradation_preference(spec.degradation));
-
-        let scale_down = source_resolution.and_then(|res| {
-            if res.width > spec.width && spec.width > 0 {
-                Some((res.width as f64 / spec.width as f64).max(1.0))
-            } else {
-                None
-            }
-        });
-
-        for enc in &mut params.encodings {
-            enc.active = true;
-            enc.max_bitrate = Some(spec.max_bitrate_kbps as u64 * 1000);
-            enc.max_framerate = Some(spec.fps as f64);
-            enc.scale_resolution_down_by = scale_down;
-        }
-
-        if !params.encodings.is_empty() {
-            sender.set_parameters(params).map_err(|e| {
-                LlError::with_detail(ErrorCode::Internal, format!("sender set_parameters: {e}"))
-            })?;
-        }
-
-        // Also guide PeerConnection bandwidth estimator floor/cap.
-        let min_bps = spec.min_bitrate_kbps as u64 * 1000;
-        let max_bps = spec.max_bitrate_kbps as u64 * 1000;
-        let _ = self.pc.set_bitrate(BitrateSettings {
-            min_bitrate_bps: Some(min_bps),
-            start_bitrate_bps: None,
-            max_bitrate_bps: Some(max_bps),
-        });
-
-        Ok(())
+        self.apply_bitrate_allocation(&alloc, eff_preset, source_resolution)
     }
 
     /// Creates an SDP offer, sets local description, and computes `dtlsProof` when `auth` is present.
@@ -558,8 +659,17 @@ impl PeerSession {
             }
         };
 
-        let sdp_str = offer.to_string();
-        let set_res = self.pc.set_local_description(offer).await;
+        let raw_sdp = offer.to_string();
+        let (final_offer, sdp_str) = if raw_sdp.contains("m=video ") && !verify_zero_playout_delay(&raw_sdp) {
+            let munged = inject_playout_delay_ext(&raw_sdp);
+            match SessionDescription::parse(&munged, SdpType::Offer) {
+                Ok(parsed) => (parsed, munged),
+                Err(_) => (offer, raw_sdp),
+            }
+        } else {
+            (offer, raw_sdp)
+        };
+        let set_res = self.pc.set_local_description(final_offer).await;
         self.making_offer = false;
         set_res.map_err(|e| {
             LlError::with_detail(ErrorCode::Internal, format!("set_local_description: {e}"))
@@ -651,8 +761,19 @@ impl PeerSession {
                 .map_err(|e| {
                     LlError::with_detail(ErrorCode::Internal, format!("create_answer: {e}"))
                 })?;
-            let answer_sdp = answer.to_string();
-            self.pc.set_local_description(answer).await.map_err(|e| {
+            let raw_answer_sdp = answer.to_string();
+            let (final_answer, answer_sdp) = if raw_answer_sdp.contains("m=video ")
+                && !verify_zero_playout_delay(&raw_answer_sdp)
+            {
+                let munged = inject_playout_delay_ext(&raw_answer_sdp);
+                match SessionDescription::parse(&munged, SdpType::Answer) {
+                    Ok(parsed) => (parsed, munged),
+                    Err(_) => (answer, raw_answer_sdp),
+                }
+            } else {
+                (answer, raw_answer_sdp)
+            };
+            self.pc.set_local_description(final_answer).await.map_err(|e| {
                 LlError::with_detail(
                     ErrorCode::Internal,
                     format!("set_local_description(answer): {e}"),
@@ -887,12 +1008,14 @@ impl PeerSession {
 
         let quality_state = if limited || loss_pct >= 5.0 || rtt_ms >= 250 {
             "degraded".to_owned()
+        } else if let Some(alloc) = self.last_allocation() {
+            alloc.quality_state
         } else {
             "stable".to_owned()
         };
 
         Some(MediaStatsSummary {
-            preset: effective_viewer_preset(preset, self.viewer_max_preset),
+            preset: effective_viewer_preset(preset, self.viewer_max_preset()),
             connection_type,
             width,
             height,
@@ -911,4 +1034,44 @@ impl PeerSession {
         self.dc_file.close();
         self.pc.close();
     }
+}
+
+/// Applies per-viewer bitrate, framerate, resolution downscaling, and degradation preference
+/// directly to a single remote peer's video `RtpSender`.
+fn apply_allocation_to_sender(
+    sender: &RtpSender,
+    alloc: &ViewerBitrateAllocation,
+    effective_preset: QualityPresetId,
+    source_resolution: Option<VideoResolution>,
+) -> Result<(), LlError> {
+    let spec = effective_preset.spec();
+    let mut params = sender.parameters();
+    params.set_degradation_preference(map_degradation_preference(spec.degradation));
+
+    let preset_scale = source_resolution
+        .and_then(|res| {
+            if res.width > spec.width && spec.width > 0 {
+                Some((res.width as f64 / spec.width as f64).max(1.0))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1.0);
+    let combined_scale = preset_scale * alloc.scale_resolution_down_by.max(1.0);
+    let scale_down = (combined_scale > 1.001).then_some(combined_scale);
+
+    for enc in &mut params.encodings {
+        enc.active = true;
+        enc.max_bitrate = Some(alloc.target_bitrate_kbps as u64 * 1000);
+        enc.max_framerate = Some(alloc.target_fps as f64);
+        enc.scale_resolution_down_by = scale_down;
+    }
+
+    if !params.encodings.is_empty() {
+        sender.set_parameters(params).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("sender set_parameters: {e}"))
+        })?;
+    }
+
+    Ok(())
 }

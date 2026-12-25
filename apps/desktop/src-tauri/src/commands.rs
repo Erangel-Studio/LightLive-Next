@@ -1385,6 +1385,129 @@ pub async fn ctrl_set_focus(
 }
 
 #[tauri::command]
+pub async fn ctrl_send_input(
+    runtime: State<'_, Arc<AppRuntime>>,
+    event: serde_json::Value,
+) -> Result<(), LlError> {
+    let (host_peer_id, control_epoch, smart_cross_os) = {
+        let sess = runtime
+            .session
+            .read()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let coord = sess
+            .coord
+            .as_ref()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let host = coord
+            .control
+            .host_peer_id
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        (
+            host,
+            coord.control.control_epoch,
+            sess.local_control.smart_cross_os_map,
+        )
+    };
+
+    let seq = runtime
+        .ctrl_input_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let kind = event.get("t").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "absMove" => {
+            let x_norm = event.get("xNorm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y_norm = event.get("yNorm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let pkt = ll_proto::CtrlRealtimePacket {
+                flags: 0,
+                control_epoch,
+                seq,
+                payload: ll_proto::CtrlRealtimePayload::AbsMove {
+                    x_u16: (x_norm.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                    y_u16: (y_norm.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                },
+            };
+            runtime.media.send_ctrl_realtime(&host_peer_id, &pkt).await?;
+        }
+        "relDelta" => {
+            let dx = event.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i16;
+            let dy = event.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i16;
+            let pkt = ll_proto::CtrlRealtimePacket {
+                flags: 1,
+                control_epoch,
+                seq,
+                payload: ll_proto::CtrlRealtimePayload::RelDelta { dx, dy },
+            };
+            runtime.media.send_ctrl_realtime(&host_peer_id, &pkt).await?;
+        }
+        "key" => {
+            let msg = ll_proto::CtrlReliableMsg::Key {
+                control_epoch,
+                seq,
+                down: event.get("down").and_then(|v| v.as_bool()).unwrap_or(true),
+                code: event
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                repeat: event
+                    .get("repeat")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                smart_cross_os_map: event
+                    .get("smartCrossOsMap")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(smart_cross_os),
+            };
+            runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
+        }
+        "mouseBtn" => {
+            let btn = match event.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
+                "right" => ll_proto::MouseButton::Right,
+                "middle" => ll_proto::MouseButton::Middle,
+                "x1" => ll_proto::MouseButton::X1,
+                "x2" => ll_proto::MouseButton::X2,
+                _ => ll_proto::MouseButton::Left,
+            };
+            let msg = ll_proto::CtrlReliableMsg::MouseBtn {
+                control_epoch,
+                seq,
+                down: event.get("down").and_then(|v| v.as_bool()).unwrap_or(true),
+                button: btn,
+                x_norm: event.get("xNorm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                y_norm: event.get("yNorm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            };
+            runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
+        }
+        "wheel" => {
+            let msg = ll_proto::CtrlReliableMsg::Wheel {
+                control_epoch,
+                seq,
+                dx: event.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                dy: event.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                x_norm: event.get("xNorm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                y_norm: event.get("yNorm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            };
+            runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
+        }
+        "imeCommit" => {
+            let msg = ll_proto::CtrlReliableMsg::ImeCommit {
+                control_epoch,
+                seq,
+                text: event
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+            };
+            runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn ctrl_pause(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,

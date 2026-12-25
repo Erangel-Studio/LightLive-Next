@@ -8,6 +8,7 @@ publish = false
 [dev-dependencies]
 futures-util = { workspace = true }
 ll-crypto = { workspace = true }
+ll-input = { workspace = true }
 ll-media = { workspace = true }
 ll-proto = { workspace = true }
 ll-room = { workspace = true }

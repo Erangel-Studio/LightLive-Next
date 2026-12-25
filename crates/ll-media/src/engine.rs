@@ -2,7 +2,7 @@
 //! prebuilt `libwebrtc 0.5.2` (`PeerConnectionFactory::with_zero_playout_delay()`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use async_trait::async_trait;
@@ -20,7 +20,9 @@ use ll_proto::{
 use tokio::sync::{mpsc, Mutex};
 use tracing::debug;
 
+use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
 use crate::chat_dc::{encode_text_message, prepare_image_transfer, ChatDcSession};
+use crate::latency::{EncoderCapabilities, EncoderFallbackChain, LowLatencyConfig};
 use crate::peer::{
     now_unix_ms, IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession,
     PeerSessionParams, RoomMediaAuth,
@@ -55,6 +57,10 @@ pub struct MediaEngine {
     runtime: Arc<RwLock<RuntimeState>>,
     peers: Arc<Mutex<HashMap<PeerId, PeerSession>>>,
     chat_session: Arc<StdMutex<ChatDcSession>>,
+    bitrate_controller: Arc<StdMutex<MultiViewerBitrateController>>,
+    low_latency_config: LowLatencyConfig,
+    share_epoch: Arc<AtomicU32>,
+    source_resolution: Arc<StdMutex<Option<VideoResolution>>>,
     outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     outbound_signal_rx: StdMutex<Option<mpsc::UnboundedReceiver<OutboundSignal>>>,
     inbound_event_tx: mpsc::UnboundedSender<InboundMediaEvent>,
@@ -87,6 +93,12 @@ impl MediaEngine {
             })),
             peers: Arc::new(Mutex::new(HashMap::new())),
             chat_session: Arc::new(StdMutex::new(ChatDcSession::new())),
+            bitrate_controller: Arc::new(StdMutex::new(MultiViewerBitrateController::new(
+                config.share_preset,
+            ))),
+            low_latency_config: LowLatencyConfig::default(),
+            share_epoch: Arc::new(AtomicU32::new(0)),
+            source_resolution: Arc::new(StdMutex::new(None)),
             outbound_signal_tx,
             outbound_signal_rx: StdMutex::new(Some(outbound_signal_rx)),
             inbound_event_tx,
@@ -159,11 +171,136 @@ impl MediaEngine {
 
     /// Updates the `share_epoch` stamped into every outgoing 24-byte `VideoFramePacket`.
     pub fn set_share_epoch(&self, epoch: ShareEpoch) {
+        self.share_epoch.store(epoch, Ordering::Release);
         self.video_tap.set_share_epoch(epoch);
     }
 
     pub fn share_epoch(&self) -> ShareEpoch {
         self.video_tap.share_epoch()
+    }
+
+    /// Returns the active low-latency configuration (playout-delay=0, PRD P95 & jitter targets).
+    pub fn low_latency_config(&self) -> LowLatencyConfig {
+        self.low_latency_config
+    }
+
+    /// Selects the optimal video encoder chain (`HEVC HW -> H.264 HW -> H.264 SW`) for the
+    /// current share preset and capability profile.
+    pub fn select_video_encoder(&self, caps: EncoderCapabilities) -> EncoderFallbackChain {
+        let preset = self
+            .runtime
+            .read()
+            .map(|r| r.share_preset)
+            .unwrap_or_default();
+        EncoderFallbackChain::select(preset, caps)
+    }
+
+    /// Sets or clears an explicit receiver-side bandwidth cap (kbps) for a single viewer.
+    pub fn set_viewer_receiver_cap_kbps(&self, peer_id: &PeerId, cap_kbps: Option<u32>) {
+        if let Ok(mut ctrl) = self.bitrate_controller.lock() {
+            ctrl.set_viewer_receiver_cap_kbps(peer_id, cap_kbps);
+        }
+    }
+
+    /// Returns the latest computed [`ViewerBitrateAllocation`] for `peer_id`.
+    pub fn viewer_allocation(&self, peer_id: &PeerId) -> Option<ViewerBitrateAllocation> {
+        self.bitrate_controller
+            .lock()
+            .ok()
+            .and_then(|ctrl| ctrl.last_allocation(peer_id))
+    }
+
+    /// Returns the effective preset (`min(host_preset, viewer_pref)`) for `peer_id`.
+    pub fn effective_viewer_preset_for(&self, peer_id: &PeerId) -> QualityPresetId {
+        self.bitrate_controller
+            .lock()
+            .map(|ctrl| ctrl.effective_preset_for(peer_id))
+            .unwrap_or_default()
+    }
+
+    /// Evaluates multi-viewer fair uplink budgeting and independent weak-network isolation
+    /// for one telemetry tick, applying each viewer's resulting [`ViewerBitrateAllocation`]
+    /// independently to its `RtpSender`.
+    pub async fn evaluate_viewer_isolation(
+        &self,
+        uplink_kbps: u32,
+        peer_net: &[(PeerId, f32, u32)],
+    ) -> Result<Vec<ViewerBitrateAllocation>, LlError> {
+        let (allocations, eff_presets): (
+            Vec<ViewerBitrateAllocation>,
+            HashMap<PeerId, QualityPresetId>,
+        ) = {
+            let mut ctrl = self.bitrate_controller.lock().map_err(|_| {
+                LlError::with_detail(ErrorCode::Internal, "bitrate_controller mutex poisoned")
+            })?;
+            let allocs = ctrl.evaluate(uplink_kbps, peer_net);
+            let presets = allocs
+                .iter()
+                .map(|a| (a.peer_id.clone(), ctrl.effective_preset_for(&a.peer_id)))
+                .collect();
+            (allocs, presets)
+        };
+
+        let source_res = self.source_resolution.lock().ok().and_then(|g| g.clone());
+        let peers = self.peers.lock().await;
+        for alloc in &allocations {
+            if let Some(session) = peers.get(&alloc.peer_id) {
+                let eff_preset = eff_presets.get(&alloc.peer_id).copied().unwrap_or_default();
+                session.apply_bitrate_allocation(alloc, eff_preset, source_res.clone())?;
+            }
+        }
+
+        Ok(allocations)
+    }
+
+    /// Handles an inbound `CtrlReliableMsg` on the host, routing `ViewerQualityPref` through
+    /// [`MultiViewerBitrateController`] and applying per-viewer `RtpSender` parameters independently.
+    pub async fn handle_inbound_ctrl_reliable(
+        &self,
+        peer_id: &PeerId,
+        msg: &CtrlReliableMsg,
+    ) -> Result<Option<ViewerBitrateAllocation>, LlError> {
+        let CtrlReliableMsg::ViewerQualityPref {
+            share_epoch,
+            max_preset_id,
+        } = *msg
+        else {
+            return Ok(None);
+        };
+
+        let current_epoch = self.share_epoch.load(Ordering::Acquire);
+        if current_epoch != 0 && share_epoch != current_epoch {
+            debug!(
+                peer = %peer_id,
+                share_epoch,
+                current_epoch,
+                "dropping stale viewerQualityPref for old share_epoch"
+            );
+            return Ok(None);
+        }
+
+        let (eff_preset, alloc) = {
+            let mut ctrl = self.bitrate_controller.lock().map_err(|_| {
+                LlError::with_detail(ErrorCode::Internal, "bitrate_controller mutex poisoned")
+            })?;
+            let eff = ctrl.set_viewer_quality_pref(peer_id, max_preset_id);
+            let alloc = ctrl.allocation_for_viewer(peer_id);
+            (eff, alloc)
+        };
+
+        let source_res = self.source_resolution.lock().ok().and_then(|g| g.clone());
+        let mut peers = self.peers.lock().await;
+        if let Some(session) = peers.get_mut(peer_id) {
+            let share_preset = self
+                .runtime
+                .read()
+                .map(|r| r.share_preset)
+                .unwrap_or_default();
+            session.set_viewer_max_preset(max_preset_id, share_preset, source_res.clone())?;
+            session.apply_bitrate_allocation(&alloc, eff_preset, source_res)?;
+        }
+
+        Ok(Some(alloc))
     }
 
     /// Starts (or replaces) the local screen `NativeVideoSource`, attaches it to all connected
@@ -181,6 +318,12 @@ impl MediaEngine {
             rt.video_source = Some(source.clone());
             rt.auth.clone()
         };
+        if let Ok(mut res_guard) = self.source_resolution.lock() {
+            *res_guard = Some(VideoResolution { width, height });
+        }
+        if let Ok(mut ctrl) = self.bitrate_controller.lock() {
+            ctrl.set_host_preset(preset);
+        }
 
         let mut peers = self.peers.lock().await;
         for session in peers.values_mut() {
@@ -211,6 +354,9 @@ impl MediaEngine {
     pub async fn stop_screen_video(&self) -> Result<(), LlError> {
         if let Ok(mut rt) = self.runtime.write() {
             rt.video_source = None;
+        }
+        if let Ok(mut res_guard) = self.source_resolution.lock() {
+            *res_guard = None;
         }
         let mut peers = self.peers.lock().await;
         for session in peers.values_mut() {
@@ -329,6 +475,10 @@ impl MediaEnginePort for MediaEngine {
             1
         };
 
+        if let Ok(mut ctrl) = self.bitrate_controller.lock() {
+            ctrl.register_viewer(peer_id.clone());
+        }
+
         let mut session = PeerSession::new(
             &self.factory,
             PeerSessionParams {
@@ -337,6 +487,9 @@ impl MediaEnginePort for MediaEngine {
                 polite,
                 media_epoch: next_epoch,
                 chat_session: Arc::clone(&self.chat_session),
+                bitrate_controller: Arc::clone(&self.bitrate_controller),
+                share_epoch: Arc::clone(&self.share_epoch),
+                source_resolution: Arc::clone(&self.source_resolution),
                 outbound_signal_tx: self.outbound_signal_tx.clone(),
                 inbound_event_tx: self.inbound_event_tx.clone(),
             },
@@ -364,6 +517,9 @@ impl MediaEnginePort for MediaEngine {
         if let Ok(mut chat) = self.chat_session.lock() {
             chat.remove_peer(peer_id);
         }
+        if let Ok(mut ctrl) = self.bitrate_controller.lock() {
+            ctrl.remove_viewer(peer_id);
+        }
         Ok(())
     }
 
@@ -373,9 +529,23 @@ impl MediaEnginePort for MediaEngine {
             rt.share_preset = preset;
             rt.video_source.as_ref().map(|s| s.video_resolution())
         };
+        if let Ok(mut ctrl) = self.bitrate_controller.lock() {
+            ctrl.set_host_preset(preset);
+        }
         let peers = self.peers.lock().await;
-        for session in peers.values() {
-            session.apply_video_preset(preset, source_res.clone())?;
+        for (peer_id, session) in peers.iter() {
+            let (eff_preset, alloc) = self
+                .bitrate_controller
+                .lock()
+                .map(|mut ctrl| {
+                    let eff = ctrl.effective_preset_for(peer_id);
+                    let alloc = ctrl.allocation_for_viewer(peer_id);
+                    (eff, alloc)
+                })
+                .map_err(|_| {
+                    LlError::with_detail(ErrorCode::Internal, "bitrate_controller mutex poisoned")
+                })?;
+            session.apply_bitrate_allocation(&alloc, eff_preset, source_res.clone())?;
         }
         Ok(())
     }
@@ -399,7 +569,16 @@ impl MediaEnginePort for MediaEngine {
                 format!("unknown viewer peer: {viewer_peer_id}"),
             )
         })?;
-        session.set_viewer_max_preset(max_preset, share_preset, source_res)
+        let (eff_preset, alloc) = {
+            let mut ctrl = self.bitrate_controller.lock().map_err(|_| {
+                LlError::with_detail(ErrorCode::Internal, "bitrate_controller mutex poisoned")
+            })?;
+            let eff = ctrl.set_viewer_quality_pref(viewer_peer_id, max_preset);
+            let alloc = ctrl.allocation_for_viewer(viewer_peer_id);
+            (eff, alloc)
+        };
+        session.set_viewer_max_preset(max_preset, share_preset, source_res.clone())?;
+        session.apply_bitrate_allocation(&alloc, eff_preset, source_res)
     }
 
     async fn request_keyframe(&self) -> Result<(), LlError> {
@@ -579,6 +758,12 @@ impl MediaEnginePort for MediaEngine {
         }
         if let Ok(mut chat) = self.chat_session.lock() {
             chat.clear();
+        }
+        if let Ok(mut ctrl) = self.bitrate_controller.lock() {
+            ctrl.clear();
+        }
+        if let Ok(mut res_guard) = self.source_resolution.lock() {
+            *res_guard = None;
         }
     }
 }
@@ -1097,5 +1282,327 @@ mod tests {
         h2.abort();
         engine_a.shutdown_all().await;
         engine_b.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn engine_multi_viewer_isolation_and_hysteresis_recovery() {
+        use crate::bitrate::{QUALITY_STATE_DEGRADED, QUALITY_STATE_RECOVERED, QUALITY_STATE_STABLE};
+        use crate::latency::{LatencyMetricsWindow, PRD_MAX_HEALTHY_FPS_JITTER_PCT};
+
+        let engine = MediaEngine::new(MediaEngineConfig {
+            share_preset: QualityPresetId::High1440p60,
+            ..Default::default()
+        });
+        let viewer_a = "viewer_a".to_owned();
+        let viewer_b = "viewer_b".to_owned();
+
+        let _src = engine
+            .start_screen_video(2560, 1440, QualityPresetId::High1440p60)
+            .await
+            .expect("start_screen_video");
+        engine.connect_peer(&viewer_a, true).await.unwrap();
+        engine.connect_peer(&viewer_b, true).await.unwrap();
+
+        // Both healthy on 20 Mbps uplink
+        let initial = engine
+            .evaluate_viewer_isolation(
+                20_000,
+                &[(viewer_a.clone(), 0.1, 18), (viewer_b.clone(), 0.2, 20)],
+            )
+            .await
+            .expect("evaluate initial");
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].peer_id, viewer_a);
+        assert_eq!(initial[0].target_bitrate_kbps, 10_000);
+        assert_eq!(initial[0].target_fps, 60);
+        assert_eq!(initial[1].peer_id, viewer_b);
+        assert_eq!(initial[1].target_bitrate_kbps, 10_000);
+
+        // Synthetic 8% packet loss + 2 Mbps cap on Viewer B while tracking Viewer A's FPS stability
+        engine.set_viewer_receiver_cap_kbps(&viewer_b, Some(2_000));
+        let mut healthy_a_metrics = LatencyMetricsWindow::new(60);
+        for tick in 0..5 {
+            let allocs = engine
+                .evaluate_viewer_isolation(
+                    20_000,
+                    &[(viewer_a.clone(), 0.1, 18), (viewer_b.clone(), 8.0, 170)],
+                )
+                .await
+                .expect("evaluate weak B");
+            assert_eq!(allocs[0].target_bitrate_kbps, 10_000);
+            assert_eq!(allocs[0].target_fps, 60);
+            assert_eq!(allocs[0].scale_resolution_down_by, 1.0);
+            assert_eq!(allocs[0].quality_state, QUALITY_STATE_STABLE);
+
+            assert!(allocs[1].target_bitrate_kbps <= 2_000);
+            assert!(allocs[1].target_fps <= 30);
+            assert!(allocs[1].scale_resolution_down_by >= 2.0);
+            assert_eq!(allocs[1].quality_state, QUALITY_STATE_DEGRADED);
+
+            // Healthy Viewer A maintains locked 60fps interval (~16.67ms) with <5% jitter
+            let base = 1000.0 / allocs[0].target_fps as f64;
+            healthy_a_metrics.record_frame_interval_ms(base + if tick % 2 == 0 { 0.2 } else { -0.2 });
+            healthy_a_metrics.record_e2e_latency_ms(62.0 + tick as f64);
+        }
+        assert!(healthy_a_metrics.fps_jitter_pct().unwrap() < PRD_MAX_HEALTHY_FPS_JITTER_PCT);
+        assert!(healthy_a_metrics.meets_prd_latency_target(QualityPresetId::High1440p60));
+        assert!(healthy_a_metrics.meets_healthy_jitter_target());
+
+        // Clear loss & cap on Viewer B -> smooth hysteresis recovery
+        engine.set_viewer_receiver_cap_kbps(&viewer_b, None);
+        let mut saw_recovered = false;
+        for _ in 0..15 {
+            let allocs = engine
+                .evaluate_viewer_isolation(
+                    20_000,
+                    &[(viewer_a.clone(), 0.0, 18), (viewer_b.clone(), 0.2, 22)],
+                )
+                .await
+                .expect("evaluate recovery");
+            assert_eq!(allocs[0].target_bitrate_kbps, 10_000);
+            assert_eq!(allocs[0].quality_state, QUALITY_STATE_STABLE);
+            if allocs[1].quality_state == QUALITY_STATE_RECOVERED {
+                saw_recovered = true;
+            }
+        }
+        assert!(saw_recovered, "expected viewer B to report recovered state");
+        let final_b = engine.viewer_allocation(&viewer_b).expect("viewer B alloc");
+        assert_eq!(final_b.target_bitrate_kbps, 10_000);
+        assert_eq!(final_b.target_fps, 60);
+        assert_eq!(final_b.scale_resolution_down_by, 1.0);
+        assert_eq!(final_b.quality_state, QUALITY_STATE_STABLE);
+
+        engine.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn engine_inbound_viewer_quality_pref_isolates_viewer_and_rejects_stale_epoch() {
+        let engine = MediaEngine::new(MediaEngineConfig {
+            share_preset: QualityPresetId::High1440p60,
+            ..Default::default()
+        });
+        engine.set_share_epoch(5);
+
+        let viewer_a = "viewer_a".to_owned();
+        let viewer_b = "viewer_b".to_owned();
+        let _src = engine
+            .start_screen_video(2560, 1440, QualityPresetId::High1440p60)
+            .await
+            .unwrap();
+        engine.connect_peer(&viewer_a, true).await.unwrap();
+        engine.connect_peer(&viewer_b, true).await.unwrap();
+
+        // Stale share_epoch (4 != 5) must be ignored
+        let stale = CtrlReliableMsg::ViewerQualityPref {
+            share_epoch: 4,
+            max_preset_id: QualityPresetId::Saver720p30,
+        };
+        assert!(engine
+            .handle_inbound_ctrl_reliable(&viewer_b, &stale)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            engine.effective_viewer_preset_for(&viewer_b),
+            QualityPresetId::High1440p60
+        );
+
+        // Current share_epoch (5) caps ONLY viewer B while viewer A stays at 1440p60
+        let current = CtrlReliableMsg::ViewerQualityPref {
+            share_epoch: 5,
+            max_preset_id: QualityPresetId::Saver720p30,
+        };
+        let alloc_b = engine
+            .handle_inbound_ctrl_reliable(&viewer_b, &current)
+            .await
+            .unwrap()
+            .expect("valid viewerQualityPref applied");
+        assert_eq!(alloc_b.target_bitrate_kbps, 1_200);
+        assert_eq!(alloc_b.target_fps, 30);
+        assert_eq!(
+            engine.effective_viewer_preset_for(&viewer_b),
+            QualityPresetId::Saver720p30
+        );
+        assert_eq!(
+            engine.effective_viewer_preset_for(&viewer_a),
+            QualityPresetId::High1440p60
+        );
+
+        engine.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_video_sdp_negotiates_zero_playout_delay_and_dc_quality_pref() {
+        use crate::latency::verify_zero_playout_delay;
+
+        let auth_a = make_auth("ZeroPlayoutDelay#2026", "peer_a");
+        let auth_b = make_auth("ZeroPlayoutDelay#2026", "peer_b");
+
+        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+            auth: Some(auth_a),
+            share_preset: QualityPresetId::High1440p60,
+            ..Default::default()
+        }));
+        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+            auth: Some(auth_b),
+            ..Default::default()
+        }));
+
+        engine_a.set_share_epoch(3);
+        let _src = engine_a
+            .start_screen_video(1280, 720, QualityPresetId::High1440p60)
+            .await
+            .expect("start_screen_video");
+
+        let mut a_sig_rx = engine_a.take_outbound_signals().unwrap();
+        let b_sig_rx = engine_b.take_outbound_signals().unwrap();
+
+        let peer_a = "peer_a".to_owned();
+        let peer_b = "peer_b".to_owned();
+
+        engine_b.connect_peer(&peer_a, true).await.unwrap();
+        engine_a.connect_peer(&peer_b, false).await.unwrap();
+
+        // Intercept initial offer from A and verify playout-delay extmap is present in SDP
+        let offer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match a_sig_rx.recv().await {
+                    Some(sig @ OutboundSignal::Sdp { .. }) => break sig,
+                    Some(OutboundSignal::IceCandidate { candidate, .. }) => {
+                        let _ = engine_b.add_remote_ice_candidate(&peer_a, candidate).await;
+                    }
+                    None => panic!("A signal channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("offer timeout");
+
+        let OutboundSignal::Sdp {
+            media_epoch,
+            sdp_type,
+            sdp,
+            dtls_proof,
+            ..
+        } = offer
+        else {
+            unreachable!()
+        };
+        assert!(
+            verify_zero_playout_delay(&sdp),
+            "offer video SDP must advertise playout-delay header extension"
+        );
+
+        // Pass offer to B -> verify answer also preserves playout-delay extmap
+        let answer = engine_b
+            .handle_remote_sdp(&peer_a, media_epoch, &sdp_type, &sdp, dtls_proof.as_deref())
+            .await
+            .expect("B handles offer")
+            .expect("B emits answer");
+
+        let OutboundSignal::Sdp {
+            media_epoch: ans_epoch,
+            sdp_type: ans_type,
+            sdp: ans_sdp,
+            dtls_proof: ans_proof,
+            ..
+        } = answer
+        else {
+            unreachable!()
+        };
+        assert!(
+            verify_zero_playout_delay(&ans_sdp),
+            "answer video SDP must advertise playout-delay header extension"
+        );
+
+        engine_a
+            .handle_remote_sdp(&peer_b, ans_epoch, &ans_type, &ans_sdp, ans_proof.as_deref())
+            .await
+            .expect("A handles answer");
+
+        // Drain B's buffered answer duplicate on b_sig_rx if present, then bridge ICE to open DCs
+        let (h1, h2) = spawn_signal_bridge(
+            Arc::clone(&engine_a),
+            Arc::clone(&engine_b),
+            a_sig_rx,
+            b_sig_rx,
+            peer_a.clone(),
+            peer_b.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if engine_b.is_data_channel_open(&peer_a, "ctrl-reliable").await
+                    && engine_a.is_data_channel_open(&peer_b, "ctrl-reliable").await
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("ctrl-reliable did not open");
+
+        // Viewer B sends ViewerQualityPref over real SCTP -> Host A auto-routes through MultiViewerBitrateController
+        engine_b
+            .send_ctrl_reliable(
+                &peer_a,
+                &CtrlReliableMsg::ViewerQualityPref {
+                    share_epoch: 3,
+                    max_preset_id: QualityPresetId::Game720p60,
+                },
+            )
+            .await
+            .expect("B sends viewerQualityPref");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if engine_a.effective_viewer_preset_for(&peer_b) == QualityPresetId::Game720p60 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("host A did not auto-apply inbound viewerQualityPref");
+
+        let alloc = engine_a
+            .viewer_allocation(&peer_b)
+            .expect("host A recorded viewer B allocation");
+        assert_eq!(alloc.target_bitrate_kbps, 4_500);
+        assert_eq!(alloc.target_fps, 60);
+
+        h1.abort();
+        h2.abort();
+        engine_a.shutdown_all().await;
+        engine_b.shutdown_all().await;
+    }
+
+    #[test]
+    fn benchmark_multi_viewer_isolation_1000_ticks_fast_and_deterministic() {
+        use std::time::Instant;
+        use crate::bitrate::MultiViewerBitrateController;
+
+        let mut ctrl_ab = MultiViewerBitrateController::new(QualityPresetId::High1440p60);
+        let mut ctrl_ba = MultiViewerBitrateController::new(QualityPresetId::High1440p60);
+        let a = "peer_a".to_owned();
+        let b = "peer_b".to_owned();
+
+        let start = Instant::now();
+        for tick in 0..1_000u32 {
+            let b_loss = if (100..400).contains(&tick) { 8.0 } else { 0.2 };
+            let b_rtt = if (100..400).contains(&tick) { 180 } else { 24 };
+            let r_ab = ctrl_ab.evaluate(16_000, &[(a.clone(), 0.1, 18), (b.clone(), b_loss, b_rtt)]);
+            let r_ba = ctrl_ba.evaluate(16_000, &[(b.clone(), b_loss, b_rtt), (a.clone(), 0.1, 18)]);
+            assert_eq!(r_ab, r_ba, "allocation diverged at tick {tick}");
+            // Healthy Viewer A never degrades below its 8 Mbps fair share or 60 fps
+            assert_eq!(r_ab[0].target_fps, 60);
+            assert_eq!(r_ab[0].scale_resolution_down_by, 1.0);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "1000 bitrate control ticks took too long: {elapsed:?}"
+        );
     }
 }

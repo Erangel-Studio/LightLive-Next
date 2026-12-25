@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 ll-proto = { workspace = true }
+ll-room = { workspace = true }
