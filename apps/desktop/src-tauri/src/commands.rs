@@ -1192,6 +1192,23 @@ pub async fn share_start_impl(
         ) { runtime.stop_local_share().await; return Err(LlError::new(ErrorCode::SignalingTimeout)); }
     }
 
+    if runtime.real_media.is_some() {
+        let authorized = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snapshot = runtime.ui_snapshot();
+                if snapshot.phase != RoomPhase::Active { return false; }
+                if snapshot.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active) {
+                    return snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap_or(false);
+        if !authorized {
+            runtime.stop_local_share().await;
+            return Err(LlError::new(ErrorCode::ShareStartTimeout));
+        }
+    }
+
     let snap = {
         let mut sess = runtime
             .session
@@ -1363,10 +1380,10 @@ pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlEr
         .and_then(|s| s.coord.as_ref().map(|c| c.share.share_epoch))
         .unwrap_or(0);
     if runtime.has_live_signaling() {
-        runtime.send_signaling(
+        runtime.send_signaling_checked(
             "share_stop",
             json!({ "shareEpoch": share_epoch, "reason": "user" }),
-        );
+        )?;
     }
 
     let snap = {
@@ -1607,6 +1624,7 @@ pub async fn share_takeover_coord(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState,"共享接管尚未通过真实验收")); }
     if runtime.has_live_signaling() {
         runtime.send_signaling(
             "share_takeover_coord",
