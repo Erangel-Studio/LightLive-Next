@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default Tauri v2 ACL capabilities for LightLive main window",
-  "windows": ["main"],
+  "windows": ["main", "mini-pill"],
   "permissions": [
     "core:default",
     "core:event:default",
