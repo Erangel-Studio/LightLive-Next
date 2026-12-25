@@ -16,7 +16,7 @@ pub mod wiring;
 use std::sync::Arc;
 
 use ll_proto::WindowBoundsSetting;
-use tauri::{LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
+use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
 
 use crate::protocols::{build_http_response, resolve_ll_img_request};
 use crate::settings::{
@@ -93,20 +93,21 @@ fn persist_current_window_bounds(window: &tauri::WebviewWindow, runtime: &AppRun
         monitor_name,
     };
 
-    let updated = {
+    {
         let Ok(mut guard) = runtime.settings.write() else {
             return;
         };
-        guard.window_bounds = Some(bounds);
-        guard.clone()
+        let mut next = guard.clone();
+        next.window_bounds = Some(bounds);
+        if save_settings_atomic(&runtime.settings_path, &next).is_ok() { *guard = next; }
     };
-    let _ = save_settings_atomic(&runtime.settings_path, &updated);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -145,6 +146,7 @@ pub fn run() {
             ));
             runtime.set_app_handle(app.handle().clone());
             runtime.start_inbound_media_pump();
+            runtime.bind_capture_events();
             runtime.start_stats_emitter();
 
             if let Some(window) = app.get_webview_window("main") {
@@ -185,6 +187,11 @@ pub fn run() {
             }
             match event {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    if let Some(wv) = app.get_webview_window("main") {
+                        if let Ok(actual) = wv.is_fullscreen() {
+                            let _ = app.emit("ll://window_fullscreen", actual);
+                        }
+                    }
                     if let (Some(wv), Some(runtime)) = (
                         app.get_webview_window("main"),
                         app.try_state::<Arc<AppRuntime>>(),

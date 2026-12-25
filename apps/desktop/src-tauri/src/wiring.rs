@@ -25,7 +25,7 @@ use ll_proto::{
 use ll_audio::AudioPipeline;
 use ll_capture::{CaptureManager, NativeCaptureBackend, RawFrameFormat};
 use ll_input::{
-    create_native_injector, execute_guard_action, GamepadSlotManager, GamepadWatchdog,
+    create_native_injector, execute_guard_action, execute_releases, GamepadSlotManager, GamepadWatchdog,
     MockInputInjector,
 };
 use ll_media::{
@@ -387,6 +387,7 @@ pub struct AppRuntime {
     pub signaling: RwLock<Option<Arc<SignalingHandle>>>,
     pub room_op: AsyncMutex<()>,
     pub room_generation: tokio::sync::watch::Sender<u64>,
+    pub room_reset: tokio::sync::Notify,
     pub app_handle: RwLock<Option<AppHandle>>,
     pub mic_muted: Arc<AtomicBool>,
     pub peer_speaking_until_ms: Arc<Mutex<BTreeMap<PeerId, u64>>>,
@@ -560,6 +561,7 @@ impl AppRuntime {
             signaling: RwLock::new(None),
             room_op: AsyncMutex::new(()),
             room_generation: tokio::sync::watch::channel(0).0,
+            room_reset: tokio::sync::Notify::new(),
             app_handle: RwLock::new(None),
             mic_muted: Arc::new(AtomicBool::new(true)),
             peer_speaking_until_ms: Arc::new(Mutex::new(BTreeMap::new())),
@@ -725,6 +727,42 @@ impl AppRuntime {
         }
     }
 
+    pub async fn stop_local_share(&self) {
+        let _ = self.capture.stop_capture().await;
+        let _ = self.audio.stop_share_audio().await;
+        if let Some(engine) = &self.real_media { let _ = engine.stop_screen_video().await; }
+        let releases = self.session.write().map(|mut sess| {
+            let (_, releases) = sess.guard.revoke(ll_room::RevokeReason::StopShare);
+            sess.local_share.hide_local_mirror = false;
+            releases
+        }).unwrap_or_default();
+        let _ = execute_releases(self.input.as_ref(), &releases);
+    }
+
+    pub fn bind_capture_events(self: &Arc<Self>) {
+        if let Some(manager) = &self.real_capture {
+            let weak = Arc::downgrade(self);
+            manager.set_event_callback(Some(Arc::new(move |event| {
+                let Some(rt) = weak.upgrade() else { return };
+                let ll_capture::CaptureEvent::SourceClosed { source_id } = event;
+                let generation = *rt.room_generation.borrow();
+                tauri::async_runtime::spawn(async move {
+                    let _operation = rt.room_op.lock().await;
+                    if *rt.room_generation.borrow() != generation { return; }
+                    // Ignore late callbacks for a previously replaced source.
+                    if rt.real_capture.as_ref().and_then(|m| m.active_source()).is_some_and(|s| s.id != source_id) { return; }
+                    let snapshot = rt.ui_snapshot();
+                    if snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id) {
+                        let epoch = snapshot.coord.as_ref().map(|c| c.share.share_epoch).unwrap_or(0);
+                        rt.stop_local_share().await;
+                        rt.send_signaling("share_stop", json!({"shareEpoch":epoch,"reason":"source_closed"}));
+                        rt.emit_current_snapshot();
+                    }
+                });
+            })));
+        }
+    }
+
     /// Starts the single background consumer for inbound `MediaEngine` SCTP events
     /// (chat text/image/ack, remote control reliable/realtime, connection transitions).
     pub fn start_inbound_media_pump(self: &Arc<Self>) {
@@ -802,6 +840,7 @@ impl AppRuntime {
                             }
                             continue;
                         }
+                        if rt.real_media.is_some() { continue; } // V2 native control not released
                         let action = rt.session.write().ok().and_then(|mut s| {
                             s.guard.handle_reliable(&peer_id, &msg, Self::now_ms())
                         });
@@ -810,6 +849,7 @@ impl AppRuntime {
                         }
                     }
                     InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
+                        if rt.real_media.is_some() { continue; } // V2 native control not released
                         let action = rt.session.write().ok().and_then(|mut s| {
                             s.guard.handle_realtime(&peer_id, &packet, Self::now_ms())
                         });
@@ -1253,15 +1293,13 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     pub async fn shutdown_room_locked(&self) {
         self.stop_live_audio_io();
         self.close_signaling();
-        let _ = self.capture.stop_capture().await;
-        let _ = self.audio.stop_share_audio().await;
+        self.stop_local_share().await;
         let _ = self.audio.set_muted(true).await;
         let _ = self.audio.reset_room_gains().await;
         self.media.shutdown_all().await;
 
-        if let Ok(mut sess) = self.session.write() {
-            let _ = sess.leave_room();
-        }
+        let releases = self.session.write().map(|mut sess| sess.leave_room()).unwrap_or_default();
+        let _ = execute_releases(self.input.as_ref(), &releases);
         if let Ok(mut key) = self.raw_room_key.write() {
             *key = None;
         }
