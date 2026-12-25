@@ -289,6 +289,11 @@ impl MediaEngine {
         })
     }
 
+    /// Counts actual authoritative compressed frames before the app IPC/decoder.
+    pub fn video_tap_statistics(&self) -> crate::video::VideoTapStatistics {
+        self.video_tap.statistics()
+    }
+
     pub fn share_epoch(&self) -> ShareEpoch {
         self.video_tap.share_epoch()
     }
@@ -1132,6 +1137,23 @@ impl MediaEnginePort for MediaEngine {
             };
             if replace {
                 best = Some(summary);
+            }
+        }
+        if let Some(summary) = best.as_mut() {
+            // Passthrough WebRTC decoder feeds a 2×2 dummy to its statistics
+            // machinery. Never display that as actual received resolution/rate.
+            let owner = self.share_owner.read().ok().and_then(|g| g.clone());
+            if owner.is_none() {
+                summary.width = 0;
+                summary.height = 0;
+                summary.fps = 0;
+                summary.bitrate_kbps = 0;
+            } else if !self.owner_is_local(owner.as_ref()) {
+                let tap = self.video_tap.statistics();
+                summary.width = tap.width;
+                summary.height = tap.height;
+                summary.fps = tap.fps;
+                summary.bitrate_kbps = tap.bitrate_kbps;
             }
         }
         best

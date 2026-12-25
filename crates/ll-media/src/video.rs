@@ -1,9 +1,10 @@
 //! Compressed Annex-B video tap bridge, SDP DTLS fingerprint extraction,
 //! Polite Peer negotiation rule, TURN refresh scheduling, and preset bitrate math.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use libwebrtc::rtp_parameters::DegradationPreference as RtcDegradationPreference;
 use ll_proto::{
@@ -25,10 +26,83 @@ struct StreamConfig {
     height: u16,
 }
 
+/// Actual compressed frames accepted from the current authoritative source.
+/// Unlike WebRTC's dummy decoded-frame metrics, these describe the media handed
+/// to the app renderer. Counts include no private payloads or peer identifiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoTapStatistics {
+    pub share_epoch: ShareEpoch,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub accepted_frames: u64,
+    pub keyframes: u64,
+    pub frames_dispatched_to_callback: u64,
+}
+
+#[derive(Default)]
+struct TapRate {
+    recent: VecDeque<(Instant, usize)>,
+    width: u16,
+    height: u16,
+    accepted: u64,
+    keyframes: u64,
+    dispatched: u64,
+}
+
+impl TapRate {
+    fn prune(&mut self, now: Instant) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_secs(1))
+        {
+            self.recent.pop_front();
+        }
+    }
+
+    fn record(&mut self, now: Instant, width: u16, height: u16, bytes: usize, keyframe: bool) {
+        self.prune(now);
+        // Bound to well above every supported real frame rate even if a hostile
+        // peer overruns the decoder. Never retain compressed or raw frame bytes.
+        if self.recent.len() >= 240 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((now, bytes));
+        if width > 0 && height > 0 {
+            self.width = width;
+            self.height = height;
+        }
+        self.accepted = self.accepted.saturating_add(1);
+        self.keyframes = self.keyframes.saturating_add(u64::from(keyframe));
+    }
+
+    fn snapshot(&mut self, epoch: ShareEpoch, now: Instant) -> VideoTapStatistics {
+        self.prune(now);
+        let bytes = self
+            .recent
+            .iter()
+            .fold(0u64, |sum, (_, n)| sum.saturating_add(*n as u64));
+        let active = !self.recent.is_empty();
+        VideoTapStatistics {
+            share_epoch: epoch,
+            width: if active { u32::from(self.width) } else { 0 },
+            height: if active { u32::from(self.height) } else { 0 },
+            fps: self.recent.len() as u32,
+            bitrate_kbps: (bytes.saturating_mul(8) / 1000).min(u64::from(u32::MAX)) as u32,
+            accepted_frames: self.accepted,
+            keyframes: self.keyframes,
+            frames_dispatched_to_callback: self.dispatched,
+        }
+    }
+}
+
 struct TapRouting {
     epoch: ShareEpoch,
     owner: Option<String>,
     sources: BTreeMap<String, u64>,
+    rate: TapRate,
 }
 
 impl TapRouting {
@@ -96,13 +170,16 @@ fn dispatch_tapped_frame(
         for sub in reg.subscribers.values() {
             // One coherent snapshot binds immutable decoder factory source to
             // coordinator owner/epoch. Never re-read epoch when constructing packet.
-            let Ok(routing) = sub.routing.lock() else {
+            let Ok(mut routing) = sub.routing.lock() else {
                 continue;
             };
             if source == 0 || routing.current_source() != Some(source) {
                 continue;
             }
             let epoch = routing.epoch;
+            routing
+                .rate
+                .record(Instant::now(), width, height, payload.len(), is_keyframe);
             let config_changed = match sub.last_config.lock() {
                 Ok(mut last) => {
                     if *last != Some(cfg) {
@@ -143,6 +220,7 @@ fn dispatch_tapped_frame(
 
             let cb_opt = sub.callback.read().ok().and_then(|guard| guard.clone());
             if let Some(cb) = cb_opt {
+                routing.rate.dispatched = routing.rate.dispatched.saturating_add(1);
                 out.push((cb, pkt));
             }
         }
@@ -191,6 +269,7 @@ impl VideoTapHandle {
                 epoch: initial_share_epoch,
                 owner: None,
                 sources: BTreeMap::new(),
+                rate: TapRate::default(),
             }),
             callback: Arc::new(RwLock::new(None)),
             last_config: Mutex::new(None),
@@ -242,6 +321,7 @@ impl VideoTapHandle {
         if route.epoch != epoch || route.owner.as_deref() != owner {
             route.epoch = epoch;
             route.owner = owner.map(str::to_owned);
+            route.rate = TapRate::default();
             self.reset_stream_config();
             if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
                 *cached = None;
@@ -258,6 +338,7 @@ impl VideoTapHandle {
             if epoch == 0 {
                 route.owner = None;
             }
+            route.rate = TapRate::default();
             self.reset_stream_config();
             if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
                 *cached = None;
@@ -271,6 +352,7 @@ impl VideoTapHandle {
             let previous = route.current_source();
             let old = route.sources.insert(peer_id.to_owned(), tag);
             if previous != route.current_source() {
+                route.rate = TapRate::default();
                 self.reset_stream_config();
                 if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
                     *cached = None;
@@ -289,6 +371,7 @@ impl VideoTapHandle {
             let previous = route.current_source();
             let old = route.sources.remove(peer_id);
             if previous != route.current_source() {
+                route.rate = TapRate::default();
                 self.reset_stream_config();
                 if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
                     *cached = None;
@@ -317,6 +400,14 @@ impl VideoTapHandle {
 
     pub fn share_epoch(&self) -> ShareEpoch {
         self.subscriber.routing.lock().map(|r| r.epoch).unwrap_or(0)
+    }
+
+    pub fn statistics(&self) -> VideoTapStatistics {
+        let Ok(mut route) = self.subscriber.routing.lock() else {
+            return VideoTapStatistics::default();
+        };
+        let epoch = route.epoch;
+        route.rate.snapshot(epoch, Instant::now())
     }
 
     pub fn reset_stream_config(&self) {
@@ -562,6 +653,60 @@ mod tests {
         assert!(needs_turn_refresh(3_300_000, expires));
         assert!(needs_turn_refresh(4_000_000, expires));
         assert!(needs_turn_refresh(0, 100_000));
+    }
+
+    #[test]
+    fn tap_statistics_measure_only_authorized_fresh_encoded_media() {
+        let handle = VideoTapHandle::register(0);
+        let old = handle.register_source("old");
+        let new = handle.register_source("new");
+        handle.set_share_owner(1, Some("old"));
+        let bytes = [0u8; 1000];
+        dispatch_tapped_frame(new, VIDEO_CODEC_H264_ANNEXB, true, 640, 432, 1, &bytes);
+        assert_eq!(handle.statistics().accepted_frames, 0);
+        dispatch_tapped_frame(old, VIDEO_CODEC_H264_ANNEXB, true, 640, 432, 2, &bytes);
+        let stats = handle.statistics();
+        assert_eq!(
+            (stats.width, stats.height, stats.fps, stats.bitrate_kbps),
+            (640, 432, 1, 8)
+        );
+        assert_eq!(
+            (
+                stats.accepted_frames,
+                stats.keyframes,
+                stats.frames_dispatched_to_callback
+            ),
+            (1, 1, 0)
+        );
+        handle.set_callback(Some(Arc::new(|_| {})));
+        dispatch_tapped_frame(old, VIDEO_CODEC_H264_ANNEXB, false, 640, 432, 3, &bytes);
+        assert_eq!(handle.statistics().frames_dispatched_to_callback, 1);
+        handle.set_share_owner(2, Some("new"));
+        dispatch_tapped_frame(old, VIDEO_CODEC_H264_ANNEXB, true, 640, 432, 4, &bytes);
+        let stats = handle.statistics();
+        assert_eq!(
+            (
+                stats.share_epoch,
+                stats.accepted_frames,
+                stats.width,
+                stats.fps
+            ),
+            (2, 0, 0, 0)
+        );
+        let now = Instant::now();
+        let mut rate = TapRate::default();
+        rate.record(now, 640, 432, 1000, true);
+        let expired = rate.snapshot(1, now + Duration::from_secs(2));
+        assert_eq!(
+            (
+                expired.width,
+                expired.height,
+                expired.fps,
+                expired.bitrate_kbps,
+                expired.accepted_frames
+            ),
+            (0, 0, 0, 0, 1)
+        );
     }
 
     #[test]
