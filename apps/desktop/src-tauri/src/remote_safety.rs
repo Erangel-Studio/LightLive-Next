@@ -63,6 +63,87 @@ pub fn handle_realtime_locked(
     }
 }
 
+/// Native gate must be checked under the same room write lock as delivery.
+/// External native permission/window readiness checks are additional gates;
+/// they are not substitutes for this exact session/authority binding.
+fn validate_native_guard_locked(session: &mut RoomSession, input: &dyn InputInjectorPort) -> Result<bool, LlError> {
+    use ll_proto::{ControlCoordStatus, RoomPhase, ShareCoordStatus, ShareSourceKind, SCOPE_KM};
+    if session.guard.status != ll_room::GuardStatus::Active { return Ok(false); }
+    let valid = session.phase == RoomPhase::Active
+        && session.self_peer_id.is_some()
+        && session.guard.host_hotkey_registered
+        && session.local_control.mini_pill_visible
+        && session.guard.locked_display.zip(session.guard.pill_rect)
+            .is_some_and(|(display,pill)| contains_rect(display,pill))
+        && session.coord.as_ref().is_some_and(|coord| {
+            coord.control.status == ControlCoordStatus::Active
+                && coord.control.control_epoch == session.guard.control_epoch
+                && coord.control.host_peer_id == session.self_peer_id
+                && coord.share.sharer_peer_id == session.self_peer_id
+                && coord.control.controller_peer_id.is_some()
+                && coord.control.controller_peer_id == session.guard.controller_peer_id
+                && coord.control.granted_scope == SCOPE_KM
+                && session.guard.granted_scope == SCOPE_KM
+                && coord.share.status == ShareCoordStatus::Active
+                && coord.share.source_kind == Some(ShareSourceKind::Display)
+        });
+    if valid { return Ok(true); }
+    let releases = session.on_emergency_hotkey();
+    release_locked(input,&releases)?;
+    Err(LlError::new(ErrorCode::InvalidState))
+}
+
+pub fn handle_native_reliable_locked(
+    session: &RwLock<RoomSession>, input: &dyn InputInjectorPort,
+    peer: &PeerId, msg: &CtrlReliableMsg, now_ms: u64,
+) -> Result<(), LlError> {
+    let mut session = session.write().map_err(|_| lock_error())?;
+    if !validate_native_guard_locked(&mut session,input)? { return Ok(()); }
+    if session.guard.controller_peer_id.as_ref() != Some(peer) { return Ok(()); }
+    // Relative capture and native dragging have not been verified to remain
+    // inside one display and outside the safety UI. Never enable them on the
+    // basis of a frontend claim.
+    if matches!(msg, CtrlReliableMsg::FocusState { control_epoch, focused: true, relative_mouse: true }
+        if *control_epoch == session.guard.control_epoch) {
+        let releases = session.on_emergency_hotkey();
+        release_locked(input,&releases)?;
+        return Err(LlError::with_detail(ErrorCode::InvalidState,"native relative input is not verified"));
+    }
+    if let Some(action) = session.guard.handle_reliable(peer,msg,now_ms) {
+        // Release at the current position; never move while releasing a held
+        // native button (which would itself generate a drag).
+        let action = match action {
+            GuardAction::MouseBtn {button, down: false, ..} =>
+                GuardAction::Release(vec![ReleaseAction::MouseUp(button)]),
+            other => other,
+        };
+        deliver_locked(&mut session,input,action)?;
+    }
+    Ok(())
+}
+
+pub fn handle_native_realtime_locked(
+    session: &RwLock<RoomSession>, input: &dyn InputInjectorPort,
+    peer: &PeerId, msg: &CtrlRealtimePacket, now_ms: u64,
+) -> Result<Option<GuardAction>, LlError> {
+    use ll_proto::CtrlRealtimePayload;
+    let mut session = session.write().map_err(|_| lock_error())?;
+    if !validate_native_guard_locked(&mut session,input)? { return Ok(None); }
+    if session.guard.controller_peer_id.as_ref() != Some(peer) || msg.control_epoch != session.guard.control_epoch {
+        return Ok(None);
+    }
+    if matches!(msg.payload, CtrlRealtimePayload::RelDelta { .. })
+        || (matches!(msg.payload, CtrlRealtimePayload::AbsMove { .. }) && !session.guard.pressed.is_empty()) {
+        let releases = session.on_emergency_hotkey();
+        release_locked(input,&releases)?;
+        return Err(LlError::with_detail(ErrorCode::InvalidState,"native relative movement and held-input drag are not verified"));
+    }
+    match session.guard.handle_realtime(peer,msg,now_ms) {
+        Some(action) => deliver_locked(&mut session,input,action),
+        None => Ok(None),
+    }
+}
+
 /// Call before emitting snapshots or hiding UI. Emergency revocation is purely
 /// local and does not rely on the signaling channel being connected.
 pub fn emergency_stop(session: &RwLock<RoomSession>, input: &dyn InputInjectorPort) -> Result<(), LlError> {
@@ -173,6 +254,13 @@ pub fn activate_confirmed_grant(
     // have advanced farther while no local grant existed; bind exactly the
     // verified, strictly newer epoch, never a lower epoch or reused one.
     session.guard.control_epoch = consent.expected_epoch;
+    // Native grants always begin in standby, not focused. Only a fresh
+    // authenticated focus acknowledgement in this epoch can resume delivery.
+    if let Some(peer) = session.guard.controller_peer_id.clone() {
+        let _ = session.guard.handle_reliable(&peer, &CtrlReliableMsg::FocusState {
+            control_epoch: consent.expected_epoch, focused: false, relative_mouse: false,
+        }, now_ms);
+    }
     Ok(())
 }
 
