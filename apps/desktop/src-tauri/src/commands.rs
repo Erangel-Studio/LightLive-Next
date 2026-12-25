@@ -2370,11 +2370,21 @@ pub async fn diag_export_sanitized_impl(
 
 #[tauri::command]
 pub async fn diag_export_sanitized(
+    app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     mode: String,
-    save_path: Option<String>,
 ) -> Result<DiagExportResult, LlError> {
-    diag_export_sanitized_impl(&runtime, mode, save_path).await
+    use tauri_plugin_dialog::DialogExt;
+    let json = runtime.build_sanitized_diagnostic_json().await;
+    if mode == "clipboard" { return Ok(DiagExportResult{json, saved_path: None}); }
+    if mode != "saveFile" { return Err(LlError::new(ErrorCode::InvalidState)); }
+    let choice = tauri::async_runtime::spawn_blocking(move || app.dialog().file()
+        .set_file_name("lightlive-diagnostic.json").add_filter("JSON", &["json"]).blocking_save_file()).await
+        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("diagnostic dialog: {e}")))?;
+    let Some(choice) = choice else { return Ok(DiagExportResult{json,saved_path:None}); };
+    let path = choice.into_path().map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("diagnostic path: {e}")))?;
+    tokio::fs::write(&path,json.as_bytes()).await.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("diagnostic save: {e}")))?;
+    Ok(DiagExportResult{json,saved_path:Some(path.to_string_lossy().into_owned())})
 }
 
 #[tauri::command]

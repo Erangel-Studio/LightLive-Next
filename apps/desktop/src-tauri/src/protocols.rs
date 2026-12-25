@@ -109,7 +109,7 @@ pub fn build_http_response(resp: ImgProtocolResponse) -> Response<Vec<u8>> {
         .status(status)
         .header(header::CONTENT_TYPE, resp.content_type)
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
 
     if resp.thumb_fallback {
         builder = builder.header(
