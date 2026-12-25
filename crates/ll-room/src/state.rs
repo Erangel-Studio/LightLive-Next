@@ -143,7 +143,7 @@ impl RoomSession {
         if self.phase == RoomPhase::Reconnecting && !muted {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
-        if !muted && self.local_voice.mic_perm == MicPermState::Denied {
+        if !muted && matches!(self.local_voice.mic_perm, MicPermState::Denied | MicPermState::PermanentlyDenied) {
             return Err(LlError::new(ErrorCode::MicPermDenied));
         }
         self.local_voice.muted = muted;
@@ -151,16 +151,17 @@ impl RoomSession {
     }
 
     pub fn set_peer_volume(&mut self, peer_id: PeerId, gain: f32) {
+        if !gain.is_finite() { return; }
         self.local_voice
             .peer_volumes
             .insert(peer_id, gain.clamp(0.0, 2.0));
     }
 
     pub fn set_share_gains(&mut self, send_gain: Option<f32>, recv_gain: Option<f32>) {
-        if let Some(g) = send_gain {
+        if let Some(g) = send_gain.filter(|v| v.is_finite()) {
             self.local_voice.send_share_gain = g.clamp(0.0, 1.0);
         }
-        if let Some(g) = recv_gain {
+        if let Some(g) = recv_gain.filter(|v| v.is_finite()) {
             self.local_voice.recv_share_gain = g.clamp(0.0, 1.0);
         }
     }
@@ -190,6 +191,8 @@ impl RoomSession {
     /// Triggered by global emergency hotkey: revokes control -> L2 and shows persistent red banner.
     pub fn on_emergency_hotkey(&mut self) -> Vec<crate::remote_guard::ReleaseAction> {
         let (_ep, releases) = self.guard.revoke(RevokeReason::EmergencyHotkey);
+        self.disconnected_control_epoch = self.coord.as_ref().map(|c| c.control.control_epoch);
+        self.awaiting_fresh_control_request = true;
         self.local_control.view_mode = ControlViewMode::None;
         self.local_control.relative_mouse_locked = false;
         self.local_control.mini_pill_visible = false;
@@ -397,6 +400,18 @@ mod tests {
 
         sess.dismiss_emergency_banner();
         assert!(!sess.local_control.emergency_still_sharing_banner);
+    }
+
+    #[test]
+    fn denied_mic_and_invalid_gains_do_not_change_audio_state() {
+        let mut sess = RoomSession::new();
+        sess.local_voice.mic_perm = MicPermState::PermanentlyDenied;
+        assert_eq!(sess.set_muted(false).unwrap_err().code, ErrorCode::MicPermDenied);
+        assert!(sess.local_voice.muted);
+        sess.set_peer_volume("p".into(), f32::NAN);
+        sess.set_share_gains(Some(f32::NAN), Some(f32::INFINITY));
+        assert!(sess.local_voice.peer_volumes.is_empty());
+        assert_eq!((sess.local_voice.send_share_gain, sess.local_voice.recv_share_gain), (1., 1.));
     }
 
     #[test]
