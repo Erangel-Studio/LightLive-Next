@@ -10,6 +10,7 @@
 pub mod commands;
 pub mod protocols;
 pub mod remote_pill;
+pub mod remote_safety;
 pub mod settings;
 pub mod wiring;
 
@@ -129,6 +130,7 @@ pub fn run() {
             };
             build_http_response(resp)
         })
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -149,6 +151,17 @@ pub fn run() {
             runtime.bind_capture_events();
             runtime.bind_share_audio();
             runtime.bind_updater_progress();
+            #[cfg(any(target_os = "macos",target_os = "windows"))]
+            {
+                let weak = Arc::downgrade(&runtime);
+                let registered = remote_safety::register_emergency_shortcut(app.handle(), move || {
+                    if let Some(rt) = weak.upgrade() { rt.emergency_remote_stop(); }
+                });
+                if let Ok(mut session) = runtime.session.write() {
+                    session.guard.set_hotkey_registered(registered.is_ok());
+                }
+            }
+            runtime.start_remote_watchdog();
             runtime.start_stats_emitter();
 
             if let Some(window) = app.get_webview_window("main") {

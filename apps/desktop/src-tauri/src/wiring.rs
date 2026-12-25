@@ -25,7 +25,7 @@ use ll_proto::{
 use ll_audio::AudioPipeline;
 use ll_capture::{CaptureManager, NativeCaptureBackend, RawFrameFormat};
 use ll_input::{
-    create_native_injector, execute_guard_action, execute_releases, GamepadSlotManager, GamepadWatchdog,
+    create_native_injector, execute_releases, GamepadSlotManager, GamepadWatchdog,
     MockInputInjector,
 };
 use ll_media::{
@@ -745,6 +745,38 @@ impl AppRuntime {
         }
     }
 
+    pub fn emergency_remote_stop(&self) {
+        let snapshot = self.ui_snapshot();
+        if snapshot.coord.as_ref().is_none_or(|c| c.control.host_peer_id != snapshot.self_peer_id) { return; }
+        let epoch = snapshot.coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
+        if let Err(err) = crate::remote_safety::emergency_stop(&self.session, self.input.as_ref()) {
+            self.emit_custom_event("ll://signaling_error", err);
+        }
+        let _ = self.send_signaling_checked("ctrl_revoke", json!({
+            "controlEpoch": epoch, "reason":"emergency_hotkey", "nextLevel":"L2"
+        }));
+        if let Ok(handle) = self.app_handle.read() {
+            if let Some(app) = handle.as_ref() { crate::remote_pill::hide_mini_pill(app); }
+        }
+        self.emit_current_snapshot();
+    }
+
+    pub fn start_remote_watchdog(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                tick.tick().await;
+                let Some(rt) = weak.upgrade() else { break; };
+                match crate::remote_safety::watchdog_tick(&rt.session, rt.input.as_ref(), Self::now_ms()) {
+                    Ok(true) => rt.emergency_remote_stop(),
+                    Ok(false) => {},
+                    Err(err) => { rt.emit_custom_event("ll://signaling_error", err); rt.emergency_remote_stop(); }
+                }
+            }
+        });
+    }
+
     pub async fn stop_local_share(&self) {
         if let Some(engine) = &self.real_media { engine.set_share_audio_active(false); }
         if let Ok(mut slot) = self.share_audio_pid.lock() { *slot = None; }
@@ -927,37 +959,22 @@ impl AppRuntime {
                             continue;
                         }
                         if rt.real_media.is_some() { continue; } // V2 native control not released
-                        let action = rt.session.write().ok().and_then(|mut s| {
-                            s.guard.handle_reliable(&peer_id, &msg, Self::now_ms())
-                        });
-                        if let Some(act) = action {
-                            let _ = execute_guard_action(rt.input.as_ref(), &act);
+                        if let Err(err) = crate::remote_safety::handle_reliable_locked(
+                            &rt.session, rt.input.as_ref(), &peer_id, &msg, Self::now_ms()) {
+                            rt.emit_custom_event("ll://signaling_error",err);
+                            rt.emergency_remote_stop();
                         }
                     }
                     InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
                         if rt.real_media.is_some() { continue; } // V2 native control not released
-                        let action = rt.session.write().ok().and_then(|mut s| {
-                            s.guard.handle_realtime(&peer_id, &packet, Self::now_ms())
-                        });
-                        if let Some(act) = action {
-                            match act {
-                                GuardAction::Pong {
-                                    control_epoch,
-                                    seq,
-                                    sent_ts_ms,
-                                } => {
-                                    let pong = CtrlRealtimePacket {
-                                        flags: 0,
-                                        control_epoch,
-                                        seq,
-                                        payload: ll_proto::CtrlRealtimePayload::Pong { sent_ts_ms },
-                                    };
-                                    let _ = rt.media.send_ctrl_realtime(&peer_id, &pong).await;
-                                }
-                                other => {
-                                    let _ = execute_guard_action(rt.input.as_ref(), &other);
-                                }
+                        match crate::remote_safety::handle_realtime_locked(&rt.session, rt.input.as_ref(), &peer_id, &packet, Self::now_ms()) {
+                            Ok(Some(GuardAction::Pong {control_epoch, seq, sent_ts_ms})) => {
+                                let pong = CtrlRealtimePacket {flags:0, control_epoch, seq,
+                                    payload:ll_proto::CtrlRealtimePayload::Pong{sent_ts_ms}};
+                                let _ = rt.media.send_ctrl_realtime(&peer_id,&pong).await;
                             }
+                            Ok(_) => {},
+                            Err(err) => { rt.emit_custom_event("ll://signaling_error",err); rt.emergency_remote_stop(); }
                         }
                     }
                     InboundMediaEvent::PeerConnectionStateChanged { peer_id, state } => {
