@@ -71,6 +71,20 @@ import {
 } from "./protocol";
 
 const ROOM_STATE_KEY = "room_state";
+export const PEER_RESUME_GRACE_MS = 45_000;
+const EXPLICIT_LEAVE_CODE = 4000;
+interface ResumeReservation {
+  peerId: string;
+  tokenHash: string;
+  avatarSlot: AvatarSlot;
+  nickname: string;
+  joinedAtMs: number;
+  expiresAtMs: number;
+}
+async function hashResumeToken(token: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
+  return Array.from(digest, b => b.toString(16).padStart(2, "0")).join("");
+}
 const BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 interface StoredRoomState {
@@ -83,6 +97,7 @@ interface StoredRoomState {
   entryApprovalEnabled: boolean;
   invites: Record<string, InviteRecord>;
   waitingGuests: Record<string, WaitingGuestRecord>;
+  resumeReservations: Record<string, ResumeReservation>;
 }
 
 function createInitialRoomState(): StoredRoomState {
@@ -96,6 +111,7 @@ function createInitialRoomState(): StoredRoomState {
     entryApprovalEnabled: false,
     invites: {},
     waitingGuests: {},
+    resumeReservations: {},
   };
 }
 
@@ -177,7 +193,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     }
 
     if (envelope.type === "hello") {
-      await this.handleHello(ws, envelope);
+      await this.ctx.blockConcurrencyWhile(() => this.handleHello(ws, envelope));
       return;
     }
 
@@ -188,6 +204,12 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
         return;
       }
       this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Client must send hello first");
+      return;
+    }
+
+    if (envelope.type === "room_leave") {
+      await this.ctx.blockConcurrencyWhile(() => this.handleSocketGone(ws, false));
+      try { ws.close(EXPLICIT_LEAVE_CODE, "room_leave"); } catch { /* already closed */ }
       return;
     }
 
@@ -202,12 +224,13 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     const now = Date.now();
     const expiredReasons = this.pruneExpiredPending(state, now);
     const expiredWaiting = this.pruneExpiredWaitingGuests(state, now);
+    const expiredReservations = this.pruneExpiredReservations(state, now);
     if (expiredReasons.length > 0) {
       state.stateEpoch += 1;
       await this.saveState(state);
       await this.syncAlarm(state);
       this.broadcastStateSync(state, expiredReasons.join(","));
-    } else if (expiredWaiting.length > 0) {
+    } else if (expiredWaiting.length > 0 || expiredReservations) {
       await this.saveState(state);
       await this.syncAlarm(state);
     }
@@ -296,23 +319,14 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     _reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    await this.handleSocketGone(ws);
+    await this.ctx.blockConcurrencyWhile(() => this.handleSocketGone(ws, _code !== EXPLICIT_LEAVE_CODE && _code !== 1000));
   }
 
   override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
-    await this.handleSocketGone(ws);
+    await this.ctx.blockConcurrencyWhile(() => this.handleSocketGone(ws, true));
   }
 
   override async alarm(): Promise<void> {
-    const activePeers = this.getActivePeerEntries();
-    if (activePeers.length === 0) {
-      this.rejectAllWaitingSockets("room_closed", 4004);
-      if (this.ctx.getWebSockets().length === 0 || this.getWaitingGuestEntries().length === 0) {
-        await this.ctx.storage.deleteAll();
-      }
-      return;
-    }
-
     const stored = await this.loadState();
     const earliest = this.getEarliestPendingExpiry(stored);
     if (earliest === null) return;
@@ -326,7 +340,14 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     }
     const expiredReasons = this.pruneExpiredPending(stored, now);
     const expiredWaiting = this.pruneExpiredWaitingGuests(stored, now);
-    if (expiredReasons.length === 0 && expiredWaiting.length === 0) return;
+    const expiredReservations = this.pruneExpiredReservations(stored, now);
+    if (this.getActivePeerEntries().length === 0 && Object.keys(stored.resumeReservations).length === 0) {
+      this.rejectAllWaitingSockets("room_closed", 4004);
+      await this.ctx.storage.deleteAll();
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    if (expiredReasons.length === 0 && expiredWaiting.length === 0 && !expiredReservations) return;
 
     if (expiredReasons.length > 0) {
       stored.stateEpoch += 1;
@@ -352,11 +373,12 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       return;
     }
 
-    const state = await this.loadState();
+    let state = await this.loadState();
     const now = Date.now();
     const expiredReasons = this.pruneExpiredPending(state, now);
     const expiredWaiting = this.pruneExpiredWaitingGuests(state, now);
-    if (expiredReasons.length || expiredWaiting.length) {
+    const expiredReservations = this.pruneExpiredReservations(state, now);
+    if (expiredReasons.length || expiredWaiting.length || expiredReservations) {
       if (expiredReasons.length) state.stateEpoch++;
       await this.saveState(state);
       await this.syncAlarm(state);
@@ -364,7 +386,12 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     }
 
     const activeEntries = this.getActivePeerEntries();
-
+    // An expired, entirely empty room is a new room even if its alarm has not run yet.
+    if (!activeEntries.length && !Object.keys(state.resumeReservations).length) {
+      await this.ctx.storage.deleteAll();
+      await this.ctx.storage.deleteAlarm();
+      state = createInitialRoomState();
+    }
     // Check valid resumeToken takeover against an existing live peer slot.
     let resumedEntry: { ws: WebSocket; att: PeerAttachment } | null = null;
     if (payload.resumePeerId && payload.resumeToken) {
@@ -379,25 +406,34 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       }
     }
 
+    let reservation: ResumeReservation | undefined;
+    if (!resumedEntry && payload.resumePeerId && payload.resumeToken) {
+      const candidate = Object.hasOwn(state.resumeReservations, payload.resumePeerId) ? state.resumeReservations[payload.resumePeerId] : undefined;
+      if (candidate && constantTimeEqual(candidate.tokenHash, await hashResumeToken(payload.resumeToken)) && candidate.expiresAtMs > Date.now()) {
+        reservation = candidate;
+      }
+    }
+
     let attachment: PeerAttachment;
     let syncReason: string;
     let usedInviteCode: string | null = null;
 
-    if (resumedEntry) {
-      const oldWs = resumedEntry.ws;
-      const oldAtt = resumedEntry.att;
+    if (resumedEntry || reservation) {
+      const oldAtt = (resumedEntry?.att ?? reservation)!;
+      const oldWs = resumedEntry?.ws;
+      if (reservation) delete state.resumeReservations[reservation.peerId];
 
       // Clear old attachment BEFORE closing so oldWs's webSocketClose handler ignores it.
-      oldWs.serializeAttachment(null);
+      oldWs?.serializeAttachment(null);
       try {
-        oldWs.close(4001, "Resumed by new connection");
+        oldWs?.close(4001, "Resumed by new connection");
       } catch {
         // Ignore if old socket already dead.
       }
 
       attachment = {
         peerId: oldAtt.peerId,
-        resumeToken: oldAtt.resumeToken,
+        resumeToken: payload.resumeToken!,
         avatarSlot: oldAtt.avatarSlot,
         nickname:
           payload.nickname !== undefined
@@ -412,9 +448,15 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
       // Consent and local capture do not survive a connection replacement.
       this.detachSessionRights(state, attachment.peerId);
-      await this.syncAlarm(state);
       syncReason = "peer_resumed";
     } else {
+      // A room with only disconnected, reserved members cannot be taken over or
+      // bypass its admission policy. Wait for a member to resume or the grace TTL.
+      if (!activeEntries.length && Object.keys(state.resumeReservations).length) {
+        this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "ROOM_AWAITING_RESUME");
+        try { ws.close(4003, "ROOM_AWAITING_RESUME"); } catch { /* closed */ }
+        return;
+      }
       let validatedInvite: InviteRecord | null = null;
       if (payload.inviteCode !== undefined) {
         const validation = validateInviteCode(state.invites, payload.inviteCode, now);
@@ -487,7 +529,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
         return;
       }
 
-      if (activeEntries.length >= MAX_ROOM_PEERS) {
+      if (activeEntries.length + Object.keys(state.resumeReservations).length >= MAX_ROOM_PEERS) {
         this.sendError(ws, "LL_E_ROOM_FULL", envelope.reqId);
         try {
           ws.close(4000, "LL_E_ROOM_FULL");
@@ -511,9 +553,9 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
         usedInviteCode = validatedInvite.code;
       }
 
-      const usedSlots = new Set<AvatarSlot>(activeEntries.map((e) => e.att.avatarSlot));
+      const usedSlots = new Set<AvatarSlot>([...activeEntries.map((e) => e.att.avatarSlot), ...Object.values(state.resumeReservations).map(r => r.avatarSlot)]);
       const freeSlot: AvatarSlot = !usedSlots.has(0) ? 0 : !usedSlots.has(1) ? 1 : 2;
-      const peerId = this.generateUniquePeerId(activeEntries.map((e) => e.att.peerId));
+      const peerId = this.generateUniquePeerId([...activeEntries.map((e) => e.att.peerId), ...Object.keys(state.resumeReservations)]);
       const resumeToken = generateResumeToken();
 
       attachment = {
@@ -533,6 +575,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     this.ensureCoordinator(state);
     state.stateEpoch += 1;
     await this.saveState(state);
+    await this.syncAlarm(state);
 
     const snapshot = this.buildSnapshot(state);
     const welcomePayload: WelcomePayload = {
@@ -556,7 +599,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     }
   }
 
-  private async handleSocketGone(ws: WebSocket): Promise<void> {
+  private async handleSocketGone(ws: WebSocket, allowResume: boolean): Promise<void> {
     const leaving = this.getAttachment(ws);
     const leavingWaiting = this.getWaitingAttachment(ws);
     // Clear attachment immediately so this socket is excluded even if still in ctx.getWebSockets().
@@ -577,33 +620,39 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
           decision: "cancelled",
         });
       }
-      const remainingSocketsAfterWaiter = this.ctx.getWebSockets().filter((s) => s !== ws);
-      if (remainingSocketsAfterWaiter.length === 0) {
-        await this.ctx.storage.deleteAll();
-      }
       return;
     }
 
-    const remainingSockets = this.ctx.getWebSockets().filter((s) => s !== ws);
-    if (remainingSockets.length === 0) {
-      await this.ctx.storage.deleteAll();
-      return;
-    }
-
-    if (!leaving) {
-      // Unauthenticated or already-superseded socket.
-      return;
-    }
+    if (!leaving) return;
 
     const remainingPeers = this.getActivePeerEntries(ws);
-    if (remainingPeers.length === 0) {
-      this.rejectAllWaitingSockets("room_closed", 4004, ws);
-      await this.ctx.storage.deleteAll();
-      return;
-    }
-
     const state = await this.loadState();
     const leavingId = leaving.peerId;
+    const now = Date.now();
+    this.pruneExpiredReservations(state, now);
+    // Only previously authenticated peers occupy reservations; they count against
+    // the same fixed room capacity. Bearer credentials are never stored here.
+    if (allowResume && remainingPeers.length + Object.keys(state.resumeReservations).length < MAX_ROOM_PEERS) {
+      state.resumeReservations[leavingId] = {
+        peerId: leavingId,
+        tokenHash: await hashResumeToken(leaving.resumeToken),
+        avatarSlot: leaving.avatarSlot,
+        nickname: leaving.nickname,
+        joinedAtMs: leaving.joinedAtMs,
+        expiresAtMs: now + PEER_RESUME_GRACE_MS,
+      };
+    } else {
+      delete state.resumeReservations[leavingId];
+    }
+
+    // Coordinator departure immediately invalidates its outstanding entry grants.
+    // Preserve the room's approval policy, not the departed coordinator's invites.
+    const coordinatorDeparted = state.coordinatorPeerId === leavingId;
+    if (coordinatorDeparted || !remainingPeers.length) {
+      this.rejectAllWaitingSockets("room_closed", 4004, ws);
+      state.waitingGuests = {};
+      state.invites = {};
+    }
 
     // Destroy per-session blocks and cooldowns associated with the leaving peer.
     delete state.hostBlockedRequesters[leavingId];
@@ -628,6 +677,11 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     // Coordinator auto-failover to earliest remaining peer.
     this.ensureCoordinator(state, ws);
+    if (!remainingPeers.length && !Object.keys(state.resumeReservations).length) {
+      await this.ctx.storage.deleteAll();
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
     state.stateEpoch += 1;
     await this.saveState(state);
     await this.syncAlarm(state);
@@ -635,6 +689,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       excludeRecipient: ws,
       excludeFromSnapshot: ws,
     });
+    if (coordinatorDeparted) this.broadcastInviteState(state, now);
   }
 
   // ---------- Signaling Command Handlers ----------
@@ -1498,7 +1553,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     // decision === "approve"
     const activeEntries = this.getActivePeerEntries();
-    if (activeEntries.length >= MAX_ROOM_PEERS) {
+    if (activeEntries.length + Object.keys(state.resumeReservations).length >= MAX_ROOM_PEERS) {
       delete state.waitingGuests[payload.requestId];
       this.rejectWaitingSocket(guestWs, payload.requestId, "room_full", 4000);
       await this.saveState(state);
@@ -1532,9 +1587,9 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       consumedInvite = true;
     }
 
-    const usedSlots = new Set<AvatarSlot>(activeEntries.map((e) => e.att.avatarSlot));
+    const usedSlots = new Set<AvatarSlot>([...activeEntries.map((e) => e.att.avatarSlot), ...Object.values(state.resumeReservations).map(r => r.avatarSlot)]);
     const freeSlot: AvatarSlot = !usedSlots.has(0) ? 0 : !usedSlots.has(1) ? 1 : 2;
-    const peerId = this.generateUniquePeerId(activeEntries.map((e) => e.att.peerId));
+    const peerId = this.generateUniquePeerId([...activeEntries.map((e) => e.att.peerId), ...Object.keys(state.resumeReservations)]);
     const resumeToken = generateResumeToken();
 
     const attachment: PeerAttachment = {
@@ -1770,6 +1825,17 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     return expiredIds;
   }
 
+  private pruneExpiredReservations(state: StoredRoomState, now: number): boolean {
+    let changed = false;
+    for (const [peerId, reservation] of Object.entries(state.resumeReservations)) {
+      if (reservation.expiresAtMs <= now) {
+        delete state.resumeReservations[peerId];
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   private getEarliestPendingExpiry(state: StoredRoomState): number | null {
     let earliest: number | null = null;
     const consider = (ts: number | undefined | null) => {
@@ -1781,6 +1847,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     for (const guest of Object.values(state.waitingGuests)) {
       consider(guest.expiresAtMs);
     }
+    for (const reservation of Object.values(state.resumeReservations)) consider(reservation.expiresAtMs);
     return earliest;
   }
 
@@ -1801,6 +1868,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       if (stored.entryApprovalEnabled === undefined) stored.entryApprovalEnabled = false;
       if (!stored.invites) stored.invites = {};
       if (!stored.waitingGuests) stored.waitingGuests = {};
+      if (!stored.resumeReservations) stored.resumeReservations = {};
       return stored;
     }
     return createInitialRoomState();

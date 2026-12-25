@@ -297,6 +297,7 @@ export interface RoomCoordSnapshot {
 
 export type ClientMessageType =
   | "hello"
+  | "room_leave"
   | "rtc_signal"
   | "voice_state"
   | "share_start"
@@ -567,6 +568,7 @@ export function isValidScopeMask(value: unknown): value is ControlScopeMask {
 
 const VALID_CLIENT_TYPES: ReadonlySet<string> = new Set<ClientMessageType>([
   "hello",
+  "room_leave",
   "rtc_signal",
   "voice_state",
   "share_start",
@@ -641,8 +643,9 @@ export function validateHelloPayload(value: unknown): HelloPayload | null {
   const capabilities = validatePeerCapabilities(value.capabilities);
   if (!capabilities) return null;
   if (value.nickname !== undefined && typeof value.nickname !== "string") return null;
-  if (value.resumePeerId !== undefined && typeof value.resumePeerId !== "string") return null;
-  if (value.resumeToken !== undefined && typeof value.resumeToken !== "string") return null;
+  if ((value.resumePeerId === undefined) !== (value.resumeToken === undefined)) return null;
+  if (value.resumePeerId !== undefined && (typeof value.resumePeerId !== "string" || !/^[A-Za-z0-9_-]{12,16}$/.test(value.resumePeerId))) return null;
+  if (value.resumeToken !== undefined && (typeof value.resumeToken !== "string" || !/^[0-9a-f]{32}$/.test(value.resumeToken))) return null;
   if (
     value.inviteCode !== undefined &&
     (typeof value.inviteCode !== "string" || value.inviteCode.length > 64)

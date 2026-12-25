@@ -125,9 +125,9 @@ class TestClient {
     });
   }
 
-  close(): void {
+  close(code = 1000): void {
     try {
-      this.ws.close(1000, "test done");
+      this.ws.close(code, "test done");
     } catch {
       // already closed
     }
@@ -375,6 +375,135 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     p1Resumed.client.close();
     p2.client.close();
     forger.client.close();
+  });
+
+  it("preserves authenticated identity after a real transient close, without restoring rights or bypassing admission", async () => {
+    const roomId = makeRoomId("resume_closed");
+    const host = await joinPeer(roomId, { nickname: "Host" });
+    const viewer = await joinPeer(roomId, { nickname: "Viewer" });
+    await host.client.nextOfType("state_sync");
+    host.client.send("share_start", DISPLAY_SHARE);
+    await host.client.nextOfType("state_sync");
+    await viewer.client.nextOfType("state_sync");
+    host.client.send("ctrl_grant_direct", { controllerPeerId: viewer.peerId, grantedScope: SCOPE_KM });
+    await host.client.nextOfType("state_sync");
+    await viewer.client.nextOfType("state_sync");
+    host.client.send("room_approval_config", { enabled: true });
+    await host.client.nextOfType("invite_state");
+    await viewer.client.nextOfType("invite_state");
+    host.client.send("invite_create", { ttlSec: 600, maxUses: 2 });
+    await host.client.nextOfType("invite_state");
+    await viewer.client.nextOfType("invite_state");
+    const waiting = await connectClient(roomId);
+    waiting.send("hello", { platform: "macos", capabilities: DEFAULT_CAPS });
+    expect((await waiting.nextJson()).type).toBe("entry_waiting");
+    await host.client.nextOfType("entry_request");
+    await viewer.client.nextOfType("entry_request");
+    host.client.close(4006);
+    const left = await viewer.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(left.payload.snapshot.coordinatorPeerId).toBe(viewer.peerId);
+    expect(left.payload.snapshot.share.status).toBe("idle");
+    expect(left.payload.snapshot.control).toMatchObject({status: "none", grantedScope: 0, pendingRequest: null});
+    expect((await waiting.nextJson<{reason:string}>()).payload.reason).toBe("room_closed");
+    const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    await runInDurableObject(stub, async (_instance, state) => {
+      const room = await state.storage.get<Record<string, unknown>>("room_state");
+      expect(room?.invites).toEqual({});
+      expect(room?.waitingGuests).toEqual({});
+      expect(room?.entryApprovalEnabled).toBe(true);
+      expect(JSON.stringify(room)).not.toContain(host.resumeToken);
+      expect(room?.resumeReservations).toMatchObject({
+        [host.peerId]: { peerId: host.peerId, tokenHash: expect.stringMatching(/^[0-9a-f]{64}$/), nickname: "Host", avatarSlot: 0 },
+      });
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+
+    const forged = await connectClient(roomId);
+    forged.send("hello", { platform: "macos", capabilities: DEFAULT_CAPS, resumePeerId: host.peerId, resumeToken: "0".repeat(32) });
+    expect((await forged.nextJson()).type).toBe("entry_waiting");
+    forged.close();
+
+    const resumed = await joinPeer(roomId, { resumePeerId: host.peerId, resumeToken: host.resumeToken });
+    expect(resumed.peerId).toBe(host.peerId);
+    expect(resumed.snapshot.coordinatorPeerId).toBe(viewer.peerId);
+    expect(resumed.snapshot.peers.find(p => p.peerId === host.peerId)).toMatchObject({
+      nickname: "Host", avatarSlot: 0, voiceMuted: true,
+    });
+    expect(resumed.snapshot.share.status).toBe("idle");
+    expect(resumed.snapshot.control.status).toBe("none");
+    resumed.client.send("room_approval_config", { enabled: false });
+    expect((await resumed.client.nextOfType<ErrorPayload>("error")).payload.code).toBe("LL_E_INVALID_STATE");
+    resumed.client.close(4000);
+    viewer.client.close(4000);
+  });
+
+  it("reserves all disconnected slots, restores both identities after an empty-room outage, then expires or explicitly leaves", async () => {
+    const roomId = makeRoomId("resume_all");
+    const a = await joinPeer(roomId, { nickname: "A" });
+    const b = await joinPeer(roomId, { nickname: "B" });
+    await a.client.nextOfType("state_sync");
+    const c = await joinPeer(roomId, { nickname: "C" });
+    await a.client.nextOfType("state_sync");
+    await b.client.nextOfType("state_sync");
+    a.client.close(4006);
+    await b.client.nextOfType("state_sync");
+    await c.client.nextOfType("state_sync");
+    const extra = await connectClient(roomId);
+    extra.send("hello", { platform: "macos", capabilities: DEFAULT_CAPS });
+    expect((await extra.nextOfType<ErrorPayload>("error")).payload.code).toBe("LL_E_ROOM_FULL");
+    b.client.close(4006);
+    await c.client.nextOfType("state_sync");
+    c.client.close(4006);
+    const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await runInDurableObject(stub, async (_instance, state) => {
+      const room = await state.storage.get<{resumeReservations:Record<string, unknown>;coordinatorPeerId:string}>("room_state");
+      expect(Object.keys(room!.resumeReservations)).toHaveLength(3);
+      expect(room?.coordinatorPeerId).toBe("");
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+    const stranger = await connectClient(roomId);
+    stranger.send("hello", { platform: "macos", capabilities: DEFAULT_CAPS });
+    expect((await stranger.nextOfType<ErrorPayload>("error")).payload.detail).toBe("ROOM_AWAITING_RESUME");
+    const rb = await joinPeer(roomId, { resumePeerId: b.peerId, resumeToken: b.resumeToken });
+    const ra = await joinPeer(roomId, { resumePeerId: a.peerId, resumeToken: a.resumeToken });
+    expect([ra.peerId, rb.peerId]).toEqual([a.peerId, b.peerId]);
+    expect(ra.snapshot.coordinatorPeerId).toBe(b.peerId);
+    expect(ra.snapshot.peers.map(p => p.avatarSlot).sort()).toEqual([0,1]);
+    // Expire only C's reserved slot via the real DO alarm, rather than a 45s sleep.
+    await runInDurableObject(stub, async (_instance, state) => {
+      const room = await state.storage.get<{resumeReservations:Record<string,{expiresAtMs:number}>}>("room_state");
+      room!.resumeReservations[c.peerId]!.expiresAtMs = Date.now() - 1;
+      await state.storage.put("room_state", room);
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    const newC = await joinPeer(roomId, { resumePeerId: c.peerId, resumeToken: c.resumeToken });
+    expect(newC.peerId).not.toBe(c.peerId);
+    // Explicit leave is never resumable. Remaining members retain identity.
+    ra.client.close(4000);
+    let afterLeave: WsEnvelope<StateSyncPayload>;
+    do { afterLeave = await rb.client.nextOfType<StateSyncPayload>("state_sync"); }
+    while (afterLeave.payload.reason !== "peer_left");
+    expect(afterLeave.payload.snapshot.peers.some(p => p.peerId === a.peerId)).toBe(false);
+    const newA = await joinPeer(roomId, { resumePeerId: a.peerId, resumeToken: a.resumeToken });
+    expect(newA.peerId).not.toBe(a.peerId);
+    rb.client.close(4006);
+    newC.client.close(4000);
+    newA.client.close(4000);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await runInDurableObject(stub, async (_instance, state) => {
+      const room = await state.storage.get<{resumeReservations:Record<string,{expiresAtMs:number}>}>("room_state");
+      expect(Object.keys(room!.resumeReservations)).toEqual([b.peerId]);
+      room!.resumeReservations[b.peerId]!.expiresAtMs = Date.now()-1;
+      await state.storage.put("room_state", room);
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    await runInDurableObject(stub, async (_instance,state) => expect((await state.storage.list()).size).toBe(0));
+    const fresh = await joinPeer(roomId, { resumePeerId: b.peerId, resumeToken: b.resumeToken });
+    expect(fresh.peerId).not.toBe(b.peerId);
+    fresh.client.close(4000);
   });
 
   it("does not restore gamepad or pending consent on resume; host reset to L1 drops pending consent", async () => {
