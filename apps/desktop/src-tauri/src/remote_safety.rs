@@ -92,6 +92,123 @@ pub fn revoke_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, r
     result
 }
 
+/// One-use, local-only evidence of a host's explicit approval. Construct in
+/// the host command *after* verifying its selected local source is the entire
+/// display and after showing/validating the safety pill. Never deserialize this
+/// from signaling, never manufacture it from a coordinator snapshot alone.
+#[derive(Debug)]
+pub struct LocalGrantConsent {
+    pub host_peer_id: PeerId,
+    pub controller_peer_id: PeerId,
+    pub granted_scope: ll_proto::ControlScopeMask,
+    pub locked_display: ll_proto::DisplayBounds,
+    pub source_display_id: String,
+    pub share_epoch: ll_proto::ShareEpoch,
+    pub expected_epoch: ll_proto::ControlEpoch,
+}
+
+fn contains_rect(outer: ll_proto::DisplayBounds, inner: ll_proto::DisplayBounds) -> bool {
+    inner.coord_space == outer.coord_space &&
+        outer.width > 0 && outer.height > 0 &&
+        inner.width > 0 && inner.height > 0 &&
+        inner.x.checked_add(inner.width - 1).zip(inner.y.checked_add(inner.height - 1))
+            .is_some_and(|(x, y)| outer.contains(inner.x, inner.y) && outer.contains(x, y))
+}
+
+/// Called only after receiving the matching authoritative confirmation of a
+/// fresh, local grant. Consumes the approval (including on failure) and never
+/// lowers or reuses the locally fenced epoch. The caller must independently
+/// verify native permission and power monitor readiness; otherwise no consent.
+pub fn activate_confirmed_grant(
+    session: &mut RoomSession,
+    input: &dyn InputInjectorPort,
+    consent: LocalGrantConsent,
+    coord: &ll_proto::RoomCoordSnapshot,
+    now_ms: u64,
+) -> Result<(), LlError> {
+    use ll_proto::{ControlCoordStatus, RoomPhase, ShareCoordStatus, ShareSourceKind, SCOPE_KM};
+    let exact = session.phase == RoomPhase::Active
+        && session.self_peer_id.as_ref() == Some(&consent.host_peer_id)
+        && consent.host_peer_id != consent.controller_peer_id
+        && coord.peers.iter().any(|peer| peer.peer_id == consent.host_peer_id)
+        && coord.peers.iter().any(|peer| peer.peer_id == consent.controller_peer_id)
+        && coord.share.status == ShareCoordStatus::Active
+        && coord.share.sharer_peer_id.as_ref() == Some(&consent.host_peer_id)
+        && coord.share.share_epoch == consent.share_epoch
+        && coord.share.source_kind == Some(ShareSourceKind::Display)
+        && coord.share.source_display_id.as_deref() == Some(consent.source_display_id.as_str())
+        && !consent.source_display_id.is_empty()
+        && coord.control.status == ControlCoordStatus::Active
+        && coord.control.host_peer_id.as_ref() == Some(&consent.host_peer_id)
+        && coord.control.controller_peer_id.as_ref() == Some(&consent.controller_peer_id)
+        && consent.granted_scope == SCOPE_KM
+        && coord.control.granted_scope == consent.granted_scope
+        && coord.control.gamepad_slots.is_empty()
+        && coord.control.control_epoch == consent.expected_epoch
+        && consent.expected_epoch > session.guard.control_epoch
+        && session.guard.host_hotkey_registered
+        && session.local_control.mini_pill_visible
+        && session.guard.pill_rect.is_some_and(|rect| contains_rect(consent.locked_display, rect));
+    if !exact {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    // Stop any previous input before a fresh epoch becomes active. Do not
+    // restore delivery if that cleanup failed.
+    let releases = session.guard.pressed.drain_all();
+    if let Err(error) = release_locked(input, &releases) {
+        session.on_emergency_hotkey();
+        session.guard.set_hotkey_registered(false);
+        return Err(error);
+    }
+    let (_, releases) = session.guard.activate(
+        consent.controller_peer_id, consent.granted_scope, consent.granted_scope,
+        Some(consent.locked_display), now_ms,
+    )?;
+    if let Err(error) = release_locked(input, &releases) {
+        session.on_emergency_hotkey();
+        session.guard.set_hotkey_registered(false);
+        return Err(error);
+    }
+    // The local guard transition incremented its epoch once. The server may
+    // have advanced farther while no local grant existed; bind exactly the
+    // verified, strictly newer epoch, never a lower epoch or reused one.
+    session.guard.control_epoch = consent.expected_epoch;
+    Ok(())
+}
+
+/// Authority can take rights away but cannot grant, resume, or migrate them.
+/// Revoke on any identity/source/scope change or when the pill is lost. For
+/// pause/resume, require a fresh local confirmation before input is restored.
+pub fn reconcile_authoritative_control(
+    session: &mut RoomSession, input: &dyn InputInjectorPort,
+    coord: &ll_proto::RoomCoordSnapshot,
+) -> Result<bool, LlError> {
+    use ll_proto::{ControlCoordStatus, ShareCoordStatus, ShareSourceKind, SCOPE_KM};
+    if session.guard.status == ll_room::GuardStatus::Idle { return Ok(false); }
+    let matches_current = coord.control.status == ControlCoordStatus::Active
+        && coord.control.control_epoch == session.guard.control_epoch
+        && coord.control.host_peer_id.is_some()
+        && coord.control.host_peer_id == session.self_peer_id
+        && coord.share.sharer_peer_id == session.self_peer_id
+        && coord.control.controller_peer_id == session.guard.controller_peer_id
+        && coord.control.granted_scope == SCOPE_KM
+        && session.guard.granted_scope == SCOPE_KM
+        && coord.share.status == ShareCoordStatus::Active
+        && coord.share.source_kind == Some(ShareSourceKind::Display)
+        && session.coord.as_ref().is_some_and(|old| old.share.share_epoch == coord.share.share_epoch
+            && old.share.source_display_id == coord.share.source_display_id)
+        && session.guard.host_hotkey_registered
+        && session.local_control.mini_pill_visible
+        && session.guard.locked_display.zip(session.guard.pill_rect)
+            .is_some_and(|(display, pill)| contains_rect(display, pill));
+    if matches_current { return Ok(false); }
+    revoke_locked(session, input, RevokeReason::SourceChanged)?;
+    session.local_control.mini_pill_visible = false;
+    session.local_control.relative_mouse_locked = false;
+    session.local_control.view_mode = ll_proto::ControlViewMode::None;
+    Ok(true)
+}
+
 /// Register only from application setup after installing the Rust-only plugin.
 /// The caller keeps live control disabled unless all safety prerequisites have
 /// independently succeeded. Do not grant the WebView shortcut permissions.
