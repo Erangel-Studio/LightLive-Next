@@ -147,6 +147,7 @@ pub fn run() {
             runtime.set_app_handle(app.handle().clone());
             runtime.start_inbound_media_pump();
             runtime.bind_capture_events();
+            runtime.bind_share_audio();
             runtime.bind_updater_progress();
             runtime.start_stats_emitter();
 

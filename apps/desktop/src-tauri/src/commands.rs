@@ -1147,7 +1147,7 @@ pub async fn share_list_sources(
 async fn configure_share_pipeline(runtime: &AppRuntime, kind: ShareSourceKind, id: &str, preset: QualityPresetId, with_audio: bool, pid: Option<u32>) -> Result<(u32,u32), LlError> {
     let source = runtime.capture.start_capture(kind, id, preset).await?;
     let (w,h) = ll_capture::fit_dimensions_to_preset(source.bounds.width.max(2) as u32, source.bounds.height.max(2) as u32, preset);
-    if let Some(engine) = &runtime.real_media { engine.start_screen_video(w,h,preset).await?; }
+    if let Some(engine) = &runtime.real_media { engine.start_screen_video(w,h,preset).await?; engine.set_share_audio_active(with_audio); }
     runtime.media.set_share_preset(preset).await?;
     if with_audio { runtime.audio.start_share_audio(pid).await?; } else { runtime.audio.stop_share_audio().await?; }
     Ok((w,h))
@@ -1167,16 +1167,7 @@ pub async fn share_start_impl(
         || (runtime.real_media.is_some() && !runtime.has_live_signaling()) {
         return Err(LlError::new(ErrorCode::InvalidState));
     }
-    let started = async {
-        let src = runtime.capture.start_capture(source_kind, &source_id, preset_id).await?;
-        let (width, height) = ll_capture::fit_dimensions_to_preset(src.bounds.width.max(2) as u32, src.bounds.height.max(2) as u32, preset_id);
-        if let Some(engine) = &runtime.real_media {
-            engine.start_screen_video(width, height, preset_id).await?;
-        }
-        runtime.media.set_share_preset(preset_id).await?;
-        if with_audio { runtime.audio.start_share_audio(mac_app_pid).await?; }
-        Ok::<_, LlError>((width,height))
-    }.await;
+    let started = configure_share_pipeline(runtime,source_kind,&source_id,preset_id,with_audio,mac_app_pid).await;
     let (width, height) = match started {
         Ok(value) => value,
         Err(err) => { runtime.stop_local_share().await; return Err(err); }

@@ -377,6 +377,7 @@ pub struct AppRuntime {
     pub raw_room_key: RwLock<Option<Zeroizing<String>>>,
     pub derived_room_id: RwLock<Option<String>>,
     pub audio: Arc<dyn AudioPipelinePort>,
+    pub native_audio: Option<Arc<AudioPipeline<ll_audio::NativeAudioBackend>>>,
     pub capture: Arc<dyn VideoCapturePort>,
     pub real_capture: Option<Arc<CaptureManager<NativeCaptureBackend>>>,
     pub share_audio_pid: Mutex<Option<u32>>,
@@ -447,11 +448,10 @@ impl AppRuntime {
         );
         let updater_port: Arc<dyn UpdaterPort> = r2.clone();
 
-        let audio: Arc<dyn AudioPipelinePort> = if enable_os_hooks {
-            Arc::new(AudioPipeline::new_native())
-        } else {
-            Arc::new(MockAudioPipeline::default())
-        };
+        let native_audio = enable_os_hooks.then(|| Arc::new(AudioPipeline::new_native()));
+        let audio: Arc<dyn AudioPipelinePort> = native_audio.as_ref().map(|p| p.clone() as Arc<dyn AudioPipelinePort>)
+            .unwrap_or_else(|| Arc::new(MockAudioPipeline::default()));
+
         let (capture, real_capture): (
             Arc<dyn VideoCapturePort>,
             Option<Arc<CaptureManager<NativeCaptureBackend>>>,
@@ -517,6 +517,7 @@ impl AppRuntime {
             Some(r2),
             enable_os_hooks,
         );
+        rt.native_audio = native_audio;
         rt.real_capture = real_capture;
         rt.real_media = real_media;
         rt.outbound_signal_rx = outbound_signal_rx;
@@ -554,6 +555,7 @@ impl AppRuntime {
             raw_room_key: RwLock::new(None),
             derived_room_id: RwLock::new(None),
             audio,
+            native_audio: None,
             capture,
             real_capture: None,
             share_audio_pid: Mutex::new(None),
@@ -744,6 +746,7 @@ impl AppRuntime {
     }
 
     pub async fn stop_local_share(&self) {
+        if let Some(engine) = &self.real_media { engine.set_share_audio_active(false); }
         if let Ok(mut slot) = self.share_audio_pid.lock() { *slot = None; }
         let _ = self.capture.stop_capture().await;
         let _ = self.audio.stop_share_audio().await;
@@ -754,6 +757,56 @@ impl AppRuntime {
             releases
         }).unwrap_or_default();
         let _ = execute_releases(self.input.as_ref(), &releases);
+    }
+
+    pub fn bind_share_audio(self: &Arc<Self>) {
+        if let (Some(pipeline), Some(engine)) = (&self.native_audio, &self.real_media) {
+            let weak = Arc::downgrade(self);
+            let (tx, mut rx) = mpsc::channel::<Vec<i16>>(8);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            pipeline.backend().set_share_pcm_callback(Some(Arc::new(move |pcm| { let _ = tx.try_send(pcm.to_vec()); })));
+            let media = engine.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(pcm) = rx.recv().await {
+                    let Some(rt) = weak.upgrade() else { break; };
+                    let snapshot = rt.ui_snapshot();
+                    if snapshot.phase != RoomPhase::Active { continue; }
+                    let gain = snapshot.local_voice.send_share_gain;
+                    let pcm: Vec<i16> = pcm.iter().map(|s| (f32::from(*s) * gain).clamp(-32768.0,32767.0) as i16).collect();
+                    let _ = media.push_share_audio_frame(&pcm).await;
+                }
+            });
+            let weak = Arc::downgrade(self);
+            pipeline.set_event_callback(Some(Arc::new(move |event| {
+                let Some(rt) = weak.upgrade() else { return; };
+                match event {
+                    ll_audio::AudioBackendEvent::ShareSourceLost { error, .. } => {
+                        if let Some(media) = &rt.real_media { media.set_share_audio_active(false); }
+                        rt.emit_custom_event("ll://signaling_error", error);
+                        // Stop screen share as well rather than keep reporting an invalid audio source.
+                        let snapshot=rt.ui_snapshot();
+                        if snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id) {
+                            let generation = *rt.room_generation.borrow();
+                            tauri::async_runtime::spawn(async move {
+                                let _op = rt.room_op.lock().await;
+                                if *rt.room_generation.borrow() == generation {
+                                    let epoch = rt.ui_snapshot().coord.map(|c| c.share.share_epoch).unwrap_or(0);
+                                    rt.stop_local_share().await;
+                                    let _ = rt.send_signaling_checked("share_stop",json!({"shareEpoch":epoch,"reason":"source_closed"}));
+                                }
+                            });
+                        }
+                    }
+                    ll_audio::AudioBackendEvent::DevicesChanged(devices) => { rt.emit_custom_event("ll://audio_devices", devices); }
+                    ll_audio::AudioBackendEvent::DeviceRecovered { is_output, new_device_id } => {
+                        let result = if is_output { rt.restart_live_audio_output(new_device_id.as_deref()) }
+                            else if !rt.mic_muted.load(Ordering::Acquire) { rt.restart_live_audio_input(new_device_id.as_deref()) }
+                            else { Ok(()) };
+                        if let Err(err) = result { rt.emit_custom_event("ll://signaling_error", err); }
+                    }
+                }
+            })));
+        }
     }
 
     pub fn bind_updater_progress(self: &Arc<Self>) {
@@ -952,6 +1005,18 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                     if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(peer_id, &scaled); }
                 }
             })));
+            let weak = Arc::downgrade(self);
+            engine.set_remote_share_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
+                let Some(rt) = weak.upgrade() else { return; };
+                if *rt.room_generation.borrow() != generation { return; }
+                let gain = rt.session.read().map(|s| s.local_voice.recv_share_gain).unwrap_or(0.0);
+                if gain <= 0.001 { return; }
+                let scaled: Vec<i16> = samples.iter().map(|s| (f32::from(*s)*gain).clamp(-32768.0,32767.0) as i16).collect();
+                if let Ok(guard) = rt.native_speaker.lock() {
+                    if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(&format!("screen:{peer_id}"),&scaled); }
+                }
+            })));
+
         }
         Ok(())
     }
@@ -1013,7 +1078,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
 
     pub fn stop_live_audio_io(&self) {
         self.stop_live_mic();
-        if let Some(engine) = &self.real_media { engine.set_remote_audio_callback(None); }
+        if let Some(engine) = &self.real_media { engine.set_remote_audio_callback(None); engine.set_remote_share_audio_callback(None); }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Ok(mut slot) = self.native_speaker.lock() { *slot = None; }
         if let Ok(mut peers) = self.peer_speaking_until_ms.lock() { peers.clear(); }
