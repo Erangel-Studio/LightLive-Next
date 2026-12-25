@@ -781,7 +781,7 @@ impl AppRuntime {
         self.hide_control_pill();
     }
 
-    pub async fn prepare_control_grant(&self, controller: PeerId, scope: ll_proto::ControlScopeMask, display_id:&str, expected_epoch: u32) -> Result<(),LlError> {
+    pub async fn prepare_control_grant(&self, controller: PeerId, scope: ll_proto::ControlScopeMask, display_id:&str, share_epoch:u32, expected_epoch: u32) -> Result<(),LlError> {
         if scope != ll_proto::SCOPE_KM { return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation)); }
         if !self.can_host_control() { return Err(LlError::new(ErrorCode::CtrlHotkeyConflict)); }
         let source = self.capture.list_sources().await?.into_iter().find(|source| source.id==display_id && source.kind==ShareSourceKind::Display)
@@ -797,9 +797,48 @@ impl AppRuntime {
             session.local_control.mini_pill_visible = true;
         }
         *self.pending_local_grant.lock().map_err(|_| LlError::new(ErrorCode::Internal))? = Some(crate::remote_safety::LocalGrantConsent {
-            controller_peer_id:controller, granted_scope:scope, locked_display:source.bounds, expected_epoch,
+            host_peer_id:self.ui_snapshot().self_peer_id.ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
+            controller_peer_id:controller, granted_scope:scope, locked_display:source.bounds,
+            source_display_id:display_id.to_owned(),share_epoch,expected_epoch,
         });
         Ok(())
+    }
+
+    /// Apply only an exact locally approved grant, and withdraw native rights on every incompatible coordinator transition.
+    pub fn apply_authoritative_snapshot(&self, snapshot: ll_proto::RoomCoordSnapshot) {
+        use ll_proto::ControlCoordStatus;
+        let mut revoke = false;
+        let mut hide = false;
+        let mut error = None;
+        let eligible = self.can_host_control();
+        let pending = self.pending_local_grant.lock().ok().and_then(|mut slot| {
+            if snapshot.control.status == ControlCoordStatus::Active { slot.take() }
+            else if snapshot.control.status == ControlCoordStatus::None { *slot=None; None }
+            else { None }
+        });
+        let epoch = snapshot.control.control_epoch;
+        if let Ok(mut session) = self.session.write() {
+            let local_host = snapshot.control.host_peer_id.is_some() && snapshot.control.host_peer_id == session.self_peer_id;
+            if let Some(consent) = pending {
+                let result = if eligible { crate::remote_safety::activate_confirmed_grant(&mut session,self.input.as_ref(),consent,&snapshot, Self::now_ms()) }
+                    else { Err(LlError::new(ErrorCode::CtrlHotkeyConflict)) };
+                if let Err(err) = result { error = Some(err); revoke=local_host; hide=true; }
+            } else {
+                match crate::remote_safety::reconcile_authoritative_control(&mut session,self.input.as_ref(),&snapshot) {
+                    Ok(changed) => hide=changed,
+                    Err(err) => { error=Some(err); hide=true; revoke=local_host; }
+                }
+                if local_host && snapshot.control.status == ControlCoordStatus::Active
+                    && session.guard.status != ll_room::GuardStatus::Active {
+                    revoke=true; hide=true;
+                }
+            }
+            session.apply_coord_snapshot(snapshot);
+            if revoke { session.local_control.view_mode=ll_proto::ControlViewMode::None; }
+        }
+        if hide { self.hide_control_pill(); }
+        if let Some(err) = error { self.emit_custom_event("ll://signaling_error",err); }
+        if revoke { let _=self.send_signaling_checked("ctrl_revoke",json!({"controlEpoch":epoch,"reason":"local_safety_gate","nextLevel":"L2"})); }
     }
 
     pub fn emergency_remote_stop(&self) {
@@ -888,7 +927,9 @@ impl AppRuntime {
         {
             let result = self.session.write().map(|mut sess| {
                 sess.local_share.hide_local_mirror = false;
-                crate::remote_safety::revoke_locked(&mut sess,self.input.as_ref(),ll_room::RevokeReason::StopShare)
+                if sess.guard.status!=ll_room::GuardStatus::Idle {
+                    crate::remote_safety::revoke_locked(&mut sess,self.input.as_ref(),ll_room::RevokeReason::StopShare)
+                } else { Ok(()) }
             });
             if let Ok(Err(err)) = result { self.emit_custom_event("ll://signaling_error",err); }
         }
