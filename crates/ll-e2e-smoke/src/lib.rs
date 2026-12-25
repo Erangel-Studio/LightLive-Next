@@ -363,14 +363,10 @@ mod tests {
         let mut out_a = engine_a.take_outbound_signals().unwrap();
         let mut out_b = engine_b.take_outbound_signals().unwrap();
         let mut in_b = engine_b.take_inbound_events().unwrap();
-        // A truly encoded synthetic capture source, not a screen or microphone.
-        // Set it up before SDP; feed frames only once the coordinator grants share ownership.
+        // A synthetic frame source will be initialized only after authoritative share ownership,
+        // so the initial polite/impolite offer ordering cannot omit its video m-line.
         let width = 640u32;
         let height = 360u32;
-        engine_a
-            .start_screen_video(width, height, QualityPresetId::Game720p60)
-            .await
-            .expect("start synthetic video source");
         let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(8);
         engine_b.set_encoded_video_callback(Some(Arc::new(move |packet| {
             let _ = video_tx.try_send(packet);
@@ -508,6 +504,8 @@ mod tests {
 
         engine_a.set_share_owner(epoch1, Some(&peer_a));
         engine_b.set_share_owner(epoch1, Some(&peer_a));
+        engine_a.start_screen_video(width, height, QualityPresetId::Game720p60)
+            .await.expect("start synthetic video after share grant");
         // Real libwebrtc encode + DTLS/SRTP + receive tap over live local wire.
         // Never capture actual desktop/microphone: deterministic color bars and tone.
         let mut bgra = vec![0u8; width as usize * height as usize * 4];
@@ -529,8 +527,7 @@ mod tests {
         let mut tick_index = 0u64;
         let mut submitted_video = 0usize;
         let mut submitted_audio = 0usize;
-        let origin_us = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let origin_us = 1_000_000u64;
         let mut media_tick = tokio::time::interval(Duration::from_millis(10));
         media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while tokio::time::Instant::now() < deadline && !(got_video && got_audio) {
