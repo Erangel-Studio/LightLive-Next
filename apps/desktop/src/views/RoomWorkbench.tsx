@@ -85,10 +85,10 @@ export function RoomWorkbench() {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Wave 3 extension panels state
-  const [inviteOpen, setInviteOpen] = useState(false);
+  const activeModal = useAppStore((s) => s.activeModal);
+  const closeModal = useAppStore((s) => s.closeModal);
   const [invites, setInvites] = useState<ActiveInviteItem[]>([]);
   const [entryApprovalEnabled, setEntryApprovalEnabled] = useState(false);
-  const [crashModalOpen, setCrashModalOpen] = useState(false);
   const [crashReports, setCrashReports] = useState<CrashSummaryPreview[]>([]);
 
   const coord = snapshot.coord;
@@ -145,8 +145,8 @@ export function RoomWorkbench() {
   }, []);
 
   const handleOpenInvite = () => {
-    setInviteOpen(true);
-    void ipcClient.inviteList().catch(() => {});
+    openModal("invite");
+    void ipcClient.inviteList().catch((err) => showToast(extractErrorMessage(err), "warn"));
   };
 
   const handleCreateInvite = async (opts: CreateInviteOptions) => {
@@ -179,18 +179,20 @@ export function RoomWorkbench() {
   };
 
   const handleOpenCrashConsent = async () => {
+    const roomIdentity = snapshot.imgBaseUrl;
     try {
       const list = await ipcClient.crashListReports();
+      if (useAppStore.getState().snapshot.imgBaseUrl !== roomIdentity) return;
       setCrashReports(list);
       if (list.length === 0) { showToast("本地暂无未处理的崩溃摘要", "info"); return; }
-      setCrashModalOpen(true);
+      openModal("crash");
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
     }
   };
 
   const handleCrashDecision = (decision: CrashUploadDecision) => {
-    setCrashModalOpen(false);
+    closeModal();
     if (decision === "deny") showToast("本地保留，不上传崩溃摘要", "info");
     else showToast("崩溃摘要上传服务未开放，未上传任何内容", "warn");
   };
@@ -199,7 +201,7 @@ export function RoomWorkbench() {
     try {
       await ipcClient.crashClearReports();
       setCrashReports([]);
-      setCrashModalOpen(false);
+      closeModal();
       showToast("已清空本地崩溃摘要记录", "info");
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
@@ -411,6 +413,8 @@ export function RoomWorkbench() {
             type="button"
             className="ll-btn sm ghost"
             data-testid="topbar-invite-btn"
+            disabled={isReconnecting || (isTauriRuntime() && coord?.coordinatorPeerId !== snapshot.selfPeerId)}
+            title="仅房间协调者可管理邀请和入房审批"
             onClick={handleOpenInvite}
           >
             <Ticket size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -908,8 +912,8 @@ export function RoomWorkbench() {
 
       {/* Invite & Entry Approval Modal */}
       <InviteCodeModal
-        open={inviteOpen}
-        onOpenChange={setInviteOpen}
+        open={activeModal === "invite"}
+        onOpenChange={(open) => { if (!open) closeModal(); }}
         invites={invites}
         entryApprovalEnabled={entryApprovalEnabled}
         onCreateInvite={handleCreateInvite}
@@ -919,14 +923,14 @@ export function RoomWorkbench() {
 
       {/* Privacy-First Sanitized Crash Consent Modal */}
       <CrashConsentModal
-        open={crashModalOpen}
+        open={activeModal === "crash"}
         summary={crashReports[0] ?? null}
         localReports={crashReports}
         localReportCount={crashReports.length}
         uploadAvailable={false}
         onDecision={handleCrashDecision}
         onClearLocalLogs={() => void handleClearCrashReports()}
-        onClose={() => setCrashModalOpen(false)}
+        onClose={closeModal}
       />
     </div>
   );
