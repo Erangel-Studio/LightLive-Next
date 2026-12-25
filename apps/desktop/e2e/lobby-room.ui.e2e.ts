@@ -83,6 +83,14 @@ test("minimum-width controls remain clickable and immersive controls are not hid
   await page.getByRole("button", { name: "画面全屏 (F)", exact: true }).click();
   await page.getByTestId("fullscreen-stage-root").waitFor();
   const hud = page.getByTestId("fullscreen-hud");
+  const toast = page.getByTestId("ll-toast");
+  await expect(toast).toContainText("屏幕共享已开启");
+  expect(await toast.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const hudRect = document.querySelector(".ll-fullscreen-hud")!.getBoundingClientRect();
+    return rect.bottom <= hudRect.top && getComputedStyle(node).pointerEvents === "none"
+      && node.getAttribute("data-theme") === "dark";
+  })).toBe(true);
   await page.mouse.move(20, 50);
   await expect(hud).toHaveClass(/is-hidden/, { timeout: 5000 });
   // Tab sees the HUD again and the focused control remains visible after idle.

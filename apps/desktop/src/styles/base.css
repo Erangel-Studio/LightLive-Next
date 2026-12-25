@@ -1594,6 +1594,8 @@ textarea {
   bottom: calc(var(--ll-dock-h) + 16px);
   transform: translateX(-50%);
   z-index: var(--ll-z-toast);
+  pointer-events: none;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1607,6 +1609,16 @@ textarea {
   font-size: var(--ll-text-sm);
   font-weight: var(--ll-weight-medium);
 }
+
+/* Never cover sharing footer/HUD controls, including narrow wrapped HUD and stats. */
+.ll-toast.is-sharing { bottom: calc(var(--ll-dock-h) + 60px); }
+.ll-toast.is-fullscreen { bottom: 116px; }
+.ll-toast.is-fullscreen.has-chat {
+  left: calc((100% - var(--ll-sidebar-w)) / 2);
+  max-width: min(520px, calc(100vw - var(--ll-sidebar-w) - 48px));
+  bottom: 152px;
+}
+.ll-toast.is-fullscreen.has-stats { bottom: 188px; }
 
 .ll-toast.tone-warn {
   background: var(--ll-warn-soft);
