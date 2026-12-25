@@ -1,0 +1,369 @@
+name: Release Build & R2 Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Update release channel'
+        required: true
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - beta
+      publish_r2:
+        description: 'Sign latest.json and upload release artifacts to Cloudflare R2'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-rust:
+    name: Rust Check & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy & Test workspace crates
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace -- --nocapture
+
+      - name: Check & Test Tauri desktop shell
+        run: |
+          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --nocapture
+
+  test-js:
+    name: Frontend & Worker Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install workspace JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Worker signaling tests
+        run: pnpm --filter signaling --if-present test
+
+      - name: Run Desktop frontend typecheck & tests
+        run: |
+          pnpm --filter desktop --if-present typecheck
+          pnpm --filter desktop --if-present test
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.platform_key }})
+    needs: [test-rust, test-js]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform_key: windows-x64
+            target: x86_64-pc-windows-msvc
+          - os: macos-14
+            platform_key: macos-aarch64
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> apps/desktop/src-tauri/target
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('apps/desktop/src-tauri/tauri.conf.json','utf8')).version)")"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install JS dependencies & build frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter desktop build
+
+      - name: Build Tauri bundle (Windows x64 NSIS)
+        if: matrix.platform_key == 'windows-x64'
+        shell: pwsh
+        env:
+          LL_UPDATE_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+        run: |
+          pnpm --filter desktop tauri build --target ${{ matrix.target }} --bundles nsis
+          $outDir = "dist-artifacts/windows-x64"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $nsis = Get-ChildItem "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found" }
+          $dest = Join-Path $outDir "LightLive-${{ steps.ver.outputs.version }}-Windows-x64-setup.exe"
+          Copy-Item $nsis.FullName $dest
+          $sizeBytes = (Get-Item $dest).Length
+          Write-Host "Windows NSIS size: $sizeBytes bytes"
+          if ($sizeBytes -gt 36700160) {
+            Write-Warning "Windows installer exceeded 35 MiB target budget ($sizeBytes bytes)"
+          }
+
+      - name: Build Tauri bundle (macOS arm64 .app.zip + .pkg)
+        if: matrix.platform_key == 'macos-aarch64'
+        shell: bash
+        env:
+          LL_UPDATE_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+        run: |
+          pnpm --filter desktop tauri build --target ${{ matrix.target }} --bundles app
+          OUT_DIR="dist-artifacts/macos-aarch64"
+          mkdir -p "${OUT_DIR}"
+          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/LightLive.app"
+          test -d "${APP_PATH}"
+          VERSION="${{ steps.ver.outputs.version }}"
+
+          # 1. Create distributable .app.zip
+          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${OUT_DIR}/LightLive-${VERSION}-macOS-arm64.app.zip"
+
+          # 2. Build unsigned/signed .pkg targeting /Applications
+          PKG_PATH="${OUT_DIR}/LightLive-${VERSION}-macOS-arm64.pkg"
+          productbuild \
+            --component "${APP_PATH}" /Applications \
+            --identifier studio.erangel.lightlive \
+            --version "${VERSION}" \
+            "${PKG_PATH}"
+
+          PKG_SIZE=$(stat -f%z "${PKG_PATH}")
+          echo "macOS .pkg size: ${PKG_SIZE} bytes"
+          if [ "${PKG_SIZE}" -gt 36700160 ]; then
+            echo "::warning::macOS .pkg exceeded 35 MiB target budget (${PKG_SIZE} bytes)"
+          fi
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightlive-${{ matrix.platform_key }}
+          path: dist-artifacts/${{ matrix.platform_key }}/*
+          retention-days: 14
+
+  sign-and-publish-r2:
+    name: Sign latest.json & Upload to R2
+    needs: [build-desktop]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_r2 == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download Windows & macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Generate and Ed25519-sign canonical latest.json
+        id: manifest
+        env:
+          UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.UPDATE_ED25519_PRIVATE_KEY }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          RELEASE_CHANNEL: ${{ inputs.channel || (contains(github.ref, '-') && 'beta' || 'stable') }}
+        run: |
+          if [ -z "${UPDATE_ED25519_PRIVATE_KEY}" ]; then
+            echo "::error::Missing secret UPDATE_ED25519_PRIVATE_KEY"
+            exit 1
+          fi
+          if [ -z "${R2_PUBLIC_BASE_URL}" ]; then
+            echo "::error::Missing repository variable R2_PUBLIC_BASE_URL"
+            exit 1
+          fi
+
+          node - <<'EOF'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const ref = process.env.GITHUB_REF || '';
+          const version = ref.startsWith('refs/tags/v')
+            ? ref.slice('refs/tags/v'.length)
+            : JSON.parse(fs.readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8')).version;
+          const channel = process.env.RELEASE_CHANNEL || 'stable';
+          const baseUrl = process.env.R2_PUBLIC_BASE_URL.replace(/\/+$/, '');
+          if (!baseUrl.startsWith('https://')) {
+            throw new Error('R2_PUBLIC_BASE_URL must use https://');
+          }
+
+          const winFile = `LightLive-${version}-Windows-x64-setup.exe`;
+          const macPkgFile = `LightLive-${version}-macOS-arm64.pkg`;
+          const winPath = path.join('release-artifacts', 'lightlive-windows-x64', winFile);
+          const macPkgPath = path.join('release-artifacts', 'lightlive-macos-aarch64', macPkgFile);
+
+          function hashAndSize(filePath) {
+            const buf = fs.readFileSync(filePath);
+            return {
+              sizeBytes: buf.length,
+              sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+            };
+          }
+
+          const winMeta = hashAndSize(winPath);
+          const macMeta = hashAndSize(macPkgPath);
+
+          const manifest = {
+            schemaVersion: 1,
+            channel,
+            version,
+            publishedAtMs: Date.now(),
+            notesMd: `LightLive ${version}`,
+            assets: {
+              'windows-x64': {
+                fileName: winFile,
+                url: `${baseUrl}/${channel}/${version}/${winFile}`,
+                sizeBytes: winMeta.sizeBytes,
+                sha256: winMeta.sha256,
+              },
+              'macos-aarch64': {
+                fileName: macPkgFile,
+                url: `${baseUrl}/${channel}/${version}/${macPkgFile}`,
+                sizeBytes: macMeta.sizeBytes,
+                sha256: macMeta.sha256,
+              },
+            },
+          };
+
+          function canonicalize(value) {
+            if (Array.isArray(value)) return value.map(canonicalize);
+            if (value && typeof value === 'object') {
+              const out = {};
+              for (const key of Object.keys(value).sort()) {
+                out[key] = canonicalize(value[key]);
+              }
+              return out;
+            }
+            return value;
+          }
+
+          const canonicalPayload = Buffer.from(JSON.stringify(canonicalize(manifest)), 'utf8');
+          const rawKey = process.env.UPDATE_ED25519_PRIVATE_KEY.trim();
+          const keyObj = rawKey.includes('BEGIN PRIVATE KEY')
+            ? crypto.createPrivateKey(rawKey)
+            : crypto.createPrivateKey({
+                key: Buffer.concat([
+                  // PKCS#8 Ed25519 private key prefix for 32-byte raw seed
+                  Buffer.from('302e020100300506032b657004220420', 'hex'),
+                  Buffer.from(rawKey, 'base64'),
+                ]),
+                format: 'der',
+                type: 'pkcs8',
+              });
+
+          const sig = crypto.sign(null, canonicalPayload, keyObj);
+          const pubKey = crypto.createPublicKey(keyObj);
+          if (!crypto.verify(null, canonicalPayload, pubKey, sig)) {
+            throw new Error('Self-verification of Ed25519 manifest signature failed');
+          }
+
+          manifest.signatureEd25519 = sig.toString('base64');
+          fs.mkdirSync('release-artifacts/publish', { recursive: true });
+          fs.writeFileSync(
+            'release-artifacts/publish/latest.json',
+            JSON.stringify(manifest, null, 2) + '\n',
+            'utf8',
+          );
+          fs.writeFileSync(
+            'release-artifacts/publish/SHA256SUMS.txt',
+            `${winMeta.sha256}  ${winFile}\n${macMeta.sha256}  ${macPkgFile}\n`,
+            'utf8',
+          );
+          console.log(`Signed latest.json for ${channel}/${version}`);
+          EOF
+
+          VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('release-artifacts/publish/latest.json','utf8')).version)")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "channel=${RELEASE_CHANNEL}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload installers first, then latest.json to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          CHANNEL: ${{ steps.manifest.outputs.channel }}
+          VERSION: ${{ steps.manifest.outputs.version }}
+        run: |
+          test -n "${R2_ENDPOINT}"
+          test -n "${R2_BUCKET}"
+          WIN_FILE="LightLive-${VERSION}-Windows-x64-setup.exe"
+          MAC_PKG="LightLive-${VERSION}-macOS-arm64.pkg"
+          MAC_ZIP="LightLive-${VERSION}-macOS-arm64.app.zip"
+
+          # Upload binary installers before updating latest.json so clients never see a broken link.
+          aws s3 cp "release-artifacts/lightlive-windows-x64/${WIN_FILE}" \
+            "s3://${R2_BUCKET}/${CHANNEL}/${VERSION}/${WIN_FILE}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          aws s3 cp "release-artifacts/lightlive-macos-aarch64/${MAC_PKG}" \
+            "s3://${R2_BUCKET}/${CHANNEL}/${VERSION}/${MAC_PKG}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          aws s3 cp "release-artifacts/lightlive-macos-aarch64/${MAC_ZIP}" \
+            "s3://${R2_BUCKET}/${CHANNEL}/${VERSION}/${MAC_ZIP}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          aws s3 cp "release-artifacts/publish/SHA256SUMS.txt" \
+            "s3://${R2_BUCKET}/${CHANNEL}/${VERSION}/SHA256SUMS.txt" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "text/plain; charset=utf-8"
+
+          # Publish latest.json last with short cache TTL
+          aws s3 cp "release-artifacts/publish/latest.json" \
+            "s3://${R2_BUCKET}/${CHANNEL}/latest.json" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "public, max-age=60"
