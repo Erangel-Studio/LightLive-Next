@@ -21,7 +21,7 @@ on:
         type: boolean
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -381,3 +381,52 @@ jobs:
             --remote \
             --content-type "application/json; charset=utf-8" \
             --cache-control "public, max-age=60"
+
+  publish-github-release:
+    name: Create / Update GitHub Release
+    needs: [build-desktop]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows & macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Compute SHA256SUMS and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          WIN_FILE="release-artifacts/lightlive-windows-x64/LightLive-${VERSION}-Windows-x64-setup.exe"
+          MAC_PKG="release-artifacts/lightlive-macos-aarch64/LightLive-${VERSION}-macOS-arm64.pkg"
+          MAC_ZIP="release-artifacts/lightlive-macos-aarch64/LightLive-${VERSION}-macOS-arm64.app.zip"
+
+          mkdir -p release-artifacts/gh-release
+          cp "${WIN_FILE}" "${MAC_PKG}" "${MAC_ZIP}" release-artifacts/gh-release/
+          (
+            cd release-artifacts/gh-release
+            sha256sum "LightLive-${VERSION}-Windows-x64-setup.exe" \
+                      "LightLive-${VERSION}-macOS-arm64.pkg" \
+                      "LightLive-${VERSION}-macOS-arm64.app.zip" > SHA256SUMS.txt
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "release-artifacts/gh-release/LightLive-${VERSION}-Windows-x64-setup.exe" \
+              "release-artifacts/gh-release/LightLive-${VERSION}-macOS-arm64.pkg" \
+              "release-artifacts/gh-release/LightLive-${VERSION}-macOS-arm64.app.zip" \
+              "release-artifacts/gh-release/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "release-artifacts/gh-release/LightLive-${VERSION}-Windows-x64-setup.exe" \
+              "release-artifacts/gh-release/LightLive-${VERSION}-macOS-arm64.pkg" \
+              "release-artifacts/gh-release/LightLive-${VERSION}-macOS-arm64.app.zip" \
+              "release-artifacts/gh-release/SHA256SUMS.txt" \
+              --title "LightLive ${TAG}" \
+              --generate-notes
+          fi
