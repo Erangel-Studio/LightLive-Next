@@ -2780,6 +2780,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn manual_reconnect_keeps_existing_chat_and_mutes() {
+        let (rt, dir) = test_runtime("reconnect");
+        room_join_impl(&rt, "TEAM-ABC".into(), Some("Alice".into())).await.unwrap();
+        {
+            let mut session = rt.session.write().unwrap();
+            let peer = session.self_peer_id.clone().unwrap();
+            session.chat.push_text("msg-retained".into(), peer, 0, "existing".into(), &[], false).unwrap();
+            session.local_voice.muted = false;
+        }
+        let snapshot = room_reset_reconnect_impl(&rt).await.unwrap();
+        assert_eq!(snapshot.phase, RoomPhase::Active);
+        assert!(snapshot.local_voice.muted);
+        assert_eq!(snapshot.chat.messages.len(), 1);
+        assert_eq!(snapshot.chat.messages[0].msg_id, "msg-retained");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn settings_failure_preserves_previous_memory_value() {
         let (rt, dir) = test_runtime("settings-failure");
