@@ -558,8 +558,9 @@ function isShareSourceKind(value: unknown): value is ShareSourceKind {
 export function isValidScopeMask(value: unknown): value is ControlScopeMask {
   return (
     typeof value === "number" &&
-    Number.isInteger(value) &&
+    Number.isSafeInteger(value) &&
     value >= 0 &&
+    value <= SCOPE_VALID_MASK &&
     (value & ~SCOPE_VALID_MASK) === 0
   );
 }
@@ -664,14 +665,18 @@ export function validateRtcSignalPayload(value: unknown): RtcSignalPayload | nul
   if (!isNonNegativeInt(value.mediaEpoch)) return null;
   if (value.kind !== "offer" && value.kind !== "answer" && value.kind !== "ice") return null;
   if (!("data" in value)) return null;
-  if (value.dtlsProof !== undefined && typeof value.dtlsProof !== "string") return null;
+  // ICE carries no SDP fingerprint, and Rust Option can serialize absence as null.
+  // Never turn a missing SDP proof into an authenticated offer or answer.
+  const proof = value.dtlsProof ?? undefined;
+  if (proof !== undefined && (typeof proof !== "string" || proof.trim().length === 0)) return null;
+  if (value.kind !== "ice" && proof === undefined) return null;
   return {
     toPeerId: value.toPeerId,
     fromPeerId: typeof value.fromPeerId === "string" ? value.fromPeerId : undefined,
     mediaEpoch: value.mediaEpoch,
     kind: value.kind,
     data: value.data,
-    dtlsProof: value.dtlsProof,
+    dtlsProof: proof,
   };
 }
 

@@ -436,6 +436,7 @@ describe("V3 Entry Approval Waiting Lobby & Zero-Leakage Security Invariant", ()
       mediaEpoch: 1,
       kind: "offer",
       data: { sdp: "v=0 secret-sdp" },
+      dtlsProof: "fixture-proof",
     });
     const bobRtc = await bob.client.nextOfType("rtc_signal");
     expect(bobRtc.type).toBe("rtc_signal");
@@ -470,8 +471,10 @@ describe("V3 Entry Approval Waiting Lobby & Zero-Leakage Security Invariant", ()
     );
     expect(forbiddenReceivedTypes).toEqual([]);
 
-    // Bob approves Charlie -> Charlie is promoted to full authenticated peer
-    bob.client.send("entry_decide", { requestId, decision: "approve" });
+    // Only the coordinator may decide; rejection does not consume the request.
+    bob.client.send("entry_decide", { requestId, decision: "approve" }, { reqId: "not-coordinator" });
+    expect((await bob.client.nextOfType<ErrorPayload>("error")).reqId).toBe("not-coordinator");
+    alice.client.send("entry_decide", { requestId, decision: "approve" });
 
     const charlieWelcome = await charlie.nextOfType<WelcomePayload>("welcome");
     expect(charlieWelcome.payload.selfPeerId).toBeTruthy();
@@ -487,7 +490,7 @@ describe("V3 Entry Approval Waiting Lobby & Zero-Leakage Security Invariant", ()
     const aliceResolved = await alice.client.nextOfType<EntryResolvedPayload>("entry_resolved");
     expect(aliceResolved.payload.requestId).toBe(requestId);
     expect(aliceResolved.payload.decision).toBe("approved");
-    expect(aliceResolved.payload.decidedByPeerId).toBe(bob.peerId);
+    expect(aliceResolved.payload.decidedByPeerId).toBe(alice.peerId);
 
     // Promoted Charlie can now participate normally
     charlie.send("voice_state", { muted: false });

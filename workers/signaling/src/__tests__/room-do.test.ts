@@ -1,6 +1,8 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  isValidScopeMask,
+  validateRtcSignalPayload,
   type ErrorPayload,
   type PeerCapabilities,
   type RoomCoordSnapshot,
@@ -362,6 +364,38 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     p1Resumed.client.close();
     p2.client.close();
     forger.client.close();
+  });
+
+  it("does not restore gamepad or pending consent on resume; host reset to L1 drops pending consent", async () => {
+    const roomId = makeRoomId("consent_lifecycle");
+    const host = await joinPeer(roomId);
+    const viewer = await joinPeer(roomId);
+    const third = await joinPeer(roomId);
+    const snapshotAfter = async (reason: string) => {
+      for (;;) {
+        const { payload } = await host.client.nextOfType<StateSyncPayload>("state_sync");
+        if (payload.reason === reason) return payload.snapshot;
+      }
+    };
+    host.client.send("share_start", DISPLAY_SHARE);
+    await snapshotAfter("share_start");
+    host.client.send("ctrl_grant_direct", { controllerPeerId: viewer.peerId, grantedScope: SCOPE_GAMEPAD });
+    const assigned = await snapshotAfter("ctrl_grant_direct");
+    expect(assigned.control.gamepadSlots.map(s => s.peerId)).toEqual([viewer.peerId]);
+    viewer.client.send("ctrl_req", { targetPeerId: host.peerId, requestedScope: SCOPE_KM });
+    await snapshotAfter("ctrl_req");
+    const resumed = await joinPeer(roomId, { resumePeerId: viewer.peerId, resumeToken: viewer.resumeToken });
+    expect(resumed.snapshot.control).toMatchObject({ status: "none", pendingRequest: null, gamepadSlots: [], grantedScope: 0 });
+    expect(resumed.snapshot.peers.find(p => p.peerId === viewer.peerId)?.voiceMuted).toBe(true);
+    host.client.send("ctrl_grant_direct", { controllerPeerId: resumed.peerId, grantedScope: SCOPE_KM });
+    const active = await snapshotAfter("ctrl_grant_direct");
+    third.client.send("ctrl_req", { targetPeerId: host.peerId, requestedScope: SCOPE_GAMEPAD });
+    expect((await snapshotAfter("ctrl_req")).control.pendingRequest).not.toBeNull();
+    host.client.send("ctrl_revoke", { controlEpoch: active.control.controlEpoch, reason: "user", nextLevel: "L1" });
+    const idle = await snapshotAfter("ctrl_revoke");
+    expect(idle.share.status).toBe("idle");
+    expect(idle.control).toMatchObject({ status: "none", pendingRequest: null, gamepadSlots: [], grantedScope: 0 });
+    for (const peer of [host, resumed, third]) peer.client.close();
   });
 
   it("supports 2-phase atomic swap_share commit and zero-interruption cancel", async () => {
@@ -764,13 +798,33 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     expect(afterSwitch.payload.snapshot.control.controlEpoch).toBe(epochBeforeSwitch + 1);
     expect(afterSwitch.payload.snapshot.share.sourceDisplayId).toBe("DISPLAY-2");
 
-    // Orphan recovery via share_takeover_coord resets share back to idle.
+    // Neither a regular peer nor the coordinator can interrupt a live owner.
     p2.client.send("share_takeover_coord", { reason: "orphan_recovery" });
-    const recovered = await p1.client.nextOfType<StateSyncPayload>("state_sync");
-    await p2.client.nextOfType<StateSyncPayload>("state_sync");
-    expect(recovered.payload.snapshot.share.status).toBe("idle");
+    expect((await p2.client.nextOfType<ErrorPayload>("error")).payload.code).toBe("LL_E_INVALID_STATE");
+    p1.client.send("share_takeover_coord", { reason: "orphan_recovery" });
+    expect((await p1.client.nextOfType<ErrorPayload>("error")).payload.code).toBe("LL_E_SHARE_COORD_LOCKED");
 
     p1.client.close();
     p2.client.close();
+  });
+});
+
+
+describe("wire field validation", () => {
+  it("accepts nullable ICE proof but requires a proof on SDP", () => {
+    const rtc = { toPeerId: "test-peer", mediaEpoch: 1, data: {} };
+    for (const proof of [null, undefined]) {
+      expect(validateRtcSignalPayload({ ...rtc, kind: "ice", dtlsProof: proof })?.kind).toBe("ice");
+      for (const kind of ["offer", "answer"]) {
+        expect(validateRtcSignalPayload({ ...rtc, kind, dtlsProof: proof })).toBeNull();
+      }
+    }
+  });
+
+  it("accepts only assigned scope bits on the wire", () => {
+    for (const scope of [0, 1, 2, 3]) expect(isValidScopeMask(scope)).toBe(true);
+    for (const scope of [4, -1, 1.5, 2 ** 32, 2 ** 32 + 1, Number.MAX_SAFE_INTEGER]) {
+      expect(isValidScopeMask(scope)).toBe(false);
+    }
   });
 });
