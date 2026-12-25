@@ -560,7 +560,7 @@ mod tests {
                 _ = media_tick.tick() => {
                     // Real-time PCM source needs 480 samples every 10 ms; video ~33 ms.
                     submitted_audio += usize::from(engine_a.push_mic_audio_frame(&tone).await);
-                    if tick_index % 3 == 0 {
+                    if tick_index.is_multiple_of(3) {
                         submitted_video += usize::from(engine_a.push_bgra_video_frame(
                             width, height, &bgra, origin_us + (frame_index + 1) * 33_333,
                         ));
@@ -615,7 +615,7 @@ mod tests {
             Some(peer_a.as_str())
         );
         assert_eq!(snap_cancel.share.share_epoch, epoch1);
-        assert!(engine_a.share_epoch() == epoch1);
+        assert_eq!(engine_a.share_epoch(), epoch1);
 
         // A canceled swap does not revoke the existing owner; a subsequent successful
         // swap MUST revoke the old source and deliver only the new sender's epoch.
