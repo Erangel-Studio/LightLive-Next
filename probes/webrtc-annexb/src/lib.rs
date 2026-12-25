@@ -269,9 +269,11 @@ mod tests {
         assert!(codec_str.starts_with("avc1."), "Bad codec string: {codec_str}");
 
         // Persist captured keyframe for WebCodecs VideoDecoder headless verification
-        std::fs::write("/tmp/ll_w0_1_h264_keyframe.bin", &kf.payload)
+        let tmp_dir = std::env::temp_dir();
+        std::fs::write(tmp_dir.join("ll_w0_1_h264_keyframe.bin"), &kf.payload)
             .expect("write keyframe bin");
-        std::fs::write("/tmp/ll_w0_1_codec.txt", &codec_str).expect("write codec txt");
+        std::fs::write(tmp_dir.join("ll_w0_1_codec.txt"), &codec_str)
+            .expect("write codec txt");
 
         ice_s2r.abort();
         ice_r2s.abort();
