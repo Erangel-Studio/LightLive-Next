@@ -13,6 +13,7 @@ pub mod ffi {
         fn set_next_decoder_tap_source(source: u64);
         fn request_decoder_keyframe(source: u64);
         fn forget_decoder_source(source: u64);
+        fn generate_tap_sender_keyframe(source: u64) -> bool;
         fn clear_encoded_video_tap();
         fn is_encoded_video_tap_enabled() -> bool;
     }

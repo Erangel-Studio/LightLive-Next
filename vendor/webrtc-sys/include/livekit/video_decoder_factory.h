@@ -24,7 +24,7 @@
 namespace livekit_ffi {
 class VideoDecoderFactory : public webrtc::VideoDecoderFactory {
  public:
-  VideoDecoderFactory();
+  explicit VideoDecoderFactory(uint64_t tap_source = 0);
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override;
 

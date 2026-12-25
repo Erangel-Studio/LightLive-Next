@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <map>
 #include <vector>
 
 #include "absl/strings/match.h"
@@ -36,6 +37,7 @@ std::optional<EncodedTapCallback> g_tap_cb;
 using BoundTapCallback = rust::Fn<void(uint64_t, uint8_t, bool, uint16_t, uint16_t, uint64_t, rust::Slice<const uint8_t>)>;
 std::optional<BoundTapCallback> g_bound_cb;
 std::set<uint64_t> g_pending_keyframes;
+std::map<uint64_t, webrtc::scoped_refptr<webrtc::RtpSenderInterface>> g_video_senders;
 thread_local uint64_t g_next_source = 0;
 
 uint8_t CodecByteFromName(const std::string& name) {
@@ -204,17 +206,43 @@ void request_decoder_keyframe(uint64_t source) {
   std::lock_guard<std::mutex> lock(g_tap_mutex);
   g_pending_keyframes.insert(source);
 }
+void register_tap_video_sender(uint64_t source, webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender) {
+  if (source == 0) return;
+  webrtc::scoped_refptr<webrtc::RtpSenderInterface> previous;
+  {
+    std::lock_guard<std::mutex> lock(g_tap_mutex);
+    auto it = g_video_senders.find(source);
+    if (it != g_video_senders.end()) { previous = std::move(it->second); g_video_senders.erase(it); }
+    if (sender) g_video_senders.emplace(source, std::move(sender));
+  }
+}
+bool generate_tap_sender_keyframe(uint64_t source) {
+  webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender;
+  {
+    std::lock_guard<std::mutex> lock(g_tap_mutex);
+    auto it = g_video_senders.find(source);
+    if (it != g_video_senders.end()) sender = it->second;
+  }
+  return sender && sender->GenerateKeyFrame({}).ok();
+}
 void forget_decoder_source(uint64_t source) {
-  std::lock_guard<std::mutex> lock(g_tap_mutex);
-  g_pending_keyframes.erase(source);
+  {
+    std::lock_guard<std::mutex> lock(g_tap_mutex);
+    g_pending_keyframes.erase(source);
+  }
+  register_tap_video_sender(source, nullptr);
 }
 
 void clear_encoded_video_tap() {
-  std::lock_guard<std::mutex> lock(g_tap_mutex);
-  g_tap_enabled.store(false, std::memory_order_release);
-  g_tap_cb.reset();
-  g_bound_cb.reset();
-  g_pending_keyframes.clear();
+  decltype(g_video_senders) senders;
+  {
+    std::lock_guard<std::mutex> lock(g_tap_mutex);
+    g_tap_enabled.store(false, std::memory_order_release);
+    g_tap_cb.reset();
+    g_bound_cb.reset();
+    g_pending_keyframes.clear();
+    senders.swap(g_video_senders);
+  }
 }
 
 bool is_encoded_video_tap_enabled() {

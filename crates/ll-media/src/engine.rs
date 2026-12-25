@@ -696,6 +696,12 @@ impl MediaEnginePort for MediaEngine {
                 share_audio_source: self.share_audio_source.clone(),
                 share_owner: Arc::clone(&self.share_owner),
                 remote_share_audio_cb: Arc::clone(&self.remote_share_audio_cb),
+                tap_source: source_tag,
+                local_peer_id: auth
+                    .as_ref()
+                    .expect("authenticated peer")
+                    .self_peer_id
+                    .clone(),
                 remote_audio_cb: Arc::clone(&self.remote_audio_cb),
                 chat_session: Arc::clone(&self.chat_session),
                 bitrate_controller: Arc::clone(&self.bitrate_controller),
@@ -797,19 +803,31 @@ impl MediaEnginePort for MediaEngine {
         let count = self.keyframe_requests.fetch_add(1, Ordering::AcqRel) + 1;
         debug!(count, "keyframe requested");
         self.video_tap.reset_stream_config();
-        self.video_tap.request_remote_keyframe();
-
-        // Re-apply sender parameters if sharing locally to nudge encoder reconfiguration.
-        let (share_preset, source_res) = {
-            let rt = self.runtime.read().expect("runtime rwlock poisoned");
-            (
-                rt.share_preset,
-                rt.video_source.as_ref().map(|s| s.video_resolution()),
-            )
+        let owner = self.share_owner.read().ok().and_then(|g| g.clone());
+        let Some(owner_id) = owner else {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "no active share",
+            ));
         };
+        let epoch = self.share_epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        let local = self.owner_is_local(Some(&owner_id));
         let peers = self.peers.lock().await;
-        for session in peers.values() {
-            let _ = session.apply_video_preset(share_preset, source_res.clone());
+        if local {
+            for session in peers.values() {
+                let _ = session.generate_local_keyframe();
+            }
+        } else {
+            // Decoder fallback requests an RTCP keyframe on the next inbound frame;
+            // this reliable control path also requests it while the decoder is idle.
+            self.video_tap.request_remote_keyframe();
+            peers
+                .get(&owner_id)
+                .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?
+                .request_remote_keyframe(epoch)?;
         }
         Ok(())
     }
@@ -1466,7 +1484,10 @@ mod tests {
             .set_viewer_preset(&"peer_1".to_owned(), QualityPresetId::Saver720p30)
             .await
             .expect("set_viewer_preset");
-        engine.request_keyframe().await.expect("request_keyframe");
+        assert!(
+            engine.request_keyframe().await.is_err(),
+            "no active share must not report a successful keyframe request"
+        );
         assert_eq!(engine.keyframe_request_count(), 1);
 
         // Disconnecting frees a slot
@@ -1479,6 +1500,83 @@ mod tests {
         engine.shutdown_all().await;
     }
 
+    #[tokio::test]
+    async fn loopback_voice_and_share_pcm_are_independently_received() {
+        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("AudioWireRoomKey#2026", "peer_a")),
+            ..Default::default()
+        }));
+        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("AudioWireRoomKey#2026", "peer_b")),
+            ..Default::default()
+        }));
+        let voice = Arc::new(AtomicU64::new(0));
+        let share = Arc::new(AtomicU64::new(0));
+        let v = Arc::clone(&voice);
+        engine_b.set_remote_audio_callback(Some(Arc::new(move |peer, data, rate, channels| {
+            if peer == "peer_a"
+                && rate == 48_000
+                && channels == 1
+                && data.iter().any(|x| x.unsigned_abs() > 100)
+            {
+                v.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+        let v = Arc::clone(&share);
+        engine_b.set_remote_share_audio_callback(Some(Arc::new(
+            move |peer, data, rate, channels| {
+                if peer == "peer_a"
+                    && rate == 48_000
+                    && channels == 1
+                    && data.iter().any(|x| x.unsigned_abs() > 100)
+                {
+                    v.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        )));
+        let a_rx = engine_a.take_outbound_signals().unwrap();
+        let b_rx = engine_b.take_outbound_signals().unwrap();
+        engine_a.set_share_owner(1, Some(&"peer_a".to_owned()));
+        engine_b.set_share_owner(1, Some(&"peer_a".to_owned()));
+        engine_a.set_share_audio_active(true);
+        engine_b
+            .connect_peer(&"peer_a".to_owned(), true)
+            .await
+            .unwrap();
+        engine_a
+            .connect_peer(&"peer_b".to_owned(), false)
+            .await
+            .unwrap();
+        let (h1, h2) = spawn_signal_bridge(
+            Arc::clone(&engine_a),
+            Arc::clone(&engine_b),
+            a_rx,
+            b_rx,
+            "peer_a".to_owned(),
+            "peer_b".to_owned(),
+        );
+        for seq in 0..500 {
+            let frame: Vec<i16> = (0..480)
+                .map(|i| {
+                    (f64::sin((seq * 480 + i) as f64 * 440.0 * std::f64::consts::TAU / 48000.0)
+                        * 10000.0) as i16
+                })
+                .collect();
+            engine_a.push_mic_audio_frame(&frame).await;
+            engine_a.push_share_audio_frame(&frame).await;
+            if voice.load(Ordering::Acquire) > 0 && share.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let v = voice.load(Ordering::Acquire);
+        let s = share.load(Ordering::Acquire);
+        engine_a.shutdown_all().await;
+        engine_b.shutdown_all().await;
+        h1.abort();
+        h2.abort();
+        assert!(v > 0 && s > 0, "voice frames {v}, share frames {s}");
+    }
     #[tokio::test]
     async fn loopback_h264_annexb_video_frame_packet_emitted() {
         let auth_a = make_auth("VideoTapRoomKey7", "peer_a");

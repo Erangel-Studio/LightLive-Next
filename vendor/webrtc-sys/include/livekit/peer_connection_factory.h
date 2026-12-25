@@ -96,6 +96,7 @@ class PeerConnectionFactory {
   // long as peer_factory_ does.
   const VideoEncoderFactory* video_encoder_factory_ = nullptr;
   webrtc::Environment env_;
+  uint64_t tap_source_ = 0;
 };
 
 std::shared_ptr<PeerConnectionFactory> create_peer_connection_factory();
