@@ -1,0 +1,1244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>轻播 LightLive-Next · 桌面端交互式页面原型（定稿）</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: transparent;
+    color: var(--foreground, #18181b);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    font-size: 13px; line-height: 1.5;
+  }
+
+  .wf-root {
+    --wf-ctrl-surface: var(--card, #ffffff);
+    --wf-ctrl-subtle: var(--muted, #f4f4f5);
+    --wf-ctrl-border: var(--border, #d4d4d8);
+    --wf-ctrl-text: var(--foreground, #18181b);
+    --wf-ctrl-muted: var(--muted-foreground, #71717a);
+    --wf-ctrl-primary: var(--primary, #18181b);
+    --wf-ctrl-primary-fg: var(--primary-foreground, #ffffff);
+    --wf-ctrl-accent: var(--accent, #e4e4e7);
+    --wf-ctrl-accent-fg: var(--accent-foreground, #18181b);
+    --wf-radius: var(--radius, 10px);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+
+  /* Outer Prototype Demo Bar (strictly outside real App UI) */
+  .wf-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 10px 14px;
+    background: var(--wf-ctrl-subtle);
+    border: 1px solid var(--wf-ctrl-border);
+    border-radius: var(--wf-radius);
+  }
+  .wf-demo-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 8px 14px;
+    background: var(--wf-ctrl-surface);
+    border: 1px dashed var(--wf-ctrl-border);
+    border-radius: var(--wf-radius);
+    font-size: 12px; color: var(--wf-ctrl-muted);
+  }
+  .wf-tabs, .wf-subcontrols { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .wf-ctrl-btn {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 10px; border-radius: 7px;
+    border: 1px solid var(--wf-ctrl-border);
+    background: var(--wf-ctrl-surface); color: var(--wf-ctrl-text);
+    font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+  }
+  .wf-ctrl-btn:hover { background: var(--wf-ctrl-accent); color: var(--wf-ctrl-accent-fg); }
+  .wf-ctrl-btn.is-active {
+    background: var(--wf-ctrl-primary); color: var(--wf-ctrl-primary-fg);
+    border-color: var(--wf-ctrl-primary);
+  }
+
+  /* Scoped Theme Tokens inside Mockup Desktop Window */
+  .wf-window {
+    --m-bg: var(--background, #f3f5f8);
+    --m-surface: var(--card, #ffffff);
+    --m-subtle: var(--muted, #ebeff4);
+    --m-border: var(--border, #d5dce4);
+    --m-text: var(--foreground, #18202a);
+    --m-muted: var(--muted-foreground, #5c6b7a);
+    --m-btn-bg: var(--card, #ffffff);
+    --m-btn-hover: var(--accent, #e7ecf2);
+    --m-input-bg: var(--background, #ffffff);
+    --m-msg-bg: var(--muted, #f1f4f8);
+    --m-msg-self: #e5f5f2;
+    --m-msg-self-border: #9fd8cd;
+    --m-video-bg: #0c1117;
+    --m-video-ink: #f1f5f9;
+    --m-video-muted: #94a3b8;
+    --m-ok: #0d9488;
+    --m-warn: #d97706;
+    --m-stop-bg: #334155;
+    --m-stop-ink: #ffffff;
+    --m-danger: #dc2626;
+    --m-banner-takeover-bg: #e6f6f3; --m-banner-takeover-ink: #115e59;
+    --m-banner-control-bg: #eff6ff; --m-banner-control-ink: #1e40af;
+    --m-banner-paused-bg: #fef3c7; --m-banner-paused-ink: #92400e;
+    --m-banner-emergency-bg: #fee2e2; --m-banner-emergency-ink: #991b1b;
+    --m-banner-offline-bg: #fef3c7; --m-banner-offline-ink: #92400e;
+    width: 100%;
+    border: 1.5px solid var(--m-border);
+    border-radius: var(--wf-radius);
+    background: var(--m-surface);
+    color: var(--m-text);
+    overflow: hidden;
+    position: relative;
+  }
+  .wf-window[data-theme="light"] {
+    --m-bg: #f3f5f8; --m-surface: #ffffff; --m-subtle: #ebeff4; --m-border: #d5dce4;
+    --m-text: #18202a; --m-muted: #5c6b7a; --m-btn-bg: #ffffff; --m-btn-hover: #e7ecf2;
+    --m-input-bg: #ffffff; --m-msg-bg: #f1f4f8; --m-msg-self: #e5f5f2; --m-msg-self-border: #9fd8cd;
+    --m-stop-bg: #334155; --m-stop-ink: #ffffff;
+    --m-banner-takeover-bg: #e6f6f3; --m-banner-takeover-ink: #115e59;
+    --m-banner-control-bg: #eff6ff; --m-banner-control-ink: #1e40af;
+    --m-banner-paused-bg: #fef3c7; --m-banner-paused-ink: #92400e;
+    --m-banner-emergency-bg: #fee2e2; --m-banner-emergency-ink: #991b1b;
+    --m-banner-offline-bg: #fef3c7; --m-banner-offline-ink: #92400e;
+    color-scheme: light;
+  }
+  .wf-window[data-theme="dark"] {
+    --m-bg: #10151b; --m-surface: #182028; --m-subtle: #141b22; --m-border: #2e3a46;
+    --m-text: #f1f5f9; --m-muted: #94a3b8; --m-btn-bg: #232f3c; --m-btn-hover: #2f3e4f;
+    --m-input-bg: #0f151b; --m-msg-bg: #212c38; --m-msg-self: #163334; --m-msg-self-border: #255658;
+    --m-stop-bg: #475569; --m-stop-ink: #f8fafc;
+    --m-banner-takeover-bg: #133936; --m-banner-takeover-ink: #ccfbf1;
+    --m-banner-control-bg: #1c2d45; --m-banner-control-ink: #dbeafe;
+    --m-banner-paused-bg: #452e12; --m-banner-paused-ink: #fef3c7;
+    --m-banner-emergency-bg: #4c171c; --m-banner-emergency-ink: #fee2e2;
+    --m-banner-offline-bg: #3f2b12; --m-banner-offline-ink: #fde68a;
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    .wf-window[data-theme="system"] {
+      --m-bg: #10151b; --m-surface: #182028; --m-subtle: #141b22; --m-border: #2e3a46;
+      --m-text: #f1f5f9; --m-muted: #94a3b8; --m-btn-bg: #232f3c; --m-btn-hover: #2f3e4f;
+      --m-input-bg: #0f151b; --m-msg-bg: #212c38; --m-msg-self: #163334; --m-msg-self-border: #255658;
+      --m-stop-bg: #475569; --m-stop-ink: #f8fafc;
+      --m-banner-takeover-bg: #133936; --m-banner-takeover-ink: #ccfbf1;
+      --m-banner-control-bg: #1c2d45; --m-banner-control-ink: #dbeafe;
+      --m-banner-paused-bg: #452e12; --m-banner-paused-ink: #fef3c7;
+      --m-banner-emergency-bg: #4c171c; --m-banner-emergency-ink: #fee2e2;
+      --m-banner-offline-bg: #3f2b12; --m-banner-offline-ink: #fde68a;
+    }
+  }
+
+  /* App Internal Controls */
+  .wf-window .wf-btn {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 5px 10px; border-radius: 7px;
+    border: 1px solid var(--m-border); background: var(--m-btn-bg); color: var(--m-text);
+    font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+  }
+  .wf-window .wf-btn:hover:not(:disabled) { background: var(--m-btn-hover); }
+  .wf-window .wf-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .wf-window .wf-btn.is-active { background: var(--m-text); color: var(--m-surface); border-color: var(--m-text); }
+  .wf-window .wf-btn.is-ok { background: var(--m-ok); color: #fff; border-color: var(--m-ok); }
+  .wf-window .wf-btn.is-warn { background: var(--m-warn); color: #fff; border-color: var(--m-warn); }
+  .wf-window .wf-btn.is-stop { background: var(--m-stop-bg); color: var(--m-stop-ink); border-color: var(--m-stop-bg); }
+  .wf-window .wf-btn.is-danger { background: var(--m-danger); color: #fff; border-color: var(--m-danger); }
+  .wf-window .wf-btn.is-ghost { background: transparent; border-color: transparent; color: var(--m-muted); }
+  .wf-window .wf-btn.is-ghost:hover:not(:disabled) { background: var(--m-btn-hover); color: var(--m-text); }
+  .wf-window select {
+    background: var(--m-input-bg); color: var(--m-text);
+    border: 1px solid var(--m-border); border-radius: 7px; padding: 5px 8px; font-size: 12px;
+  }
+
+  .wf-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--wf-ctrl-border); background: var(--wf-ctrl-subtle); color: var(--wf-ctrl-muted);
+    white-space: nowrap;
+  }
+  .wf-window .wf-badge { border-color: var(--m-border); background: var(--m-subtle); color: var(--m-muted); }
+  .wf-badge.v1 { border-color: #0d948866; color: #0f766e; background: #0d948814; }
+  .wf-badge.v2 { border-color: #2563eb66; color: #2563eb; background: #2563eb14; }
+  .wf-badge.v3 { border-color: #9333ea66; color: #9333ea; background: #9333ea14; }
+  .wf-badge.live { border-color: #0d9488; color: #0d9488; background: #0d94881a; }
+  .wf-badge.warn { border-color: #d97706; color: #d97706; background: #d977061a; }
+
+  /* Split Button for Share + Quality Preset */
+  .wf-split { position: relative; display: inline-flex; }
+  .wf-split .wf-split-main { border-radius: 7px 0 0 7px; border-right: 1px solid rgba(255,255,255,.25); }
+  .wf-split .wf-split-arrow { border-radius: 0 7px 7px 0; padding: 5px 8px; }
+  .wf-popover {
+    position: absolute; z-index: 18;
+    background: var(--m-surface); color: var(--m-text);
+    border: 1px solid var(--m-border); border-radius: 9px;
+    box-shadow: 0 12px 32px rgba(0,0,0,.22); padding: 8px;
+  }
+  .wf-split-menu {
+    bottom: calc(100% + 8px); left: 0; min-width: 220px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .wf-menu-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 6px 9px; border-radius: 6px; border: 0; background: transparent;
+    color: var(--m-text); font-size: 12px; cursor: pointer; text-align: left;
+  }
+  .wf-menu-item:hover { background: var(--m-btn-hover); }
+  .wf-menu-item.is-selected { background: var(--m-subtle); font-weight: 600; color: var(--m-ok); }
+
+  /* In-place Volume Popover */
+  .wf-vol-pop {
+    top: calc(100% + 6px); right: 0; width: 225px;
+    display: flex; flex-direction: column; gap: 8px; text-align: left;
+  }
+
+  .wf-theme-seg {
+    display: inline-flex; padding: 2px; border-radius: 7px;
+    border: 1px solid var(--m-border); background: var(--m-subtle); gap: 2px;
+  }
+  .wf-theme-seg button {
+    border: 0; background: transparent; color: var(--m-muted);
+    font-size: 11px; font-weight: 500; padding: 2px 7px; border-radius: 5px; cursor: pointer;
+  }
+  .wf-theme-seg button.is-on {
+    background: var(--m-surface); color: var(--m-text); box-shadow: 0 1px 2px rgba(0,0,0,.1);
+  }
+
+  .wf-window-chrome {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 16px; border-bottom: 1px solid var(--m-border);
+    background: var(--m-subtle); font-size: 12px; color: var(--m-muted);
+  }
+  .wf-dots { display: flex; gap: 6px; }
+  .wf-dots span { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--m-border); background: var(--m-surface); }
+
+  /* P1 Lobby (100% Pure App UI) */
+  .wf-lobby { padding: 32px 24px; background: var(--m-bg); }
+  .wf-lobby-card {
+    max-width: 780px; margin: 0 auto;
+    background: var(--m-surface); border: 1px solid var(--m-border);
+    border-radius: var(--wf-radius); overflow: hidden;
+  }
+  .wf-lobby-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 14px 22px; border-bottom: 1px solid var(--m-border);
+  }
+  .wf-brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .wf-logo-box {
+    width: 26px; height: 26px; border-radius: 6px;
+    border: 1.5px dashed var(--m-muted); display: grid; place-items: center; font-size: 11.5px; font-weight: 700;
+  }
+  .wf-lobby-body {
+    padding: 24px 22px; display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px 22px;
+  }
+  .wf-lobby-intro { grid-column: 1 / -1; }
+  .wf-lobby-intro h2 { margin: 0 0 6px; font-size: 22px; }
+  .wf-lobby-intro p { margin: 0; color: var(--m-muted); font-size: 13px; }
+  .wf-field label {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 12.5px; font-weight: 600; margin-bottom: 6px;
+  }
+  .wf-input-row {
+    display: flex; align-items: center; gap: 4px;
+    border: 1px solid var(--m-border); border-radius: 8px;
+    padding: 5px 8px 5px 12px; background: var(--m-input-bg);
+  }
+  .wf-input-row.is-error { border-color: var(--m-danger); }
+  .wf-input-row input {
+    flex: 1; min-width: 0; border: 0; outline: 0;
+    background: transparent; color: var(--m-text);
+    font-family: var(--font-mono, monospace); font-size: 13.5px;
+  }
+  .wf-hint { font-size: 11.5px; color: var(--m-muted); margin-top: 6px; }
+  .wf-hint.is-error { color: var(--m-danger); font-weight: 500; }
+  .wf-lobby-foot {
+    padding: 12px 22px; border-top: 1px solid var(--m-border);
+    background: var(--m-subtle); display: flex; justify-content: space-between;
+    align-items: center; gap: 12px; font-size: 12px; color: var(--m-muted);
+  }
+  .wf-dot-alert {
+    display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--m-danger); margin-left: 2px; vertical-align: super;
+  }
+
+  /* P2 Room Workspace */
+  .wf-room { background: var(--m-bg); color: var(--m-text); display: flex; flex-direction: column; min-height: 550px; }
+  .wf-room-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 9px 18px; background: var(--m-surface);
+    border-bottom: 1px solid var(--m-border);
+  }
+  .wf-key-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 2px 9px; border-radius: 7px;
+    background: var(--m-subtle); border: 1px solid var(--m-border);
+    font-family: var(--font-mono, monospace); font-size: 12px;
+  }
+  .wf-status-dot { width: 7px; height: 7px; border-radius: 50%; background: #14b8a6; display: inline-block; }
+  .wf-status-dot.offline { background: #f59e0b; }
+
+  .wf-banner {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 8px 18px; font-size: 12px; border-bottom: 1px solid var(--m-border);
+  }
+  .wf-banner.is-takeover { background: var(--m-banner-takeover-bg); color: var(--m-banner-takeover-ink); }
+  .wf-banner.is-control { background: var(--m-banner-control-bg); color: var(--m-banner-control-ink); }
+  .wf-banner.is-paused { background: var(--m-banner-paused-bg); color: var(--m-banner-paused-ink); }
+  .wf-banner.is-emergency { background: var(--m-banner-emergency-bg); color: var(--m-banner-emergency-ink); }
+  .wf-banner.is-offline { background: var(--m-banner-offline-bg); color: var(--m-banner-offline-ink); }
+
+  /* Golden 2K/4K Grid: Left 100% Stage (L2/L3) or Voice Grid (L1) + Right 310px Sidebar */
+  .wf-workspace {
+    display: grid; grid-template-columns: minmax(0, 1fr) 310px;
+    gap: 14px; padding: 16px 18px; flex: 1;
+  }
+  .wf-workspace.chat-collapsed { grid-template-columns: minmax(0, 1fr); }
+  .wf-main-area { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .wf-sidebar {
+    display: flex; flex-direction: column; gap: 10px; min-height: 0;
+  }
+
+  /* Solo waiting card */
+  .wf-solo-note {
+    padding: 16px 18px; border: 1px dashed var(--m-border);
+    border-radius: var(--wf-radius); background: var(--m-surface);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+
+  /* L1 Voice Grid */
+  .wf-members { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .wf-members.is-solo { grid-template-columns: minmax(0, 260px); }
+  .wf-member {
+    position: relative;
+    padding: 18px 14px; border-radius: var(--wf-radius);
+    border: 1px solid var(--m-border); background: var(--m-surface);
+    display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center;
+  }
+  .wf-member.is-speaking { border-color: var(--m-ok); box-shadow: 0 0 0 1px var(--m-ok) inset; }
+  .wf-avatar {
+    width: 48px; height: 48px; border-radius: 50%;
+    border: 1.5px solid var(--m-border); background: var(--m-subtle);
+    display: grid; place-items: center; font-weight: 700; font-size: 15px; flex: none;
+  }
+  .wf-member-name { font-weight: 600; font-size: 13px; }
+  .wf-member-sub { font-size: 11px; color: var(--m-muted); }
+  .wf-member-actions { display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; }
+
+  /* L2/L3 Compact Member Panel docked at TOP of Right Sidebar */
+  .wf-side-members {
+    border: 1px solid var(--m-border); border-radius: var(--wf-radius);
+    background: var(--m-surface); padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .wf-side-members-head {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11.5px; font-weight: 600; color: var(--m-muted); padding: 0 2px;
+  }
+  .wf-side-member-row {
+    position: relative;
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 7px; border-radius: 7px;
+    border: 1px solid transparent; background: var(--m-subtle);
+  }
+  .wf-side-member-row.is-speaking { border-color: var(--m-ok); }
+  .wf-mini-avatar {
+    width: 26px; height: 26px; border-radius: 50%;
+    border: 1px solid var(--m-border); background: var(--m-surface);
+    display: grid; place-items: center; font-weight: 700; font-size: 11px; flex: none;
+  }
+
+  /* 16:9 Stage (100% of left column in L2/L3!) */
+  .wf-stage {
+    flex: 1;
+    border: 1.5px solid var(--m-border); border-radius: var(--wf-radius);
+    background: var(--m-surface); padding: 14px 16px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .wf-stage.is-controlling { border-color: #2563eb; box-shadow: 0 0 0 2px #2563eb33; }
+  .wf-stage-top, .wf-stage-bottom {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .wf-stage-bottom { font-size: 11.5px; color: var(--m-muted); }
+  .wf-stage-canvas {
+    flex: 1; min-height: 310px;
+    background: var(--m-video-bg); color: var(--m-video-muted);
+    border-radius: 8px; padding: 36px 20px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; border: 1px dashed #334155; position: relative;
+  }
+  .wf-stage.is-controlling .wf-stage-canvas { cursor: crosshair; }
+  .wf-stage-canvas strong { display: block; color: var(--m-video-ink); font-size: 15px; margin-bottom: 6px; }
+  .wf-speaker-pill {
+    position: absolute; top: 10px; right: 12px;
+    padding: 3px 10px; border-radius: 999px;
+    background: rgba(15, 23, 42, .84); color: #e2e8f0;
+    border: 1px solid #334155; font-size: 11px;
+  }
+
+  /* Right Ephemeral Chat Panel */
+  .wf-chat {
+    flex: 1;
+    border: 1px solid var(--m-border); border-radius: var(--wf-radius);
+    background: var(--m-surface); display: flex; flex-direction: column;
+    min-height: 290px; max-height: 440px; overflow: hidden; position: relative;
+  }
+  .wf-chat-head {
+    padding: 9px 12px; border-bottom: 1px solid var(--m-border);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-weight: 600; font-size: 12px;
+  }
+  .wf-chat-list {
+    flex: 1; overflow-y: auto; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .wf-msg {
+    background: var(--m-msg-bg); border: 1px solid var(--m-border);
+    border-radius: 8px; padding: 7px 9px; font-size: 12px;
+  }
+  .wf-msg.is-self { background: var(--m-msg-self); border-color: var(--m-msg-self-border); }
+  .wf-msg.is-failed { border-color: var(--m-danger); }
+  .wf-msg-head { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--m-muted); margin-bottom: 3px; }
+  .wf-msg-img {
+    margin-top: 5px; padding: 12px 10px; border-radius: 6px;
+    border: 1px dashed var(--m-border); background: var(--m-subtle);
+    text-align: center; cursor: pointer; font-size: 11.5px; color: var(--m-text);
+  }
+  .wf-jump-bottom {
+    position: absolute; left: 50%; bottom: 102px; transform: translateX(-50%);
+    padding: 4px 12px; border-radius: 999px;
+    background: var(--m-ok); color: #fff; border: 0;
+    font-size: 11px; font-weight: 600; cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0,0,0,.2);
+  }
+  .wf-chat-input {
+    border-top: 1px solid var(--m-border); padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 5px; background: var(--m-subtle);
+  }
+  .wf-chat-input textarea {
+    width: 100%; resize: none; height: 40px;
+    border: 1px solid var(--m-border); border-radius: 6px;
+    background: var(--m-input-bg); color: var(--m-text);
+    padding: 6px 8px; font-family: inherit; font-size: 12px;
+  }
+  .wf-chat-input-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .wf-key-hint { font-size: 10.5px; color: var(--m-muted); }
+
+  /* Single-Row Desktop Bottom Dock */
+  .wf-dock {
+    display: grid; grid-template-columns: 1fr auto 1fr;
+    align-items: center; gap: 10px; padding: 10px 18px;
+    background: var(--m-surface); border-top: 1px solid var(--m-border);
+  }
+  .wf-dock-left { display: flex; align-items: center; gap: 6px; justify-content: flex-start; }
+  .wf-dock-center { display: flex; align-items: center; gap: 6px; justify-content: center; }
+  .wf-dock-right { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
+
+  /* Modal Overlay */
+  .wf-overlay {
+    position: absolute; inset: 0; background: rgba(9, 13, 18, .56);
+    display: grid; place-items: center; padding: 16px; z-index: 20;
+  }
+  .wf-modal {
+    width: min(490px, 100%); background: var(--m-surface); color: var(--m-text);
+    border: 1px solid var(--m-border); border-radius: var(--wf-radius);
+    padding: 18px 20px; box-shadow: 0 18px 48px rgba(0,0,0,.3);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .wf-modal h3 { margin: 0; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .wf-modal-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+  .wf-check-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border: 1px solid var(--m-border); border-radius: 7px; font-size: 12px;
+  }
+  .wf-slider-row { display: grid; grid-template-columns: 130px 1fr 42px; align-items: center; gap: 8px; font-size: 12px; }
+  .wf-toast {
+    position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%);
+    padding: 7px 14px; border-radius: 999px;
+    background: #0f172a; color: #f8fafc; border: 1px solid #334155;
+    font-size: 12px; z-index: 25; white-space: nowrap; max-width: 92%;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .wf-notes {
+    padding: 10px 14px; background: var(--wf-ctrl-subtle);
+    border: 1px solid var(--wf-ctrl-border); border-radius: var(--wf-radius);
+    font-size: 12px; color: var(--wf-ctrl-muted);
+  }
+  .wf-notes strong { color: var(--wf-ctrl-text); }
+</style>
+</head>
+<body>
+<div class="wf-root" id="app">
+  <!-- Outer Prototype Toolbar (NOT part of real App UI) -->
+  <div class="wf-toolbar">
+    <div class="wf-tabs" id="sceneTabs">
+      <button class="wf-ctrl-btn is-active" data-scene="lobby">P1 大厅页 <span class="wf-badge v1">V1</span></button>
+      <button class="wf-ctrl-btn" data-scene="solo">P2a 单人等待 <span class="wf-badge v1">V1</span></button>
+      <button class="wf-ctrl-btn" data-scene="l1">P2b L1 语音+聊天 <span class="wf-badge v1">V1</span></button>
+      <button class="wf-ctrl-btn" data-scene="l2">P2c L2 屏幕共享 <span class="wf-badge v1">V1</span></button>
+      <button class="wf-ctrl-btn" data-scene="l3">P2d L3 远程控制 <span class="wf-badge v2">V2</span></button>
+    </div>
+    <div class="wf-subcontrols">
+      <button class="wf-ctrl-btn" id="btnThemeCycle">主题：随系统（默认）</button>
+      <button class="wf-ctrl-btn" id="btnRole" hidden>视角：分享/被控方</button>
+      <button class="wf-ctrl-btn" id="btnNet">网络：在线</button>
+    </div>
+  </div>
+
+  <!-- Outer Prototype Simulation & Modal Triggers (Strictly outside App Window) -->
+  <div class="wf-demo-bar">
+    <div class="wf-subcontrols" id="simBar"></div>
+    <div class="wf-subcontrols">
+      <span>弹窗预览：</span>
+      <button class="wf-ctrl-btn" data-open-modal="audio">音频硬件设置</button>
+      <button class="wf-ctrl-btn" data-open-modal="quality">画面详情/排障</button>
+      <button class="wf-ctrl-btn" data-open-modal="rcApprove">远控审批</button>
+      <button class="wf-ctrl-btn" data-open-modal="hostGrant">主动授权</button>
+      <button class="wf-ctrl-btn" data-open-modal="helpUpdate">偏好/帮助/更新</button>
+      <button class="wf-ctrl-btn" data-open-modal="exit">退出确认</button>
+    </div>
+  </div>
+
+  <!-- 100% Pure App Mockup Window -->
+  <div class="wf-window" id="mockupWindow" data-theme="system">
+    <div class="wf-window-chrome">
+      <div class="wf-dots"><span></span><span></span><span></span></div>
+      <div id="chromeTitle">轻播 LightLive · 房间大厅</div>
+      <div id="chromeMeta">2K/4K 桌面端 · 主题：随系统</div>
+    </div>
+    <div id="screenMount"></div>
+    <div id="overlayMount"></div>
+    <div id="toastMount"></div>
+  </div>
+
+  <div class="wf-notes" id="specNotes"></div>
+</div>
+
+<script>
+(() => {
+  const THEME_LABELS = { system: '随系统', light: '白肤', dark: '黑肤' };
+  const QUALITY_PRESETS = [
+    { id: 'screen', short: '1080p30', label: '普通屏幕 · 1080p30（默认）' },
+    { id: 'game720', short: '720p60', label: '游戏流畅 · 720p60' },
+    { id: 'game', short: '1080p60', label: '游戏低延迟 · 1080p60' },
+    { id: '1440', short: '1440p60', label: '高画质 · 1440p60' },
+    { id: '4k', short: '4K60', label: '超清 · 4K60' },
+    { id: 'weak', short: '720p30', label: '弱网省流 · 720p30' }
+  ];
+
+  const state = {
+    scene: 'lobby',
+    theme: 'system',
+    role: 'host',
+    online: true,
+    lobbyState: 'default',
+    keyShown: false,
+    keyValue: '8K4M-9P2X',
+    micOn: false,
+    chatOpen: true,
+    unread: 0,
+    scrolledUpUnread: 0,
+    quality: 'screen',
+    qualityMenuOpen: false,
+    volPopoverMember: null,
+    memberVolumes: { rztong: 90, sunowind: 100 },
+    memberMuted: { rztong: false, sunowind: false },
+    takeoverPending: false,
+    l3Sub: 'active',
+    emergencyHint: false,
+    relativeMouse: false,
+    modal: null,
+    helpTab: 'pref',
+    messages: [
+      { id: 1, author: 'rztong', self: false, time: '13:18', type: 'text', text: '我刚进房，语音清晰！今天开黑房间号是 482910' },
+      { id: 2, author: 'sunowind', self: false, time: '13:19', type: 'image', text: 'Boss 二阶段站位截图.png（420 KB）' },
+      { id: 3, author: 'KingShing（我）', self: true, time: '13:20', type: 'text', text: '收到，等下我开 1440p60 共享给你们看' },
+      { id: 4, author: 'KingShing（我）', self: true, time: '13:21', type: 'text', text: '这条模拟网络抖动发送失败的消息', failed: true }
+    ]
+  };
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const mount = document.getElementById('toastMount');
+    mount.innerHTML = `<div class="wf-toast">${esc(msg)}</div>`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { mount.innerHTML = ''; }, 3000);
+  }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function currentPreset() {
+    return QUALITY_PRESETS.find(p => p.id === state.quality) || QUALITY_PRESETS[0];
+  }
+  function renderThemeSeg() {
+    return `
+      <div class="wf-theme-seg">
+        <button data-set-theme="system" class="${state.theme==='system'?'is-on':''}">随系统</button>
+        <button data-set-theme="light" class="${state.theme==='light'?'is-on':''}">白肤</button>
+        <button data-set-theme="dark" class="${state.theme==='dark'?'is-on':''}">黑肤</button>
+      </div>`;
+  }
+
+  function renderSimBar() {
+    if (state.scene === 'lobby') {
+      return `<span>大厅模拟态：</span>
+        <button class="wf-ctrl-btn ${state.lobbyState==='default'?'is-active':''}" data-lobby-state="default">默认</button>
+        <button class="wf-ctrl-btn ${state.lobbyState==='error'?'is-active':''}" data-lobby-state="error">长度不足</button>
+        <button class="wf-ctrl-btn ${state.lobbyState==='connecting'?'is-active':''}" data-lobby-state="connecting">连接中</button>
+        <button class="wf-ctrl-btn ${state.lobbyState==='failed'?'is-active':''}" data-lobby-state="failed">连接失败</button>`;
+    }
+    if (state.scene === 'l2') {
+      return `<span>L2 场景模拟：</span>
+        <button class="wf-ctrl-btn" id="simTakeover">模拟收到接手申请</button>
+        <button class="wf-ctrl-btn" id="simNewMsg">模拟上翻时来新消息</button>`;
+    }
+    if (state.scene === 'l3') {
+      return `<span>L3 安全演练：</span>
+        <button class="wf-ctrl-btn" id="simEmergency">模拟按下全局急停热键 (Ctrl+Alt+Shift+F10)</button>
+        <button class="wf-ctrl-btn" id="simNewMsg">模拟来新消息</button>`;
+    }
+    return `<span>L1 场景模拟：</span>
+      <button class="wf-ctrl-btn" id="simNewMsg">模拟上翻时来新消息</button>`;
+  }
+
+  function renderLobby() {
+    const isErr = state.lobbyState === 'error';
+    const isConn = state.lobbyState === 'connecting';
+    const isFail = state.lobbyState === 'failed';
+    return `
+      <div class="wf-lobby">
+        <div class="wf-lobby-card">
+          <div class="wf-lobby-head">
+            <div class="wf-brand">
+              <div class="wf-logo-box">轻</div>
+              <span>轻播 LightLive</span>
+              <span class="wf-badge">1.0.0</span>
+            </div>
+            <div class="wf-subcontrols">
+              <button class="wf-btn" id="btnLobbyTheme">外观：${THEME_LABELS[state.theme]} ▾</button>
+              <button class="wf-btn" data-open-modal="helpUpdate">检查更新<span class="wf-dot-alert"></span></button>
+              <button class="wf-btn" data-open-modal="helpUpdate">帮助</button>
+            </div>
+          </div>
+          <div class="wf-lobby-body">
+            <div class="wf-lobby-intro">
+              <h2>一个密钥，就是一个房间</h2>
+              <p>面向 2–3 人熟人 2K/4K 桌面协作。免账号建房进房，进房默认闭麦，右侧常驻单次房间临时聊天，随时可升级屏幕共享或安全远程控制。</p>
+            </div>
+            <div class="wf-field">
+              <label>
+                <span>房间密钥 <small style="color:var(--m-muted);font-weight:400">留空自动生成</small></span>
+                <button class="wf-btn is-ghost" id="btnGenKey" style="padding:2px 6px">随机生成</button>
+              </label>
+              <div class="wf-input-row ${isErr ? 'is-error' : ''}">
+                <input id="lobbyKeyInput" type="${state.keyShown ? 'text' : 'password'}" value="${esc(isErr ? '123' : state.keyValue)}" placeholder="输入 ≥6 位密钥，或留空自动生成">
+                <button class="wf-btn is-ghost" id="btnLobbyToggleKey" style="padding:2px 6px">${state.keyShown ? '隐藏' : '显示'}</button>
+                <button class="wf-btn" id="btnLobbyPaste" style="padding:3px 8px">粘贴</button>
+              </div>
+              ${isErr ? '<div class="wf-hint is-error">密钥至少需要 6 位字符（区分大小写）</div>' :
+                isFail ? '<div class="wf-hint is-error">连接超时：无法到达房间服务，可重试或打开排障诊断。</div>' :
+                '<div class="wf-hint">密钥仅作熟人入房凭证，默认掩码隐藏。</div>'}
+            </div>
+            <div class="wf-field">
+              <label><span>昵称 <small style="color:var(--m-muted);font-weight:400">选填</small></span></label>
+              <div class="wf-input-row">
+                <input type="text" value="KingShing" placeholder="留空自动分配默认称呼">
+              </div>
+              <div class="wf-hint">将展示在成员列表与右侧聊天中</div>
+            </div>
+            <div style="grid-column:1 / -1;display:flex;align-items:center;justify-content:flex-end;gap:10px;padding-top:4px">
+              ${isConn ? '<button class="wf-btn" data-lobby-state="default">取消连接</button>' : ''}
+              ${isFail ? '<button class="wf-btn" data-open-modal="quality">排障与诊断</button>' : ''}
+              <button class="wf-btn is-ok" id="btnEnterRoom" ${isConn ? 'disabled' : ''} style="padding:8px 28px;font-size:13.5px">
+                ${isConn ? '正在连接房间…' : isFail ? '重试进入房间' : '进入房间'}
+              </button>
+            </div>
+          </div>
+          <div class="wf-lobby-foot">
+            <span>进房默认闭麦 · 不提前申请麦克风或屏幕录制权限</span>
+            <span>Windows 10/11 &amp; macOS 13+ · 2K/4K 桌面原生适配 · 关窗即退</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderVolPopover(memberKey, memberName) {
+    if (state.volPopoverMember !== memberKey) return '';
+    const vol = state.memberVolumes[memberKey] ?? 100;
+    const muted = !!state.memberMuted[memberKey];
+    return `
+      <div class="wf-popover wf-vol-pop" onclick="event.stopPropagation()">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600">
+          <span>${esc(memberName)} 的本机音量</span>
+          <button class="wf-btn is-ghost" data-close-vol style="padding:1px 5px;font-size:11px">✕</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <input type="range" min="0" max="150" value="${muted ? 0 : vol}" data-vol-slider="${memberKey}" style="flex:1">
+          <span style="width:36px;text-align:right;font-size:11.5px">${muted ? '静音' : vol + '%'}</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <button class="wf-btn ${muted ? 'is-warn' : ''}" data-vol-mute="${memberKey}" style="padding:2px 8px;font-size:11px">${muted ? '取消静音' : '一键本地静音'}</button>
+          <span style="font-size:10.5px;color:var(--m-muted)">仅影响本机收听</span>
+        </div>
+      </div>`;
+  }
+
+  function renderRightSidebar(members, isSharing) {
+    if (!state.chatOpen) return '';
+    const msgs = state.scene === 'solo' ? [] : state.messages;
+    const sideMembersHtml = isSharing ? `
+      <div class="wf-side-members">
+        <div class="wf-side-members-head">
+          <span>房间成员（${members.length}）</span>
+          <span>同房可见画面</span>
+        </div>
+        ${members.map(m => `
+          <div class="wf-side-member-row ${m.speaking ? 'is-speaking' : ''}">
+            <div class="wf-mini-avatar">${m.avatar}</div>
+            <div style="flex:1;min-width:0">
+              <div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.name)}</div>
+              <div style="font-size:10.5px;color:var(--m-muted)">${m.mic ? '已开麦' : '已闭麦'}${m.tag ? ' · ' + m.tag : ''}</div>
+            </div>
+            ${m.key ? `<button class="wf-btn" data-toggle-vol="${m.key}" style="padding:2px 6px;font-size:11px">${state.memberMuted[m.key] ? '已静音' : '调音'}</button>` : ''}
+            ${m.key ? renderVolPopover(m.key, m.name) : ''}
+          </div>
+        `).join('')}
+      </div>` : '';
+
+    return `
+      <div class="wf-sidebar">
+        ${sideMembersHtml}
+        <aside class="wf-chat">
+          <div class="wf-chat-head">
+            <span>房内临时聊天 <span class="wf-badge v1">单次房间</span></span>
+            <button class="wf-btn is-ghost" id="btnCollapseChat" style="padding:2px 6px">收起 ›</button>
+          </div>
+          <div class="wf-chat-list" id="chatList">
+            ${msgs.length === 0 ? '<div style="text-align:center;color:var(--m-muted);padding:38px 10px;font-size:12px">暂无消息<br>仅支持文字与图片 · 退出房间即清空</div>' :
+              msgs.map(m => `
+                <div class="wf-msg ${m.self ? 'is-self' : ''} ${m.failed ? 'is-failed' : ''}">
+                  <div class="wf-msg-head"><strong>${esc(m.author)}</strong><span>${esc(m.time)}</span></div>
+                  ${m.type === 'image' ? `
+                    <div class="wf-msg-img" data-preview-img="${esc(m.text)}">[ 图片缩略图 ]<br>${esc(m.text)}<br><small style="color:var(--m-muted)">点击大图预览 / 保存</small></div>
+                  ` : `<div>${esc(m.text)}</div>`}
+                  ${m.failed ? `
+                    <div style="margin-top:5px;display:flex;gap:6px;align-items:center;color:var(--m-danger);font-size:11px">
+                      <span>发送失败</span>
+                      <button class="wf-btn" data-retry-msg="${m.id}" style="padding:1px 6px;font-size:11px">重试</button>
+                      <button class="wf-btn" data-del-msg="${m.id}" style="padding:1px 6px;font-size:11px">删除</button>
+                    </div>` : ''}
+                </div>
+              `).join('')}
+          </div>
+          ${state.scrolledUpUnread > 0 ? `<button class="wf-jump-bottom" id="btnJumpBottom">↓ 有 ${state.scrolledUpUnread} 条新消息</button>` : ''}
+          <div class="wf-chat-input">
+            ${!state.online ? '<div style="font-size:11px;color:var(--m-warn)">网络重连中暂不可发送（已保留本次房间消息）</div>' : ''}
+            <textarea id="chatInput" ${!state.online ? 'disabled' : ''} placeholder="输入文字（≤2000字）或粘贴截图…"></textarea>
+            <div class="wf-chat-input-row">
+              <div style="display:flex;align-items:center;gap:6px">
+                <button class="wf-btn" id="btnSendSampleImg" ${!state.online ? 'disabled' : ''} style="padding:3px 7px;font-size:11px">+ 发图片</button>
+                <span class="wf-key-hint">Enter 发送 · Shift+Enter 换行</span>
+              </div>
+              <button class="wf-btn is-ok" id="btnSendChat" ${!state.online ? 'disabled' : ''} style="padding:3px 12px;font-size:11.5px">发送</button>
+            </div>
+          </div>
+        </aside>
+      </div>`;
+  }
+
+  function renderRoom() {
+    const isSharing = state.scene === 'l2' || state.scene === 'l3';
+    const isL3 = state.scene === 'l3';
+    const isSolo = state.scene === 'solo';
+    const isHost = state.role === 'host';
+    const members = isSolo ? [
+      { key: null, name: 'KingShing（我）', avatar: 'K', mic: state.micOn, speaking: state.micOn, tag: '本机' }
+    ] : [
+      { key: null, name: 'KingShing（我）', avatar: 'K', mic: state.micOn, speaking: state.micOn, tag: isSharing && isHost ? '共享中' : isL3 && !isHost ? '控制方' : '' },
+      { key: 'rztong', name: 'rztong', avatar: 'R', mic: true, speaking: true, tag: isL3 && isHost ? '键鼠控制中' : isSharing && !isHost ? '共享中' : '说话中' },
+      { key: 'sunowind', name: 'sunowind', avatar: 'S', mic: false, speaking: false, tag: '围观中' }
+    ];
+
+    let banners = '';
+    if (!state.online) {
+      banners += `<div class="wf-banner is-offline"><span>网络已断开，正在自动重连…（期间仍可点击闭麦；已保留本次聊天记录）</span><button class="wf-btn" id="btnRestoreNet">恢复在线</button></div>`;
+    }
+    if (state.emergencyHint && state.scene === 'l2') {
+      banners += `<div class="wf-banner is-emergency">
+        <span><strong>已紧急停止远程控制并释放按键</strong> · 注意：当前仍在向房间共享屏幕</span>
+        <div class="wf-subcontrols">
+          <button class="wf-btn is-danger" id="btnEmergencyStopShare">立即停止共享（退回 L1）</button>
+          <button class="wf-btn" id="btnDismissEmergency">保持共享画面</button>
+        </div>
+      </div>`;
+    }
+    if (state.takeoverPending && state.scene === 'l2') {
+      banners += `<div class="wf-banner is-takeover">
+        <span><strong>sunowind 请求接手屏幕共享</strong>（剩余 24s · 画面全屏已自动退出防漏审）</span>
+        <div class="wf-subcontrols">
+          <button class="wf-btn is-ok" id="btnApproveTakeover">同意接手</button>
+          <button class="wf-btn is-danger" id="btnRejectTakeover">拒绝</button>
+        </div>
+      </div>`;
+    }
+    if (isL3 && isHost) {
+      const paused = state.l3Sub === 'paused';
+      banners += `<div class="wf-banner ${paused ? 'is-paused' : 'is-control'}">
+        <div class="wf-subcontrols">
+          <strong>${paused ? '已暂停控制（仍在共享画面）' : 'rztong 控制中（键鼠）'}</strong>
+          <span class="wf-badge">急停热键：Ctrl+Alt+Shift+F10</span>
+        </div>
+        <div class="wf-subcontrols">
+          <button class="wf-btn ${paused ? 'is-ok' : 'is-warn'}" id="btnTogglePause">${paused ? '恢复控制' : '暂停控制'}</button>
+          <button class="wf-btn is-active" id="btnEndControlOnly" title="仅撤销控制权，保留屏幕共享">结束控制（保共享）</button>
+          <button class="wf-btn is-stop" id="btnEndControlAndShare" title="同时停止控制与共享，回退至语音">停止共享</button>
+        </div>
+      </div>`;
+    }
+
+    const mainContent = isSharing ? `
+      <div class="wf-stage ${isL3 && !isHost && state.l3Sub === 'active' ? 'is-controlling' : ''}" id="stageBox">
+        <div class="wf-stage-top">
+          <div class="wf-subcontrols">
+            <span class="wf-badge live">${isHost ? '本机共享预览' : '正在观看 rztong 的屏幕'}</span>
+            <span class="wf-badge">2560×1440 · 60fps</span>
+            ${isL3 ? `<span class="wf-badge ${state.l3Sub==='active'?'v2':state.l3Sub==='paused'?'warn':'live'}">${
+              state.l3Sub === 'standby' ? 'L3a 已授权·待聚焦' : state.l3Sub === 'paused' ? 'L3 已暂停' : 'L3b 正在控制'
+            }</span>` : ''}
+          </div>
+          <div class="wf-subcontrols">
+            ${isHost ? '<button class="wf-btn" id="btnSwitchSource">换源</button>' : ''}
+            ${isHost && !isL3 ? '<button class="wf-btn" data-open-modal="hostGrant">授权控制 [V2]</button>' : ''}
+            ${!isHost && !isL3 ? '<button class="wf-btn" id="btnReqTakeover">请求接手</button><button class="wf-btn" data-open-modal="rcApprove">请求远控 [V2]</button>' : ''}
+            ${!isHost && isL3 ? `<button class="wf-btn" id="btnRelMouse">${state.relativeMouse ? '退出相对鼠标 (Esc)' : '相对鼠标'}</button><button class="wf-btn" id="btnGiveUpCtrl">放弃控制权</button>` : ''}
+            <button class="wf-btn" id="btnFullStage">画面全屏 (F)</button>
+          </div>
+        </div>
+        <div class="wf-stage-canvas" id="stageClickZone">
+          ${!state.chatOpen ? '<div class="wf-speaker-pill">3 人在线 · rztong 说话中</div>' : ''}
+          ${isL3 && !isHost ? (
+            state.l3Sub === 'standby'
+              ? '<strong>[ 16:9 2K/4K 独占主舞台 · 已获键鼠授权 ]</strong>点击此画面区域聚焦进入「L3b 正在控制」；未聚焦前不发送任何键鼠输入'
+              : state.l3Sub === 'paused'
+                ? '<strong>[ 16:9 2K/4K 独占主舞台 · 已被被控方暂停 ]</strong>仍可观看画面，仅被控方本机可点击恢复操作'
+                : '<strong>[ 16:9 2K/4K 独占主舞台 · L3b 正在控制中 ]</strong>常规按键与粘贴透传给被控端，本机 M/F 已自动屏蔽；点击空白或按 Esc 释放聚焦回到 L3a'
+          ) : '<strong>[ 16:9 2K/4K 独占主舞台 · 垂直空间 100% 释放 ]</strong>成员列表已收纳至右侧栏顶部，不再挤压视频高度；画布内部恒定中性深底'}
+        </div>
+        <div class="wf-stage-bottom">
+          <span>${isHost ? '共享中禁止展开房间密钥 · 音频已按系统选择分路' : '观看端独立画质 [V2]：自动 1440p60（单路弱网不拖累他人）'}</span>
+          <button class="wf-btn is-ghost" data-open-modal="quality" style="padding:2px 6px">画面详情 / 诊断 ›</button>
+        </div>
+      </div>` : `
+      ${isSolo ? `
+        <div class="wf-solo-note">
+          <div>
+            <strong style="display:block;margin-bottom:2px">等待好友加入房间（当前 1 人）</strong>
+            <span style="font-size:12px;color:var(--m-muted)">将房间密钥私发给好友，对方输入同一密钥即可进入语音与临时聊天。</span>
+          </div>
+          <button class="wf-btn is-ok" id="btnSoloCopy">一键复制密钥</button>
+        </div>` : ''}
+      <div class="wf-members ${isSolo ? 'is-solo' : ''}">
+        ${members.map(m => `
+          <div class="wf-member ${m.speaking ? 'is-speaking' : ''}">
+            <div class="wf-avatar">${m.avatar}</div>
+            <div>
+              <div class="wf-member-name">${esc(m.name)}</div>
+              <div class="wf-member-sub">${m.mic ? '已开麦' : '已闭麦'}${m.tag ? ' · ' + m.tag : ''}</div>
+            </div>
+            ${m.key ? `
+              <div class="wf-member-actions">
+                <button class="wf-btn" data-toggle-vol="${m.key}" style="padding:2px 8px;font-size:11px">${state.memberMuted[m.key] ? '已静音' : '调音'}</button>
+                <button class="wf-btn" data-open-modal="rcApprove" style="padding:2px 8px;font-size:11px">请求远控 [V2]</button>
+              </div>
+              ${renderVolPopover(m.key, m.name)}` : ''}
+          </div>
+        `).join('')}
+      </div>`;
+
+    const preset = currentPreset();
+    return `
+      <div class="wf-room">
+        <div class="wf-room-bar">
+          <div class="wf-subcontrols">
+            <span class="wf-status-dot ${state.online ? '' : 'offline'}"></span>
+            <strong>${state.online ? '房间已连接' : '重连中…'}</strong>
+            <span class="wf-badge live">${state.online ? '直连 · 24ms' : '重连中'}</span>
+            <span class="wf-badge">${isL3 ? 'L3 远程控制' : isSharing ? 'L2 屏幕共享' : 'L1 语音与聊天'}</span>
+            <div class="wf-key-pill">
+              <span>密钥:</span>
+              <span>${state.keyShown && !isSharing ? esc(state.keyValue) : '••••••••'}</span>
+              <button class="wf-btn is-ghost" id="btnRoomToggleKey" style="padding:1px 5px;font-size:11px">${state.keyShown && !isSharing ? '隐藏' : '显示'}</button>
+              <button class="wf-btn is-ghost" id="btnCopyKey" style="padding:1px 5px;font-size:11px">复制</button>
+            </div>
+          </div>
+          <div class="wf-subcontrols">
+            <button class="wf-btn" data-open-modal="quality">详情与排障</button>
+            <button class="wf-btn" data-open-modal="helpUpdate">设置与帮助<span class="wf-dot-alert"></span></button>
+          </div>
+        </div>
+        ${banners}
+        <div class="wf-workspace ${state.chatOpen ? '' : 'chat-collapsed'}">
+          <div class="wf-main-area">${mainContent}</div>
+          ${renderRightSidebar(members, isSharing)}
+        </div>
+        <div class="wf-dock">
+          <div class="wf-dock-left">
+            <button class="wf-btn ${state.micOn ? 'is-ok' : ''}" id="btnMicToggle">
+              ${state.micOn ? '麦克风已开（M）' : '已闭麦（M）'}
+            </button>
+            <button class="wf-btn" data-open-modal="audio">音频设备</button>
+          </div>
+          <div class="wf-dock-center">
+            ${!isSharing ? `
+              <div class="wf-split">
+                <button class="wf-btn is-ok wf-split-main" id="btnStartShare">共享屏幕 · ${preset.short}</button>
+                <button class="wf-btn is-ok wf-split-arrow" id="btnQualityArrow" title="选择画质档位">▾</button>
+                ${state.qualityMenuOpen ? `
+                  <div class="wf-popover wf-split-menu" onclick="event.stopPropagation()">
+                    <div style="font-size:11px;color:var(--m-muted);padding:3px 9px">选择发送画质档位</div>
+                    ${QUALITY_PRESETS.map(p => `
+                      <button class="wf-menu-item ${p.id===state.quality?'is-selected':''}" data-pick-quality="${p.id}">
+                        <span>${p.label}</span>
+                        <span>${p.id===state.quality?'✓':''}</span>
+                      </button>
+                    `).join('')}
+                  </div>` : ''}
+              </div>
+            ` : isHost ? `
+              <button class="wf-btn is-stop" id="btnStopShare">停止共享（退回 L1）</button>
+            ` : `
+              <button class="wf-btn" id="btnTriggerTakeover">请求接手共享</button>
+            `}
+          </div>
+          <div class="wf-dock-right">
+            <button class="wf-btn" id="btnToggleChat">
+              ${state.chatOpen ? '收起右侧栏' : '展开右侧栏'}${!state.chatOpen && state.unread > 0 ? ` (${state.unread})` : ''}
+            </button>
+            <button class="wf-btn is-danger" data-open-modal="exit">退出房间</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderModal() {
+    if (!state.modal) return '';
+    const m = state.modal;
+    let body = '';
+    if (m === 'audio') {
+      body = `
+        <h3><span>音频设备与混音设置</span><span class="wf-badge v1">V1</span></h3>
+        <div class="wf-check-row"><span>麦克风输入</span><select style="width:220px"><option>系统默认 · 内置麦克风（3A 已开启）</option><option>外接 USB 麦克风</option></select></div>
+        <div class="wf-check-row"><span>声音输出（语音+共享同步）</span><select style="width:220px"><option>系统默认 · 耳机</option><option>桌面音箱</option></select></div>
+        <div class="wf-check-row"><span>Mac 单应用声音采集 (15.2+)</span><select style="width:220px"><option>不指定（跟随选屏）</option><option>仅采集：游戏窗口</option></select></div>
+        <div class="wf-slider-row"><span>发送端共享声音量</span><input type="range" value="80"><span>80%</span></div>
+        <div style="font-size:11.5px;color:var(--m-muted)">提示：单个成员的本机音量可直接点击成员卡「调音」就地调节，无需打开此弹窗。</div>
+        <div class="wf-modal-foot"><button class="wf-btn is-active" data-close-modal>完成</button></div>`;
+    } else if (m === 'quality') {
+      body = `
+        <h3><span>共享画面详情与异常排障</span><span class="wf-badge v1">V1</span></h3>
+        <div class="wf-check-row"><span>当前画质状态</span><strong>稳定 · 2560×1440 @ 60fps · 9.6 Mbps</strong></div>
+        <div class="wf-check-row"><span>连接与往返延迟</span><strong>直连 · RTT 24 ms · 丢包 0.0%</strong></div>
+        <div class="wf-check-row"><span>排障工具</span><button class="wf-btn" id="btnResetRelay">重置网络缓存并重连（保密钥、闭麦）</button></div>
+        <div style="font-size:11.5px;color:var(--m-muted)">脱敏诊断不包含房间密钥、真实昵称、聊天文字/图片、公网 IP 或画面内容。</div>
+        <div class="wf-modal-foot">
+          <button class="wf-btn" id="btnCopyDiag">复制脱敏诊断</button>
+          <button class="wf-btn" id="btnDlDiag">下载诊断</button>
+          <button class="wf-btn is-active" data-close-modal>关闭</button>
+        </div>`;
+    } else if (m === 'rcApprove') {
+      body = `
+        <h3><span>远程控制审批（被控方视角）</span><span class="wf-badge v2">V2</span></h3>
+        <div style="font-size:12.5px"><strong>rztong</strong> 请求控制你的电脑（剩余 26s）。对方将能操作你当前已登录的应用，请先关闭敏感窗口。</div>
+        <div style="font-size:12px;font-weight:600">授权范围（仅可降权，禁止超出申请提权）：</div>
+        <label class="wf-check-row"><span><input type="checkbox" checked> 键盘与鼠标控制（需先预览单显示器整屏）</span><span class="wf-badge v2">V2</span></label>
+        <label class="wf-check-row"><span><input type="checkbox"> 仅手柄控制（保留本机键鼠，无坐标限制）</span><span class="wf-badge v3">V3</span></label>
+        <label style="font-size:11.5px;color:var(--m-muted);display:flex;align-items:center;gap:6px"><input type="checkbox"> 本次入房不再接收远程控制申请</label>
+        <div class="wf-modal-foot">
+          <button class="wf-btn" id="btnRcViewOnly">降权为仅共享观看</button>
+          <button class="wf-btn is-ok" id="btnRcApproveGo">预览整屏并批准</button>
+          <button class="wf-btn is-danger" data-close-modal style="box-shadow:0 0 0 2px #dc262655">拒绝（默认焦点）</button>
+        </div>`;
+    } else if (m === 'hostGrant') {
+      body = `
+        <h3><span>主动授予远程控制权（分享者）</span><span class="wf-badge v2">V2</span></h3>
+        <div class="wf-check-row"><span>目标同房成员</span><select style="width:210px"><option>rztong（在线 · 支持键鼠）</option><option>sunowind（在线 · 支持键鼠）</option></select></div>
+        <div class="wf-check-row"><span>授予权限类型</span><select style="width:210px"><option>键鼠控制（互斥）</option><option>仅手柄控制 [V3]</option></select></div>
+        <div style="font-size:11.5px;color:var(--m-muted)">确认后自动校验单屏整屏与全局急停热键（Ctrl+Alt+Shift+F10），对方点击画面聚焦即进入控制。</div>
+        <div class="wf-modal-foot">
+          <button class="wf-btn" data-close-modal>取消</button>
+          <button class="wf-btn is-ok" id="btnHostGrantConfirm">立即授权</button>
+        </div>`;
+    } else if (m === 'helpUpdate') {
+      body = `
+        <h3><span>设置、帮助与版本更新</span><span class="wf-badge v1">V1</span></h3>
+        <div class="wf-tabs">
+          <button class="wf-btn ${state.helpTab==='pref'?'is-active':''}" data-help-tab="pref">外观偏好</button>
+          <button class="wf-btn ${state.helpTab==='use'?'is-active':''}" data-help-tab="use">使用帮助</button>
+          <button class="wf-btn ${state.helpTab==='perm'?'is-active':''}" data-help-tab="perm">网络与权限</button>
+          <button class="wf-btn ${state.helpTab==='update'?'is-active':''}" data-help-tab="update">版本更新</button>
+        </div>
+        ${state.helpTab === 'pref' ? `
+          <div class="wf-check-row">
+            <span>外观主题（默认随系统，记忆本机偏好）</span>
+            ${renderThemeSeg()}
+          </div>
+          <div style="font-size:11.5px;color:var(--m-muted)">切换主题即时生效于大厅、房间工作台、聊天栏与全部弹窗；视频画布内部始终保持中性深底。</div>
+        ` : state.helpTab === 'use' ? `
+          <div style="font-size:12px">• 房间为底座，L1 语音仅闭麦不关语音，右侧聊天仅单次房间有效。<br>• 快捷键：M 开闭麦、F 画面全屏、Esc 按最上层浮层优先退出、Ctrl+Alt+Shift+F10 全局急停远控。</div>
+        ` : state.helpTab === 'perm' ? `
+          <div style="font-size:12px">• 首次开麦申请麦克风权限；拒绝后可在系统隐私设置重新开启。<br>• macOS 远程协助需提前允许「屏幕录制」与「辅助功能」。</div>
+        ` : `
+          <div class="wf-check-row"><span>发现新版本 <strong>1.1.0</strong>（当前 1.0.0）</span><span>48.2 MB · 需重启轻播</span></div>
+          <div style="font-size:12px;color:var(--m-muted)">发布时间：2026-12-25 · 改进：支持随系统/白肤/黑肤主题切换与 2K/4K 独占主舞台布局。</div>
+          <div style="height:6px;border-radius:99px;background:var(--m-subtle);overflow:hidden"><div style="width:65%;height:100%;background:var(--m-ok)"></div></div>
+          <div style="font-size:11px;color:var(--m-muted)">支持下载取消清理、校验完整性、安装失败自动回滚（通话中安装将二次确认）。</div>
+        `}
+        <div class="wf-modal-foot">
+          ${state.helpTab === 'update' ? '<button class="wf-btn" data-close-modal>跳过此版本</button><button class="wf-btn" data-close-modal>24h 后提醒</button><button class="wf-btn is-ok" id="btnInstallUpdate">立即下载安装</button>' : ''}
+          <button class="wf-btn" data-close-modal>关闭</button>
+        </div>`;
+    } else if (m === 'exit') {
+      body = `
+        <h3><span>退出房间</span><span class="wf-badge v1">V1</span></h3>
+        <div style="font-size:12.5px">退出后将停止当前语音通话、屏幕共享与远程控制，并<strong>立即清空本次房间的临时聊天记录</strong>。</div>
+        <label class="wf-check-row"><span><input type="checkbox"> 保留房间密钥（方便在当前窗口快速再次进入）</span></label>
+        <div class="wf-modal-foot">
+          <button class="wf-btn" data-close-modal>取消</button>
+          <button class="wf-btn is-danger" id="btnConfirmExit">确认退出</button>
+        </div>`;
+    } else if (m.startsWith('img:')) {
+      const label = m.slice(4);
+      body = `
+        <h3><span>图片大图预览</span><span class="wf-badge v1">Esc 优先关闭</span></h3>
+        <div style="padding:40px 16px;text-align:center;border:1px dashed var(--m-border);border-radius:8px;background:var(--m-subtle)">
+          <strong>[ 2K/4K 高清原图预览区域 ]</strong><div style="font-size:12px;color:var(--m-muted);margin-top:4px">${esc(label)}</div>
+        </div>
+        <div class="wf-modal-foot">
+          <button class="wf-btn" id="btnSaveImg">手动保存至本机</button>
+          <button class="wf-btn is-active" data-close-modal>关闭预览</button>
+        </div>`;
+    }
+    return `<div class="wf-overlay" id="overlayBackdrop"><div class="wf-modal">${body}</div></div>`;
+  }
+
+  function renderNotes() {
+    const map = {
+      lobby: '<strong>P1 纯净大厅页</strong>：无任何测试控件混入；右上角「外观」紧凑切换随系统/白肤/黑肤；演示状态统一由上方虚线框控制。',
+      solo: '<strong>P2a 单人等待态</strong>：左侧本机卡 + 复制密钥引导，右侧常驻 310px 临时聊天栏，底栏「共享屏幕 · 1080p30 ▾」分体主按钮清爽不拥挤。',
+      l1: '<strong>P2b L1 语音 + 临时聊天</strong>：点成员卡「调音」直接弹出轻量就地气泡（不遮挡画面）；聊天支持 Enter 发送、Shift+Enter 换行、上翻来新消息回底胶囊。',
+      l2: '<strong>P2c L2 屏幕共享（黄金空间）</strong>：左侧 100% 释放给 16:9 2K/4K 主舞台，3 人紧凑成员栏收纳于右侧栏顶部；「停止共享」与红色「退出房间」视觉分离防误点。',
+      l3: '<strong>P2d L3 安全远程控制</strong>：被控端顶栏精简为「暂停控制 / 结束控制（保共享）/ 停止共享」三级动作；点上方虚线框「模拟按下全局急停热键」体验急停回退 L2 防呆提示。'
+    };
+    return map[state.scene] || '';
+  }
+
+  function render() {
+    const win = document.getElementById('mockupWindow');
+    win.dataset.theme = state.theme;
+    document.getElementById('btnThemeCycle').textContent = '主题：' + THEME_LABELS[state.theme] + (state.theme === 'system' ? '（默认）' : '');
+    const roleBtn = document.getElementById('btnRole');
+    roleBtn.hidden = !(state.scene === 'l2' || state.scene === 'l3');
+    roleBtn.textContent = state.role === 'host' ? '视角：分享/被控方' : '视角：观看/控制方';
+    document.getElementById('btnNet').textContent = state.online ? '网络：在线' : '网络：断网重连中';
+
+    document.querySelectorAll('#sceneTabs .wf-ctrl-btn').forEach(b => b.classList.toggle('is-active', b.dataset.scene === state.scene));
+    document.getElementById('simBar').innerHTML = renderSimBar();
+
+    const titles = { lobby: '房间大厅', solo: 'L1 单人等待态', l1: 'L1 多人语音 + 临时聊天', l2: 'L2 房间屏幕共享', l3: 'L3 房内安全远程控制' };
+    document.getElementById('chromeTitle').textContent = '轻播 LightLive · ' + titles[state.scene];
+    document.getElementById('chromeMeta').textContent = '2K/4K 桌面端 · 主题：' + THEME_LABELS[state.theme] + (state.online ? ' · 在线' : ' · 重连中');
+
+    document.getElementById('screenMount').innerHTML = state.scene === 'lobby' ? renderLobby() : renderRoom();
+    document.getElementById('overlayMount').innerHTML = renderModal();
+    document.getElementById('specNotes').innerHTML = renderNotes();
+    bindDynamicEvents();
+  }
+
+  function cycleTheme() {
+    const order = ['system', 'light', 'dark'];
+    state.theme = order[(order.indexOf(state.theme) + 1) % order.length];
+    showToast('已切换外观主题：' + THEME_LABELS[state.theme]);
+    render();
+  }
+
+  function bindDynamicEvents() {
+    const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+
+    document.querySelectorAll('[data-set-theme]').forEach(b => b.onclick = () => {
+      state.theme = b.dataset.setTheme;
+      showToast('已切换外观主题：' + THEME_LABELS[state.theme]);
+      render();
+    });
+    on('btnLobbyTheme', cycleTheme);
+
+    on('simTakeover', () => { state.takeoverPending = true; showToast('已模拟收到 sunowind 接手申请'); render(); });
+    on('simEmergency', () => { state.scene = 'l2'; state.role = 'host'; state.emergencyHint = true; showToast('全局急停热键生效（≤100ms 撤销控制并释键）'); render(); });
+    on('simNewMsg', () => {
+      state.messages.push({ id: Date.now(), author: 'rztong', self: false, time: '刚刚', type: 'text', text: '新消息提示：我这边看画面非常清楚！' });
+      if (!state.chatOpen) state.unread++;
+      else state.scrolledUpUnread++;
+      render();
+    });
+
+    on('btnGenKey', () => { state.keyValue = 'LL-' + Math.random().toString(36).slice(2, 8).toUpperCase(); state.lobbyState = 'default'; showToast('已生成新随机密钥'); render(); });
+    on('btnLobbyToggleKey', () => { state.keyShown = !state.keyShown; render(); });
+    on('btnLobbyPaste', () => { state.keyValue = 'GAME-7788'; state.lobbyState = 'default'; showToast('已粘贴房间密钥'); render(); });
+    on('btnEnterRoom', () => { state.scene = 'l1'; state.keyShown = false; showToast('已进入房间（默认闭麦）'); render(); });
+
+    document.querySelectorAll('[data-lobby-state]').forEach(b => b.onclick = () => { state.lobbyState = b.dataset.lobbyState; render(); });
+    document.querySelectorAll('[data-open-modal]').forEach(b => b.onclick = () => { state.modal = b.dataset.openModal; state.qualityMenuOpen = false; state.volPopoverMember = null; render(); });
+    document.querySelectorAll('[data-close-modal]').forEach(b => b.onclick = () => { state.modal = null; render(); });
+    document.querySelectorAll('[data-help-tab]').forEach(b => b.onclick = () => { state.helpTab = b.dataset.helpTab; render(); });
+
+    const backdrop = document.getElementById('overlayBackdrop');
+    if (backdrop) backdrop.onclick = e => { if (e.target === backdrop) { state.modal = null; render(); } };
+
+    document.querySelectorAll('[data-toggle-vol]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      const k = b.dataset.toggleVol;
+      state.volPopoverMember = state.volPopoverMember === k ? null : k;
+      state.qualityMenuOpen = false;
+      render();
+    });
+    document.querySelectorAll('[data-close-vol]').forEach(b => b.onclick = () => { state.volPopoverMember = null; render(); });
+    document.querySelectorAll('[data-vol-slider]').forEach(inp => inp.oninput = e => {
+      const k = inp.dataset.volSlider;
+      state.memberVolumes[k] = Number(e.target.value);
+      state.memberMuted[k] = state.memberVolumes[k] === 0;
+      render();
+    });
+    document.querySelectorAll('[data-vol-mute]').forEach(b => b.onclick = () => {
+      const k = b.dataset.volMute;
+      state.memberMuted[k] = !state.memberMuted[k];
+      render();
+    });
+
+    on('btnQualityArrow', e => { e.stopPropagation(); state.qualityMenuOpen = !state.qualityMenuOpen; state.volPopoverMember = null; render(); });
+    document.querySelectorAll('[data-pick-quality]').forEach(b => b.onclick = () => {
+      state.quality = b.dataset.pickQuality; state.qualityMenuOpen = false;
+      showToast('已切换发送画质：' + currentPreset().label); render();
+    });
+
+    on('btnRoomToggleKey', () => {
+      if (state.scene === 'l2' || state.scene === 'l3') { showToast('共享或远控期间禁止展开房间密钥明文'); return; }
+      state.keyShown = !state.keyShown;
+      if (state.keyShown) showToast('明文已显示，10 秒后自动隐藏');
+      render();
+    });
+    on('btnCopyKey', () => showToast('已复制房间密钥'));
+    on('btnSoloCopy', () => showToast('已复制密钥，发给好友即可进房'));
+    on('btnRestoreNet', () => { state.online = true; showToast('已恢复连接'); render(); });
+
+    on('btnMicToggle', () => { state.micOn = !state.micOn; showToast(state.micOn ? '已开麦（3A 语音处理已启用）' : '已闭麦'); render(); });
+    on('btnStartShare', () => { state.scene = 'l2'; state.role = 'host'; state.emergencyHint = false; state.qualityMenuOpen = false; showToast('已升级至 L2 屏幕共享（' + currentPreset().short + '）'); render(); });
+    on('btnStopShare', () => { state.scene = 'l1'; state.emergencyHint = false; state.takeoverPending = false; showToast('已停止共享，平滑回退至 L1 语音态'); render(); });
+    on('btnSwitchSource', () => showToast('弹出系统选择器换源；取消则保留原画面（L3 下先自动撤控）'));
+    on('btnFullStage', () => { state.chatOpen = false; state.unread = 1; showToast('进入画面全屏（右侧栏自动收起，按 Esc 退出）'); render(); });
+
+    on('btnTriggerTakeover', () => { state.takeoverPending = true; showToast('已向当前分享者发送接手申请（30s 倒计时）'); render(); });
+    on('btnReqTakeover', () => { state.takeoverPending = true; showToast('已发送接手共享申请'); render(); });
+    on('btnApproveTakeover', () => { state.takeoverPending = false; showToast('已同意接手，待对方确认选屏后无缝切换'); render(); });
+    on('btnRejectTakeover', () => { state.takeoverPending = false; showToast('已拒绝接手，保留原画面'); render(); });
+
+    on('btnTogglePause', () => { state.l3Sub = state.l3Sub === 'paused' ? 'active' : 'paused'; showToast(state.l3Sub === 'paused' ? '已暂停控制（仍在共享画面，仅本机可恢复）' : '已恢复远程控制'); render(); });
+    on('btnEndControlOnly', () => { state.scene = 'l2'; state.emergencyHint = false; showToast('已结束控制并释键，平滑回退至 L2 屏幕共享'); render(); });
+    on('btnEndControlAndShare', () => { state.scene = 'l1'; state.emergencyHint = false; showToast('已结束控制并停止共享，一步回退至 L1 语音态'); render(); });
+    on('btnEmergencyStopShare', () => { state.scene = 'l1'; state.emergencyHint = false; showToast('已立即停止共享，回到 L1 语音态'); render(); });
+    on('btnDismissEmergency', () => { state.emergencyHint = false; render(); });
+
+    on('stageClickZone', () => {
+      if (state.scene === 'l3' && state.role === 'viewer' && state.l3Sub !== 'paused') {
+        state.l3Sub = state.l3Sub === 'standby' ? 'active' : 'standby';
+        showToast(state.l3Sub === 'active' ? '已聚焦进入 L3b 正在控制（本机 M/F 已屏蔽）' : '已释放聚焦回到 L3a 待聚焦');
+        render();
+      }
+    });
+    on('btnRelMouse', () => { state.relativeMouse = !state.relativeMouse; showToast(state.relativeMouse ? '已开启游戏相对鼠标（按 Esc 退出）' : '已退出相对鼠标'); render(); });
+    on('btnGiveUpCtrl', () => { state.scene = 'l2'; showToast('已放弃控制权，回退至 L2 观看态'); render(); });
+
+    on('btnCollapseChat', () => { state.chatOpen = false; render(); });
+    on('btnToggleChat', () => { state.chatOpen = !state.chatOpen; if (state.chatOpen) { state.unread = 0; state.scrolledUpUnread = 0; } render(); });
+    on('btnJumpBottom', () => {
+      state.scrolledUpUnread = 0;
+      const list = document.getElementById('chatList');
+      if (list) list.scrollTop = list.scrollHeight;
+      render();
+    });
+
+    function sendChatNow() {
+      const inp = document.getElementById('chatInput');
+      const v = (inp?.value || '').trim();
+      if (!v) return;
+      if (v.length > 2000) { showToast('单条文字不能超过 2000 字'); return; }
+      state.messages.push({ id: Date.now(), author: 'KingShing（我）', self: true, time: '刚刚', type: 'text', text: v });
+      state.scrolledUpUnread = 0;
+      render();
+    }
+    on('btnSendChat', sendChatNow);
+    const chatInp = document.getElementById('chatInput');
+    if (chatInp) {
+      chatInp.onkeydown = e => {
+        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChatNow(); }
+      };
+    }
+    on('btnSendSampleImg', () => {
+      state.messages.push({ id: Date.now(), author: 'KingShing（我）', self: true, time: '刚刚', type: 'image', text: '剪贴板截图_' + Math.floor(Math.random()*90+10) + '.png（680 KB）' });
+      render();
+    });
+    document.querySelectorAll('[data-retry-msg]').forEach(b => b.onclick = () => {
+      const m = state.messages.find(x => x.id == b.dataset.retryMsg);
+      if (m) m.failed = false; showToast('已重发成功'); render();
+    });
+    document.querySelectorAll('[data-del-msg]').forEach(b => b.onclick = () => {
+      state.messages = state.messages.filter(x => x.id != b.dataset.delMsg); render();
+    });
+    document.querySelectorAll('[data-preview-img]').forEach(el => el.onclick = () => {
+      state.modal = 'img:' + el.dataset.previewImg; render();
+    });
+
+    on('btnRcViewOnly', () => { state.modal = null; state.scene = 'l2'; showToast('已降权为仅共享观看（L2，无输入权限）'); render(); });
+    on('btnRcApproveGo', () => { state.modal = null; state.scene = 'l3'; state.role = 'host'; state.l3Sub = 'active'; showToast('已预览单屏整屏并注册急停热键，进入 L3'); render(); });
+    on('btnHostGrantConfirm', () => { state.modal = null; state.scene = 'l3'; state.role = 'host'; state.l3Sub = 'active'; showToast('已主动授权给 rztong，等待对方聚焦控制'); render(); });
+    on('btnConfirmExit', () => { state.modal = null; state.scene = 'lobby'; state.micOn = false; showToast('已退出房间并清空本次聊天记录'); render(); });
+    on('btnCopyDiag', () => showToast('已复制脱敏诊断文本'));
+    on('btnDlDiag', () => showToast('已导出脱敏诊断文件'));
+    on('btnResetRelay', () => { state.modal = null; state.micOn = false; state.scene = 'l1'; showToast('已重置网络缓存并用原密钥重连（默认闭麦）'); render(); });
+    on('btnInstallUpdate', () => { state.modal = null; showToast(state.scene === 'lobby' ? '校验通过，准备重启安装新版本' : '通话中二次确认：安装将重启轻播并退出当前房间'); render(); });
+    on('btnSaveImg', () => showToast('已触发手动保存图片至本机'));
+  }
+
+  document.getElementById('mockupWindow').onclick = () => {
+    if (state.qualityMenuOpen || state.volPopoverMember) {
+      state.qualityMenuOpen = false; state.volPopoverMember = null; render();
+    }
+  };
+
+  document.querySelectorAll('#sceneTabs .wf-ctrl-btn').forEach(b => b.onclick = () => {
+    state.scene = b.dataset.scene;
+    state.modal = null; state.qualityMenuOpen = false; state.volPopoverMember = null;
+    if (state.scene === 'l3') state.l3Sub = state.role === 'viewer' ? 'standby' : 'active';
+    render();
+  });
+  document.getElementById('btnThemeCycle').onclick = cycleTheme;
+  document.getElementById('btnRole').onclick = () => {
+    state.role = state.role === 'host' ? 'viewer' : 'host';
+    if (state.scene === 'l3') state.l3Sub = state.role === 'viewer' ? 'standby' : 'active';
+    render();
+  };
+  document.getElementById('btnNet').onclick = () => { state.online = !state.online; render(); };
+
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (state.modal) { state.modal = null; showToast('Esc 优先级 1：已关闭顶层弹窗'); render(); }
+      else if (state.qualityMenuOpen || state.volPopoverMember) { state.qualityMenuOpen = false; state.volPopoverMember = null; render(); }
+      else if (state.scene === 'l3' && state.role === 'viewer' && state.l3Sub === 'active') {
+        state.l3Sub = 'standby'; state.relativeMouse = false; showToast('Esc 优先级 2：已释放控制聚焦回到 L3a'); render();
+      }
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

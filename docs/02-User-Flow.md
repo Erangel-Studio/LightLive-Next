@@ -130,9 +130,9 @@ flowchart TD
     end
 
     subgraph ChatFlow["右侧临时文字与图片聊天（L1–L3 持续可用）"]
-        ChatBranch --> LayoutCheck{"当前是否宽窗且非画面全屏？"}
-        LayoutCheck -->|是| OpenPanel["右侧展开消息列表"]
-        LayoutCheck -->|否| CollapsePanel["自动收起聊天栏（新消息显示未读角标）"]
+        ChatBranch --> LayoutCheck{"是否处于画面全屏或已手动收起右侧栏？"}
+        LayoutCheck -->|否（2K/4K 桌面默认）| OpenPanel["右侧常驻展开消息列表（L2/L3 顶部收纳成员条）"]
+        LayoutCheck -->|是| CollapsePanel["收起右侧栏（新消息显示未读角标）"]
         CollapsePanel -->|点击展开| OpenPanel
 
         OpenPanel --> NetCheck{"房间当前是否在线？"}
