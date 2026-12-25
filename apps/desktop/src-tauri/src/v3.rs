@@ -56,6 +56,7 @@ pub struct Session {
     file: FileTransferSession,
     ping: PingProbeSession,
     outbound: BTreeMap<String, Outbound>,
+    last_error: Option<&'static str>,
 }
 impl Default for Session {
     fn default() -> Self {
@@ -64,6 +65,7 @@ impl Default for Session {
             file: FileTransferSession::new().with_non_image_only_inbound(true),
             ping: PingProbeSession::new(),
             outbound: BTreeMap::new(),
+            last_error: None,
         }
     }
 }
@@ -85,6 +87,9 @@ pub fn reset(rt: &AppRuntime) {
     changed(rt);
 }
 fn peers(rt: &AppRuntime) -> Vec<String> {
+    if rt.real_media.is_none() {
+        return Vec::new();
+    }
     let Ok(room) = rt.session.read() else {
         return Vec::new();
     };
@@ -115,17 +120,62 @@ fn current(rt: &AppRuntime, peer: &str, generation: u64) -> Result<(), LlError> 
         Err(invalid("房间连接已变化"))
     }
 }
-async fn send(rt: &AppRuntime, peer: &str, generation: u64, bytes: &[u8]) -> Result<(), LlError> {
-    current(rt, peer, generation)?;
-    rt.real_media
+// A send may wait for SCTP backpressure. Check the current consent on every poll,
+// including the poll that actually enqueues bytes, not just before the first await.
+// No std mutex guard survives a Pending return.
+async fn send_permitted(
+    rt: &AppRuntime,
+    peer: &str,
+    generation: u64,
+    bytes: &[u8],
+    permitted: impl Fn(&Session) -> bool + Send + Sync,
+) -> Result<(), LlError> {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    let engine = rt
+        .real_media
         .as_ref()
-        .ok_or_else(|| invalid("无实时数据通道"))?
-        .send_file_bytes(&peer.to_owned(), bytes)
-        .await
+        .ok_or_else(|| invalid("无实时数据通道"))?;
+    let id = peer.to_owned();
+    let mut op = std::pin::pin!(engine.send_file_bytes(&id, bytes));
+    poll_fn(|cx| {
+        if !peers(rt).iter().any(|id| id == peer) {
+            return Poll::Ready(Err(invalid("对端已离开")));
+        }
+        let s = match lock(rt) {
+            Ok(s) => s,
+            Err(e) => return Poll::Ready(Err(e)),
+        };
+        if s.epoch != generation || !permitted(&s) {
+            return Poll::Ready(Err(invalid("操作已撤销")));
+        }
+        op.as_mut().poll(cx)
+    })
+    .await
+}
+async fn send_ping(
+    rt: &AppRuntime,
+    peer: &str,
+    generation: u64,
+    packet: PingProbePacket,
+) -> Result<(), LlError> {
+    send_permitted(rt,peer,generation,&packet.encode(),|s|
+        matches!(s.ping.state(),PingProbeState::Active{peer_id,session_id,..} if peer_id==peer && *session_id==packet.session_id)).await
 }
 async fn control(rt: &AppRuntime, peer: &str, generation: u64, msg: Wire) -> Result<(), LlError> {
     let bytes = serde_json::to_vec(&msg).map_err(|_| internal())?;
-    send(rt, peer, generation, &bytes).await
+    send_permitted(rt,peer,generation,&bytes,|s|match &msg{
+        Wire::File(FileMsg::Offer{transfer_id,..})=>s.file.is_mutually_enabled(peer) &&
+            s.outbound.get(peer).is_some_and(|o|o.transfer_id==*transfer_id && o.state=="offered"),
+        Wire::File(FileMsg::Accept{transfer_id})=>s.file.is_mutually_enabled(peer) &&
+            s.file.list_inbound_summaries().iter().any(|f| f.peer_id==peer && f.transfer_id==*transfer_id && f.state==InboundTransferState::Receiving),
+        Wire::File(FileMsg::OptIn{enabled})=>s.file.consent_state(peer).local_enabled==*enabled,
+        Wire::Ping(PingMsg::Request{..})=>matches!(s.ping.state(),PingProbeState::Requested{target_peer_id,..} if target_peer_id==peer),
+        Wire::Ping(PingMsg::Accept{session_id})=>matches!(s.ping.state(),PingProbeState::Active{peer_id,session_id:local,..} if peer_id==peer && local==session_id),
+        _=>true,
+    }).await
 }
 
 fn target(ping: &PingProbeSession) -> Option<String> {
@@ -158,7 +208,7 @@ pub fn tools_v3_status(
         })
         .collect();
     Ok(
-        json!({"peers":consent, "inbound":s.file.list_inbound_summaries(), "outbound":outbound,
+        json!({"peers":consent, "inbound":s.file.list_inbound_summaries(), "outbound":outbound,"lastError":s.last_error,
         "ping":{"state":s.ping.state(),"incoming":s.ping.pending_incoming(),"stats":s.ping.stats()}}),
     )
 }
@@ -226,6 +276,10 @@ pub async fn tools_file_offer(
     anonymize_name: bool,
 ) -> Result<bool, LlError> {
     require_main(&window)?;
+    let _picker = runtime
+        .v3_picker
+        .try_acquire()
+        .map_err(|_| invalid("已有文件选择或保存进行中"))?;
     let gen = epoch(&runtime, &peer_id)?;
     if !lock(&runtime)?.file.is_mutually_enabled(&peer_id) {
         return Err(invalid("双方须先开启文件互传"));
@@ -330,6 +384,10 @@ pub async fn tools_file_save(
     warning_accepted: bool,
 ) -> Result<bool, LlError> {
     require_main(&window)?;
+    let _picker = runtime
+        .v3_picker
+        .try_acquire()
+        .map_err(|_| invalid("已有文件选择或保存进行中"))?;
     let gen = epoch(&runtime, &peer_id)?;
     let name = {
         let s = lock(&runtime)?;
@@ -387,26 +445,34 @@ fn save_selected(
 ) -> Result<(), LlError> {
     use std::io::Write;
     current(rt, peer_id, gen)?;
-    let mut s = lock(rt)?;
-    if s.epoch != gen {
-        return Err(invalid("房间已变化"));
-    }
-    let bytes = s
-        .file
-        .completed_bytes_for_manual_save(peer_id, transfer_id, warning_accepted)?;
+    // Copy only the capped, verified buffer after the user chose a destination;
+    // a slow filesystem must not hold the consent/remote-stop mutex.
+    let bytes = {
+        let s = lock(rt)?;
+        if s.epoch != gen {
+            return Err(invalid("房间已变化"));
+        }
+        s.file
+            .completed_bytes_for_manual_save(peer_id, transfer_id, warning_accepted)?
+            .to_owned()
+    };
     let mut dst = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(path)
         .map_err(|_| invalid("请选择可写且尚不存在的目标文件"))?;
-    if dst.write_all(bytes).and_then(|_| dst.sync_all()).is_err() {
+    if dst.write_all(&bytes).and_then(|_| dst.sync_all()).is_err() {
         drop(dst);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
         return Err(invalid("保存失败，可重新选择位置"));
     }
-    let _ = s
-        .file
-        .take_completed_for_manual_save(peer_id, transfer_id)?;
+    // A room may have closed while its user-initiated disk write finished.
+    // Never consume an entry from a subsequent room generation.
+    if let Ok(mut s) = lock(rt) {
+        if s.epoch == gen {
+            let _ = s.file.take_completed_for_manual_save(peer_id, transfer_id);
+        }
+    }
     Ok::<_, LlError>(())
 }
 
@@ -607,7 +673,7 @@ pub async fn receive(rt: &Arc<AppRuntime>, peer: &str, bytes: &[u8]) -> Result<(
                 .handle_probe_packet(packet, rt.started_at.elapsed().as_micros() as u64)?
         };
         if let Some(reply) = reply {
-            send(rt, peer, gen, &reply.encode()).await?;
+            send_ping(rt, peer, gen, reply).await?;
         }
         return Ok(());
     }
@@ -623,17 +689,36 @@ pub async fn receive(rt: &Arc<AppRuntime>, peer: &str, bytes: &[u8]) -> Result<(
                 (Action::None, true)
             }
             None => {
-                let summary = s.file.push_chunk(peer, bytes, now)?;
-                if summary.state == InboundTransferState::ManualSaveRequired {
-                    (
+                let key = ll_media::decode_file_chunk(bytes)
+                    .map(|h| uuid::Uuid::from_bytes(h.transfer_id).to_string());
+                let known = key.filter(|id| {
+                    s.file.list_inbound_summaries().iter().any(|f| {
+                        f.peer_id == peer
+                            && &f.transfer_id == id
+                            && f.state == InboundTransferState::Receiving
+                    })
+                });
+                match s.file.push_chunk(peer, bytes, now) {
+                    Ok(summary) if summary.state == InboundTransferState::ManualSaveRequired => (
                         Action::Reply(Wire::File(FileMsg::Complete {
                             transfer_id: summary.transfer_id,
                             ok: true,
                         })),
                         true,
-                    )
-                } else {
-                    (Action::None, summary.received_chunks % 16 == 0)
+                    ),
+                    Ok(summary) => (Action::None, summary.received_chunks.is_multiple_of(16)),
+                    Err(err) => {
+                        if let Some(id) = known {
+                            let _ = s.file.reject_or_cancel(peer, &id, None);
+                            s.last_error = Some("文件未通过完整性检查或传输已中止，未写入磁盘");
+                            (
+                                Action::Reply(Wire::File(FileMsg::Cancel { transfer_id: id })),
+                                true,
+                            )
+                        } else {
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }
@@ -698,7 +783,13 @@ async fn stream_file(
                 out.state = "awaitingReceipt";
             }
         }
-        send(rt, peer, gen, &chunk).await?;
+        send_permitted(rt, peer, gen, &chunk, |s| {
+            s.file.is_mutually_enabled(peer)
+                && s.outbound.get(peer).is_some_and(|o| {
+                    o.transfer_id == id && matches!(o.state, "sending" | "awaitingReceipt")
+                })
+        })
+        .await?;
         {
             let mut s = lock(rt)?;
             if let Some(out) = s.outbound.get_mut(peer).filter(|o| o.transfer_id == id) {
@@ -766,7 +857,7 @@ pub fn start(rt: &Arc<AppRuntime>) {
                 (changed_state, packet)
             };
             if let Some((peer, gen, packet)) = send_tick {
-                if send(&rt, &peer, gen, &packet.encode()).await.is_err() {
+                if send_ping(&rt, &peer, gen, packet).await.is_err() {
                     if let Ok(mut s) = lock(&rt) {
                         if s.epoch == gen && target(&s.ping).as_deref() == Some(&peer) {
                             s.ping.disconnect();
@@ -934,6 +1025,73 @@ mod tests {
         );
         assert!(b.file.list_inbound_summaries().is_empty());
     }
+    #[test]
+    fn actual_rust_panic_hook_stores_no_raw_payload_and_respects_consent() {
+        // Install the global hook only in a dedicated child test process, never
+        // in another test's runtime or the user's desktop. No upload endpoint exists.
+        const KEY: &str = "LIGHTLIVE_V3_SYNTHETIC_CRASH_DIR";
+        if let Some(dir) = std::env::var_os(KEY) {
+            let path = std::path::PathBuf::from(dir);
+            let rt = Arc::new(AppRuntime::new_with_defaults(
+                path.join("settings.json"),
+                path.join("updates"),
+                false,
+            ));
+            install_crash_hook(&rt);
+            assert!(
+                std::panic::catch_unwind(|| panic!("synthetic-private-marker-example")).is_err()
+            );
+            let items = rt.crash_store.list_reports().unwrap();
+            assert_eq!(items.len(), 1);
+            let summary = &items[0];
+            assert_eq!(
+                summary.sanitized_message,
+                "Unhandled Rust panic (payload omitted)"
+            );
+            assert!(!summary.panic_location.contains(['/', '\\']));
+            let body = rt
+                .crash_store
+                .prepare_upload_payload(&summary.id, CrashUploadDecision::AllowOnce)
+                .unwrap()
+                .unwrap()
+                .payload_json;
+            assert!(!body.contains("synthetic-private-marker"));
+            assert_eq!(
+                rt.crash_store.consent().unwrap(),
+                CrashConsentChoice::AskEveryTime
+            );
+            rt.crash_store
+                .set_consent(CrashConsentChoice::NeverUpload)
+                .unwrap();
+            assert!(rt
+                .crash_store
+                .prepare_upload_payload(&summary.id, CrashUploadDecision::AllowOnce)
+                .unwrap()
+                .is_none());
+        } else {
+            let dir =
+                std::env::temp_dir().join(format!("ll-crash-fixture-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir(&dir).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "v3::tests::actual_rust_panic_hook_stores_no_raw_payload_and_respects_consent",
+                    "--nocapture",
+                ])
+                .env(KEY, &dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-private-marker"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn probe_binds_request_accept_and_stop_to_intended_peer() {
         let mut a = Session::default();

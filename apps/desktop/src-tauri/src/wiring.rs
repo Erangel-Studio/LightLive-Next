@@ -413,6 +413,7 @@ pub struct AppRuntime {
     pub gamepad_slots: Mutex<GamepadSlotManager>,
     pub gamepad_watchdog: Mutex<GamepadWatchdog>,
     pub v3: Mutex<crate::v3::Session>,
+    pub v3_picker: tokio::sync::Semaphore,
     pub crash_store: CrashReportStore,
     pub crash_io: Mutex<()>,
 }
@@ -589,6 +590,7 @@ impl AppRuntime {
             gamepad_slots: Mutex::new(GamepadSlotManager::new()),
             gamepad_watchdog: Mutex::new(GamepadWatchdog::new()),
             v3: Mutex::new(crate::v3::Session::default()),
+            v3_picker: tokio::sync::Semaphore::new(1),
         }
     }
 

@@ -230,9 +230,8 @@ async fn real_sctp_file_accept_save_and_ping_stop() {
         .unwrap()
         .ping
         .next_ping_packet(a.started_at.elapsed().as_micros() as u64)
-        .unwrap()
-        .encode();
-    send(&a, "B", 0, &ping).await.unwrap();
+        .unwrap();
+    send_ping(&a, "B", 0, ping).await.unwrap();
     eventually("native SCTP pong yields measured RTT", || {
         lock(&a).unwrap().ping.stats().sample_count == 1
     })
