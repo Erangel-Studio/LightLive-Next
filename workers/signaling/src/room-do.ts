@@ -137,6 +137,13 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
+  // DO RPC is reachable only from its Worker binding, never from a public HTTP route.
+  async isActiveMember(peerId: string, token: string): Promise<boolean> {
+    const member = this.findPeerById(peerId);
+    return member !== null && member.ws.readyState === WebSocket.OPEN &&
+      constantTimeEqual(member.att.resumeToken, token);
+  }
+
   override async fetch(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response(JSON.stringify({ error: "UPGRADE_REQUIRED" }), {

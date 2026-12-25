@@ -4,12 +4,17 @@ compatibility_date = "2026-01-01"
 
 [durable_objects]
 bindings = [
-  { name = "ROOM_DO", class_name = "RoomCoordinatorDO" }
+  { name = "ROOM_DO", class_name = "RoomCoordinatorDO" },
+  { name = "TURN_LIMIT_DO", class_name = "TurnRateLimiterDO" }
 ]
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RoomCoordinatorDO"]
+
+[[migrations]]
+tag = "v2-turn-rate"
+new_sqlite_classes = ["TurnRateLimiterDO"]
 
 # Production secrets (configure via `wrangler secret put`):
 # - CF_TURN_TOKEN_ID

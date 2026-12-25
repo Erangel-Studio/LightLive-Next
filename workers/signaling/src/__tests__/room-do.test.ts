@@ -208,38 +208,49 @@ describe("Signaling Worker HTTP routes & rate limiting (W1-A1)", () => {
     expect(badRes.status).toBe(400);
 
     const roomId = makeRoomId("turn_limit");
-    const beforeMs = Date.now();
-    for (let i = 0; i < 10; i++) {
-      const okRes = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
+    const peer = await joinPeer(roomId);
+    const secondRoom = makeRoomId("turn_other");
+    const other = await joinPeer(secondRoom);
+    const turn = (body: object, bearer?: string, ip = "198.51.100.42") =>
+      SELF.fetch("https://signaling.test/v1/turn-credentials", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
-        body: JSON.stringify({ roomId }),
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": ip,
+          ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+        },
+        body: JSON.stringify(body),
       });
-      expect(okRes.status).toBe(200);
-      const data = (await okRes.json()) as {
-        iceServers: Array<{ urls: string[] }>;
-        expiresAtMs: number;
-      };
+    const legacy = await turn({ roomId });
+    expect(legacy.status).toBe(200);
+    expect(await legacy.json()).toMatchObject({
+      iceServers: [{ urls: ["stun:stun.cloudflare.com:3478"] }],
+      relayAvailable: false, reason: "UPGRADE_FOR_AUTHENTICATED_TURN",
+    });
+    expect((await turn({ roomId, peerId: peer.peerId })).status).toBe(401);
+    expect((await turn({ roomId, peerId: other.peerId }, other.resumeToken)).status).toBe(403);
+
+    const beforeMs = Date.now();
+    const results = await Promise.all(Array.from({ length: 10 }, (_, i) =>
+      i % 2 === 0
+        ? turn({ roomId, peerId: peer.peerId }, peer.resumeToken)
+        : turn({ roomId: secondRoom, peerId: other.peerId }, other.resumeToken)));
+    for (const response of results) {
+      expect(response.status).toBe(200);
+      const data = await response.json<{ iceServers: unknown[]; expiresAtMs: number }>();
       expect(data.iceServers).toEqual([{ urls: ["stun:stun.cloudflare.com:3478"] }]);
       expect(data.expiresAtMs).toBeGreaterThanOrEqual(beforeMs + 3_500_000);
     }
-
-    // 11th request from same IP must be rate-limited.
-    const limited = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
-      body: JSON.stringify({ roomId }),
-    });
+    const limited = await turn({ roomId, peerId: peer.peerId }, peer.resumeToken);
     expect(limited.status).toBe(429);
     expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
-
-    // Distinct IP is unaffected.
-    const otherIp = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.99" },
-      body: JSON.stringify({ roomId }),
-    });
-    expect(otherIp.status).toBe(200);
+    expect((await turn({ roomId, peerId: peer.peerId }, peer.resumeToken, "198.51.100.99")).status).toBe(200);
+    const witness = await joinPeer(roomId);
+    peer.client.close();
+    expect((await witness.client.nextOfType<StateSyncPayload>("state_sync")).payload.reason).toBe("peer_left");
+    witness.client.close();
+    expect((await turn({ roomId, peerId: peer.peerId }, peer.resumeToken, "198.51.100.99")).status).toBe(403);
+    other.client.close();
   });
 });
 
