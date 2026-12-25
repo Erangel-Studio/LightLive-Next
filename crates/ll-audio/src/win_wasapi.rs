@@ -1,47 +1,42 @@
-//! Windows native WASAPI audio backend (`#[cfg(target_os = "windows")]`):
-//! - WASAPI Process Loopback activation parameters excluding own PID tree
-//!   (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK` +
-//!   `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`) for hardware-level echo prevention
-//! - Endpoint registry, atomic output-device switch rollback (`LL_E_AUDIO_OUT_SWITCH_FAIL`),
-//!   and `IMMNotificationClient` hot-plug recovery hooks
-//! - Zero external heavy crate dependencies; compiles cleanly under `#[cfg(target_os = "windows")]`
+//! Native Windows audio backend: process loopback excluding the app's own PID
+//! tree, device topology recovery, and privacy-consent-aware microphone state.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use std::sync::Mutex;
+use windows::core::PCWSTR;
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+};
 
 use ll_proto::ports::{AudioDeviceInfo, AudioDeviceList};
 use ll_proto::{ErrorCode, LlError, MicPermState};
 
 use crate::backend::{ApmProcessingStatus, AudioBackendEvent, AudioEventCallback, AudioOsBackend};
+use crate::win_loopback::{PcmCallback, WinLoopbackCapture};
 
-/// Win10 2004+ (build 19041+) WASAPI activation type for process loopback capture.
+/// Windows build 20348+ process loopback capture activation type.
 pub const AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK: u32 = 1;
-/// Excludes the target PID and all of its descendant processes from system loopback capture
-/// (ensures LightLive's own teammate voice output is never echoed back into shared audio).
+/// Exclude the app's own rendering process tree; never fall back to ordinary loopback.
 pub const PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE: u32 = 1;
 
-/// ABI-compatible layout matching Windows `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioClientProcessLoopbackParams {
     pub target_process_id: u32,
     pub process_loopback_mode: u32,
 }
-
-/// ABI-compatible header matching Windows `AUDIOCLIENT_ACTIVATION_PARAMS` for process loopback.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioClientActivationParams {
     pub activation_type: u32,
     pub process_loopback_params: AudioClientProcessLoopbackParams,
 }
-
 impl AudioClientActivationParams {
-    /// Builds WASAPI Process Loopback parameters excluding the current LightLive process tree.
     pub fn exclude_self_process_tree() -> Self {
         Self::exclude_process_tree(std::process::id())
     }
-
-    /// Builds WASAPI Process Loopback parameters excluding the specified `pid` and its children.
     pub const fn exclude_process_tree(pid: u32) -> Self {
         Self {
             activation_type: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -57,19 +52,149 @@ impl AudioClientActivationParams {
 struct WinWasapiState {
     inputs: Vec<AudioDeviceInfo>,
     outputs: Vec<AudioDeviceInfo>,
-    mic_perm: MicPermState,
     active_input_id: Option<String>,
     active_output_id: Option<String>,
     capture_muted: bool,
     share_audio_active: bool,
+    share_generation: u64,
     loopback_params: Option<AudioClientActivationParams>,
-    processing_status: ApmProcessingStatus,
 }
 
-/// Windows WASAPI backend implementing [`AudioOsBackend`].
+const CONSENT: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+const DESKTOP_CONSENT: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged";
+fn consent_value(root: HKEY, path: &str) -> Option<String> {
+    let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let value: Vec<u16> = "Value".encode_utf16().chain([0]).collect();
+    let mut buffer = [0u16; 64];
+    let mut size = (buffer.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(path.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.0 != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|&w| w == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+fn permission_from_values(values: [Option<&str>; 3]) -> MicPermState {
+    if values
+        .iter()
+        .flatten()
+        .any(|value| value.eq_ignore_ascii_case("Deny"))
+    {
+        MicPermState::Denied
+    } else if values
+        .iter()
+        .all(|value| value.is_some_and(|s| s.eq_ignore_ascii_case("Allow")))
+    {
+        MicPermState::Granted
+    } else {
+        // Registry consent isn't a definitive per-device access check. The
+        // live capture-device open is the actual access/capability boundary.
+        MicPermState::Unknown
+    }
+}
+fn query_mic_permission() -> MicPermState {
+    let machine = consent_value(HKEY_LOCAL_MACHINE, CONSENT);
+    let user = consent_value(HKEY_CURRENT_USER, CONSENT);
+    let desktop = consent_value(HKEY_CURRENT_USER, DESKTOP_CONSENT);
+    permission_from_values([machine.as_deref(), user.as_deref(), desktop.as_deref()])
+}
+
+struct DeviceWatcher {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Drop for DeviceWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+fn endpoint_lost(
+    previous: &[AudioDeviceInfo],
+    current: &[AudioDeviceInfo],
+    selected: Option<&str>,
+) -> bool {
+    selected.is_some_and(|id| {
+        let before = previous.iter().find(|device| device.id == id);
+        let after = current.iter().find(|device| device.id == id);
+        // winmm indices may be reassigned on hot-unplug. Same ID with a
+        // different name is considered lost, not silently switched.
+        after.is_none() || before.zip(after).is_some_and(|(a, b)| a.name != b.name)
+    })
+}
+fn apply_endpoint_update(
+    state: &Mutex<WinWasapiState>,
+    callback: &Mutex<Option<AudioEventCallback>>,
+    inputs: Vec<AudioDeviceInfo>,
+    outputs: Vec<AudioDeviceInfo>,
+) {
+    let (recovered_input, recovered_output, list) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.inputs == inputs && guard.outputs == outputs {
+            return;
+        }
+        let recovered_input =
+            endpoint_lost(&guard.inputs, &inputs, guard.active_input_id.as_deref());
+        let recovered_output =
+            endpoint_lost(&guard.outputs, &outputs, guard.active_output_id.as_deref());
+        if recovered_input {
+            guard.active_input_id = None;
+        }
+        if recovered_output {
+            guard.active_output_id = None;
+        }
+        guard.inputs = inputs;
+        guard.outputs = outputs;
+        let list = AudioDeviceList {
+            inputs: guard.inputs.clone(),
+            outputs: guard.outputs.clone(),
+            mac_apps: Vec::new(),
+            perm_state: query_mic_permission(),
+        };
+        (recovered_input, recovered_output, list)
+    };
+    let cb = callback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = cb {
+        if recovered_input {
+            cb(AudioBackendEvent::DeviceRecovered {
+                is_output: false,
+                new_device_id: None,
+            });
+        }
+        if recovered_output {
+            cb(AudioBackendEvent::DeviceRecovered {
+                is_output: true,
+                new_device_id: None,
+            });
+        }
+        cb(AudioBackendEvent::DevicesChanged(list));
+    }
+}
+
 pub struct WinWasapiBackend {
-    state: Mutex<WinWasapiState>,
-    callback: Mutex<Option<AudioEventCallback>>,
+    state: Arc<Mutex<WinWasapiState>>,
+    callback: Arc<Mutex<Option<AudioEventCallback>>>,
+    watcher: Mutex<Option<DeviceWatcher>>,
+    share_control: Mutex<()>,
+    share_capture: Mutex<Option<WinLoopbackCapture>>,
+    share_pcm_callback: Mutex<Option<PcmCallback>>,
 }
 
 impl Default for WinWasapiBackend {
@@ -77,27 +202,28 @@ impl Default for WinWasapiBackend {
         Self::new()
     }
 }
-
 impl WinWasapiBackend {
     pub fn new() -> Self {
         let state = WinWasapiState {
             inputs: crate::win_io::enumerate_winmm_inputs(),
             outputs: crate::win_io::enumerate_winmm_outputs(),
-            mic_perm: MicPermState::Granted,
             active_input_id: None,
             active_output_id: None,
             capture_muted: true,
             share_audio_active: false,
+            share_generation: 0,
             loopback_params: None,
-            processing_status: ApmProcessingStatus::all_active(),
         };
         Self {
-            state: Mutex::new(state),
-            callback: Mutex::new(None),
+            state: Arc::new(Mutex::new(state)),
+            callback: Arc::new(Mutex::new(None)),
+            watcher: Mutex::new(None),
+            share_control: Mutex::new(()),
+            share_capture: Mutex::new(None),
+            share_pcm_callback: Mutex::new(None),
         }
     }
 
-    /// Returns the active WASAPI Process Loopback activation parameters when share audio is running.
     pub fn active_loopback_params(&self) -> Option<AudioClientActivationParams> {
         self.state
             .lock()
@@ -105,77 +231,78 @@ impl WinWasapiBackend {
             .loopback_params
     }
 
-    /// Hot-plug hook called from `IMMNotificationClient` when Windows audio endpoints change.
-    /// Automatically recovers the active output endpoint to system default if unplugged.
+    pub fn set_share_pcm_callback(&self, cb: Option<PcmCallback>) {
+        *self
+            .share_pcm_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
+    /// Endpoint topology event, also used by the bounded native polling worker.
     pub fn on_endpoints_changed(
         &self,
         inputs: Vec<AudioDeviceInfo>,
         outputs: Vec<AudioDeviceInfo>,
     ) {
-        let (recovered_output, list) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.inputs = inputs;
-            guard.outputs = outputs;
+        apply_endpoint_update(&self.state, &self.callback, inputs, outputs);
+    }
 
-            let recovered_output = match guard.active_output_id.as_deref() {
-                Some(active_id) if !guard.outputs.iter().any(|d| d.id == active_id) => {
-                    guard.active_output_id = None;
-                    Some(None)
+    fn ensure_watcher(&self) {
+        let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        if watcher.is_some() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let state = self.state.clone();
+        let callback = self.callback.clone();
+        if let Ok(worker) = thread::Builder::new()
+            .name("ll-win-audio-devices".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_secs(1));
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    apply_endpoint_update(
+                        &state,
+                        &callback,
+                        crate::win_io::enumerate_winmm_inputs(),
+                        crate::win_io::enumerate_winmm_outputs(),
+                    );
                 }
-                _ => None,
-            };
-
-            let list = AudioDeviceList {
-                inputs: guard.inputs.clone(),
-                outputs: guard.outputs.clone(),
-                mac_apps: Vec::new(),
-                perm_state: guard.mic_perm,
-            };
-            (recovered_output, list)
-        };
-
-        let cb = self
-            .callback
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = cb {
-            if let Some(new_device_id) = recovered_output {
-                cb(AudioBackendEvent::DeviceRecovered {
-                    is_output: true,
-                    new_device_id,
-                });
-            }
-            cb(AudioBackendEvent::DevicesChanged(list));
+            })
+        {
+            *watcher = Some(DeviceWatcher {
+                stop,
+                worker: Some(worker),
+            });
         }
     }
 }
 
 impl AudioOsBackend for WinWasapiBackend {
     fn list_devices(&self) -> Result<AudioDeviceList, LlError> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(AudioDeviceList {
-            inputs: guard.inputs.clone(),
-            outputs: guard.outputs.clone(),
+            inputs: crate::win_io::enumerate_winmm_inputs(),
+            outputs: crate::win_io::enumerate_winmm_outputs(),
             mac_apps: Vec::new(),
-            perm_state: guard.mic_perm,
+            perm_state: query_mic_permission(),
         })
     }
 
     fn mic_permission_state(&self) -> MicPermState {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mic_perm
+        query_mic_permission()
     }
 
     fn ensure_mic_permission(&self) -> Result<MicPermState, LlError> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.mic_perm {
-            MicPermState::Granted => Ok(MicPermState::Granted),
-            MicPermState::Denied | MicPermState::PermanentlyDenied | MicPermState::Unknown => {
+        match self.mic_permission_state() {
+            MicPermState::Denied | MicPermState::PermanentlyDenied => {
                 Err(LlError::new(ErrorCode::MicPermDenied))
             }
+            // For a Win32 desktop app the live capture-device open may be the
+            // only authoritative check. Unknown is not fabricated as Granted.
+            state => Ok(state),
         }
     }
 
@@ -186,7 +313,6 @@ impl AudioOsBackend for WinWasapiBackend {
             .active_input_id
             .clone()
     }
-
     fn active_output_device(&self) -> Option<String> {
         self.state
             .lock()
@@ -196,92 +322,174 @@ impl AudioOsBackend for WinWasapiBackend {
     }
 
     fn set_input_device(&self, id: Option<&str>) -> Result<(), LlError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(target_id) = id {
-            if !guard.inputs.iter().any(|d| d.id == target_id) {
+        if let Some(target) = id {
+            if !crate::win_io::enumerate_winmm_inputs()
+                .iter()
+                .any(|d| d.id == target)
+            {
                 return Err(LlError::with_detail(
                     ErrorCode::InvalidState,
-                    format!("WASAPI capture endpoint not found: {target_id}"),
+                    "WASAPI capture endpoint not found",
                 ));
             }
         }
-        guard.active_input_id = id.map(str::to_owned);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_input_id = id.map(str::to_owned);
         Ok(())
     }
-
     fn set_output_device(&self, id: Option<&str>) -> Result<(), LlError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(target_id) = id {
-            if !guard.outputs.iter().any(|d| d.id == target_id) {
-                // Atomic rollback: active_output_id stays on previous working endpoint.
+        if let Some(target) = id {
+            if !crate::win_io::enumerate_winmm_outputs()
+                .iter()
+                .any(|d| d.id == target)
+            {
                 return Err(LlError::with_detail(
                     ErrorCode::AudioOutSwitchFail,
-                    format!("WASAPI render endpoint not found: {target_id}"),
+                    "WASAPI render endpoint not found",
                 ));
             }
         }
-        guard.active_output_id = id.map(str::to_owned);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_output_id = id.map(str::to_owned);
         Ok(())
     }
-
     fn set_capture_muted(&self, muted: bool) -> Result<(), LlError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.capture_muted = muted;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capture_muted = muted;
         Ok(())
     }
-
     fn start_share_audio(&self, _mac_app_pid: Option<u32>) -> Result<(), LlError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.loopback_params = Some(AudioClientActivationParams::exclude_self_process_tree());
-        guard.share_audio_active = true;
+        let _control = self.share_control.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .share_generation
+            .checked_add(1)
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let sink = self
+            .share_pcm_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    "Share audio transport is not connected",
+                )
+            })?;
+        let state = self.state.clone();
+        let frame_callback: PcmCallback = Arc::new(move |pcm| {
+            let active = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.share_audio_active && guard.share_generation == generation
+            };
+            if active {
+                sink(pcm);
+            }
+        });
+        let state = self.state.clone();
+        let callback = self.callback.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let ended_clone = ended.clone();
+        let on_stopped = Arc::new(move || {
+            ended_clone.store(true, Ordering::Release);
+            let lost = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.share_generation == generation && guard.share_audio_active {
+                    guard.share_audio_active = false;
+                    guard.loopback_params = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if lost {
+                let cb = callback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(cb) = cb {
+                    cb(AudioBackendEvent::ShareSourceLost {
+                        pid: None,
+                        error: LlError::new(ErrorCode::AudioShareSourceLost),
+                    });
+                }
+            }
+        });
+        let candidate = WinLoopbackCapture::start(frame_callback, on_stopped)
+            .map_err(|detail| LlError::with_detail(ErrorCode::AudioShareSourceLost, detail))?;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if ended.load(Ordering::Acquire) {
+                return Err(LlError::new(ErrorCode::AudioShareSourceLost));
+            }
+            guard.share_generation = generation;
+            guard.loopback_params = Some(AudioClientActivationParams::exclude_self_process_tree());
+            guard.share_audio_active = true;
+        }
+        *self.share_capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(candidate);
         Ok(())
     }
-
     fn stop_share_audio(&self) -> Result<(), LlError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.share_audio_active = false;
-        guard.loopback_params = None;
+        let _control = self.share_control.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.share_audio_active = false;
+            guard.loopback_params = None;
+        }
+        self.share_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         Ok(())
     }
-
     fn is_share_audio_active(&self) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .share_audio_active
     }
-
     fn set_event_callback(&self, cb: Option<AudioEventCallback>) {
-        let mut guard = self.callback.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = cb;
+        let has_callback = cb.is_some();
+        *self.callback.lock().unwrap_or_else(|e| e.into_inner()) = cb;
+        if has_callback {
+            self.ensure_watcher();
+        } else {
+            // Drop outside mutex so a callback already in flight cannot deadlock.
+            let watcher = self
+                .watcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            drop(watcher);
+        }
     }
-
     fn processing_status(&self) -> ApmProcessingStatus {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .processing_status
-            .clone()
+        ApmProcessingStatus {
+            aec_active: false,
+            ns_active: false,
+            agc_active: false,
+            processing_degraded: vec!["External audio processing not verified".to_owned()],
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
-
     #[test]
-    fn process_loopback_excludes_own_pid_tree() {
+    fn process_loopback_excludes_own_pid_tree_and_needs_transport() {
         let backend = WinWasapiBackend::new();
+        assert_eq!(
+            backend.start_share_audio(None).unwrap_err().code,
+            ErrorCode::InvalidState
+        );
         assert!(!backend.is_share_audio_active());
-        assert!(backend.active_loopback_params().is_none());
-
-        backend.start_share_audio(None).unwrap();
-        assert!(backend.is_share_audio_active());
-        let params = backend
-            .active_loopback_params()
-            .expect("loopback params must be active");
+        let params = AudioClientActivationParams::exclude_self_process_tree();
         assert_eq!(
             params.activation_type,
             AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
@@ -294,37 +502,47 @@ mod tests {
             params.process_loopback_params.process_loopback_mode,
             PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
         );
-
         backend.stop_share_audio().unwrap();
-        assert!(!backend.is_share_audio_active());
         assert!(backend.active_loopback_params().is_none());
     }
-
+    #[test]
+    fn permissions_fail_closed_on_deny_and_do_not_fake_grant() {
+        assert_eq!(
+            permission_from_values([Some("Deny"), Some("Allow"), None]),
+            MicPermState::Denied
+        );
+        assert_eq!(
+            permission_from_values([Some("Allow"), Some("Allow"), None]),
+            MicPermState::Unknown
+        );
+        assert_eq!(
+            permission_from_values([Some("Allow"); 3]),
+            MicPermState::Granted
+        );
+        assert_eq!(permission_from_values([None; 3]), MicPermState::Unknown);
+    }
     #[test]
     fn output_switch_failure_rolls_back_and_hotplug_recovers() {
         let backend = WinWasapiBackend::new();
         backend
             .set_output_device(Some("wasapi-default-render"))
             .unwrap();
-        assert_eq!(
-            backend.active_output_device().as_deref(),
-            Some("wasapi-default-render")
-        );
-
         let err = backend
             .set_output_device(Some("missing-endpoint"))
-            .expect_err("missing WASAPI endpoint must fail");
+            .expect_err("missing device");
         assert_eq!(err.code, ErrorCode::AudioOutSwitchFail);
         assert_eq!(
             backend.active_output_device().as_deref(),
             Some("wasapi-default-render")
         );
 
-        let recovered: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-        let recovered_clone = Arc::clone(&recovered);
-        backend.set_event_callback(Some(Arc::new(move |ev| {
+        let recovered = Arc::new(Mutex::new(false));
+        let recovered_clone = recovered.clone();
+        // Install callback directly: unit test controls topology events, no
+        // asynchronous native polling worker should interfere with the fixture.
+        *backend.callback.lock().unwrap() = Some(Arc::new(move |event| {
             if matches!(
-                ev,
+                event,
                 AudioBackendEvent::DeviceRecovered {
                     is_output: true,
                     new_device_id: None
@@ -332,9 +550,7 @@ mod tests {
             ) {
                 *recovered_clone.lock().unwrap() = true;
             }
-        })));
-
-        // Unplugging active output falls back to system default (`None`).
+        }));
         backend.on_endpoints_changed(
             vec![],
             vec![AudioDeviceInfo {
@@ -346,5 +562,19 @@ mod tests {
         assert_eq!(backend.active_output_device(), None);
         assert!(*recovered.lock().unwrap());
     }
+    #[test]
+    fn winmm_index_reuse_is_detected_as_endpoint_loss() {
+        let before = [AudioDeviceInfo {
+            id: "winmm-in-0".into(),
+            name: "Selected mic".into(),
+            is_default: false,
+        }];
+        let after = [AudioDeviceInfo {
+            id: "winmm-in-0".into(),
+            name: "Different mic".into(),
+            is_default: false,
+        }];
+        assert!(endpoint_lost(&before, &after, Some("winmm-in-0")));
+        assert!(!endpoint_lost(&before, &before, Some("winmm-in-0")));
+    }
 }
-

@@ -9,6 +9,8 @@ pub mod pipeline;
 #[cfg(target_os = "windows")]
 pub mod win_io;
 #[cfg(target_os = "windows")]
+mod win_loopback;
+#[cfg(target_os = "windows")]
 pub mod win_wasapi;
 
 pub use backend::{ApmProcessingStatus, AudioBackendEvent, AudioEventCallback, AudioOsBackend};
