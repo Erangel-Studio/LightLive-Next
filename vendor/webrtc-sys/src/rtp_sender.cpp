@@ -149,7 +149,10 @@ RtpSender::RtpSender(
       peer_connection_(std::move(peer_connection)) {}
 
 bool RtpSender::set_track(std::shared_ptr<MediaStreamTrack> track) const {
-  return sender_->SetTrack(track->rtc_track().get());
+  // The Rust API represents detachment as set_track(None), which crosses
+  // the bridge as a null shared_ptr. Pass nullptr through to WebRTC instead
+  // of dereferencing the absent track; sender lifetime is independent of it.
+  return sender_->SetTrack(track ? track->rtc_track().get() : nullptr);
 }
 
 std::shared_ptr<MediaStreamTrack> RtpSender::track() const {
