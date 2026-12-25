@@ -293,6 +293,11 @@ pub async fn room_join_live_impl(
     raw_key: String,
     nickname: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
+    room_join_with_invite(runtime, raw_key, nickname, None).await
+}
+
+async fn room_join_with_invite(runtime: &Arc<AppRuntime>, raw_key: String, nickname: Option<String>, invite_code: Option<String>) -> Result<AppUiSnapshot, LlError> {
+    if invite_code.is_some() && raw_key.trim().is_empty() { return Err(LlError::new(ErrorCode::KeyTooShort)); }
     let _operation = runtime.room_op.try_lock()
         .map_err(|_| LlError::new(ErrorCode::InvalidState))?;
     if runtime.ui_snapshot().phase != RoomPhase::Lobby {
@@ -303,7 +308,7 @@ pub async fn room_join_live_impl(
     let result = tokio::select! {
         biased;
         _ = generation.changed() => Err(LlError::with_detail(ErrorCode::InvalidState, "join cancelled")),
-        result = join_room_locked(runtime, raw_key, nickname) => result,
+        result = join_room_locked(runtime, raw_key, nickname, invite_code) => result,
     };
     if result.is_err() {
         runtime.shutdown_room_locked().await;
@@ -316,6 +321,7 @@ async fn join_room_locked(
     runtime: &Arc<AppRuntime>,
     raw_key: String,
     nickname: Option<String>,
+    invite_code: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
     let (Some(base_url), Some(real_media), Some(outbound_sig_rx)) = (
         runtime.effective_signaling_base_url(),
@@ -379,7 +385,7 @@ async fn join_room_locked(
             can_decode_hevc: true,
             app_version: runtime.app_version.clone(),
         },
-        invite_code: None,
+        invite_code,
     };
 
     let connect = connect_and_drive_signaling(params.clone(), real_media.clone(), outbound_sig_rx.clone(), sig_event_tx);
@@ -494,7 +500,8 @@ async fn join_room_locked(
                             biased;
                             _ = generation.changed() => return,
                             result = connect_and_drive_signaling_with_resume(
-                                params.clone(), real_media.clone(), outbound_sig_rx.clone(), tx,
+                                SignalingConnectParams { invite_code: None, ..params.clone() },
+                                real_media.clone(), outbound_sig_rx.clone(), tx,
                                 Some((&live_handle.self_peer_id, &live_handle.resume_token))
                             ) => result,
                         };
@@ -555,8 +562,9 @@ pub async fn room_join(
     runtime: State<'_, Arc<AppRuntime>>,
     raw_key: String,
     nickname: Option<String>,
+    invite_code: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = room_join_live_impl(&runtime, raw_key, nickname).await?;
+    let snap = room_join_with_invite(&runtime, raw_key, nickname, invite_code).await?;
     emit_snapshot(&app, &runtime.ui_snapshot());
     Ok(snap)
 }
@@ -691,6 +699,7 @@ pub async fn audio_set_muted_impl(
     runtime: &AppRuntime,
     muted: bool,
 ) -> Result<AppUiSnapshot, LlError> {
+    runtime.audio.set_muted(muted).await?;
     {
         let mut sess = runtime
             .session
@@ -698,7 +707,6 @@ pub async fn audio_set_muted_impl(
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
         sess.set_muted(muted)?;
     }
-    runtime.audio.set_muted(muted).await?;
     runtime.mic_muted.store(muted, Ordering::Release);
     eprintln!("[LightLive] Mic muted={muted}");
     if muted {
@@ -711,7 +719,15 @@ pub async fn audio_set_muted_impl(
             }),
         );
     }
-    runtime.send_signaling("voice_state", json!({ "muted": muted }));
+    if runtime.real_media.is_some() && runtime.ui_snapshot().phase == RoomPhase::Active {
+        if let Err(err) = runtime.send_signaling_checked("voice_state", json!({"muted": muted})) {
+            runtime.stop_live_mic();
+            let _ = runtime.audio.set_muted(true).await;
+            if let Ok(mut sess) = runtime.session.write() { let _ = sess.set_muted(true); }
+            runtime.emit_current_snapshot();
+            return Err(err);
+        }
+    }
     runtime.refresh_wake_lock();
     Ok(runtime.ui_snapshot())
 }
