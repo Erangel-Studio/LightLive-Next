@@ -9,29 +9,29 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use libwebrtc::audio_frame::AudioFrame;
-use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::audio_source::AudioSourceOptions;
+use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::peer_connection_factory::{
     ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
 };
 use libwebrtc::video_frame::VideoFrame;
-use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
+use libwebrtc::video_source::native::NativeVideoSource;
 use ll_proto::{
-    CtrlRealtimePacket, CtrlReliableMsg, EncodedVideoCallback, ErrorCode, LlError, MediaEnginePort,
-    MediaEpoch, MediaStatsSummary, PeerId, QualityPresetId, ShareEpoch, MAX_ROOM_PEERS,
+    CtrlRealtimePacket, CtrlReliableMsg, EncodedVideoCallback, ErrorCode, LlError, MAX_ROOM_PEERS,
+    MediaEnginePort, MediaEpoch, MediaStatsSummary, PeerId, QualityPresetId, ShareEpoch,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
 use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
-use crate::chat_dc::{encode_text_message, prepare_image_transfer, ChatDcSession};
+use crate::chat_dc::{ChatDcSession, encode_text_message, prepare_image_transfer};
 use crate::latency::{EncoderCapabilities, EncoderFallbackChain, LowLatencyConfig};
 use crate::peer::{
-    now_unix_ms, IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession,
-    PeerSessionParams, RemoteAudioCallback, RoomMediaAuth,
+    IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession, PeerSessionParams,
+    RemoteAudioCallback, RoomMediaAuth, now_unix_ms,
 };
-use crate::video::{needs_turn_refresh, VideoTapHandle};
+use crate::video::{VideoTapHandle, needs_turn_refresh};
 
 const MAX_REMOTE_PEERS: usize = MAX_ROOM_PEERS - 1; // Full-mesh up to 3 room members = 2 remote PCs
 
@@ -403,8 +403,8 @@ impl MediaEngine {
             || height < 2
             || width > 8192
             || height > 8192
-            || width % 2 != 0
-            || height % 2 != 0
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
         {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
@@ -1092,18 +1092,20 @@ impl MediaEnginePort for MediaEngine {
                 .collect::<Vec<_>>()
         };
         let mut best: Option<MediaStatsSummary> = None;
-        for result in futures_util::future::join_all(futures).await {
-            if let Some(summary) = result {
-                let replace = match &best {
-                    None => true,
-                    Some(prev) => {
-                        summary.width * summary.height > prev.width * prev.height
-                            || (summary.bitrate_kbps > prev.bitrate_kbps)
-                    }
-                };
-                if replace {
-                    best = Some(summary);
+        for summary in futures_util::future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            let replace = match &best {
+                None => true,
+                Some(prev) => {
+                    summary.width * summary.height > prev.width * prev.height
+                        || (summary.bitrate_kbps > prev.bitrate_kbps)
                 }
+            };
+            if replace {
+                best = Some(summary);
             }
         }
         best
@@ -1140,8 +1142,8 @@ mod tests {
 
     use libwebrtc::video_frame::{I420Buffer, VideoRotation};
     use ll_proto::{
-        CtrlRealtimePayload, VideoFramePacket, VIDEO_CODEC_H264_ANNEXB, VIDEO_FLAG_CONFIG_RESET,
-        VIDEO_FLAG_KEYFRAME,
+        CtrlRealtimePayload, VIDEO_CODEC_H264_ANNEXB, VIDEO_FLAG_CONFIG_RESET, VIDEO_FLAG_KEYFRAME,
+        VideoFramePacket,
     };
 
     use crate::chat_dc::new_msg_id_v7;
@@ -1939,11 +1941,13 @@ mod tests {
             share_epoch: 4,
             max_preset_id: QualityPresetId::Saver720p30,
         };
-        assert!(engine
-            .handle_inbound_ctrl_reliable(&viewer_b, &stale)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            engine
+                .handle_inbound_ctrl_reliable(&viewer_b, &stale)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             engine.effective_viewer_preset_for(&viewer_b),
             QualityPresetId::High1440p60
