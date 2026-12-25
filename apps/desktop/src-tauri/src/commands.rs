@@ -971,11 +971,25 @@ pub async fn chat_send_text_impl(runtime: &AppRuntime, text: String) -> Result<S
         (targets, self_id)
     };
 
-    runtime
-        .media
-        .send_chat_text(&target_peers, &msg_id, &text)
-        .await?;
+    if let Err(err)=runtime.media.send_chat_text(&target_peers,&msg_id,&text).await {
+        if let Ok(mut session)=runtime.session.write(){session.chat.mark_send_timeout(&msg_id);}
+        runtime.emit_current_snapshot();return Err(err);
+    }
     Ok(msg_id)
+}
+
+fn schedule_chat_ack_timeout(runtime:&Arc<AppRuntime>,msg_id:String) {
+    let weak=Arc::downgrade(runtime);
+    let room=runtime.ui_snapshot().img_base_url;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        let Some(rt)=weak.upgrade() else{return;};
+        let changed=rt.session.write().map(|mut session| {
+            if session.img_base_url!=room{return false;}
+            !session.chat.mark_send_timeout(&msg_id).is_empty()
+        }).unwrap_or(false);
+        if changed{rt.emit_current_snapshot();}
+    });
 }
 
 #[tauri::command]
@@ -985,6 +999,7 @@ pub async fn chat_send_text(
     text: String,
 ) -> Result<String, LlError> {
     let msg_id = chat_send_text_impl(&runtime, text).await?;
+    schedule_chat_ack_timeout(&runtime,msg_id.clone());
     emit_snapshot(&app, &runtime.ui_snapshot());
     Ok(msg_id)
 }
@@ -1052,10 +1067,10 @@ pub async fn chat_send_image_impl(
         targets
     };
 
-    runtime
-        .media
-        .send_chat_image(&target_peers, &msg_id, &mime, &payload)
-        .await?;
+    if let Err(err)=runtime.media.send_chat_image(&target_peers,&msg_id,&mime,&payload).await {
+        if let Ok(mut session)=runtime.session.write(){session.chat.mark_send_timeout(&msg_id);}
+        runtime.emit_current_snapshot();return Err(err);
+    }
     Ok(msg_id)
 }
 
@@ -1069,6 +1084,7 @@ pub async fn chat_send_image(
 ) -> Result<String, LlError> {
     if file_path.is_some() && bytes.is_none() { return Err(LlError::new(ErrorCode::InvalidState)); }
     let msg_id = chat_send_image_impl(&runtime, None, bytes, mime).await?;
+    schedule_chat_ack_timeout(&runtime,msg_id.clone());
     emit_snapshot(&app, &runtime.ui_snapshot());
     Ok(msg_id)
 }
@@ -1108,16 +1124,14 @@ pub async fn chat_retry_or_delete_impl(
                 let img = sess.chat.read_full_or_thumb(&msg_id);
                 (targets, text, img)
             };
-            if let Some(text) = text_opt {
-                runtime
-                    .media
-                    .send_chat_text(&targets, &msg_id, &text)
-                    .await?;
-            } else if let Some(img) = img_opt {
-                runtime
-                    .media
-                    .send_chat_image(&targets, &msg_id, &img.mime, &img.bytes)
-                    .await?;
+            let sent=if let Some(text)=text_opt {
+                runtime.media.send_chat_text(&targets,&msg_id,&text).await
+            } else if let Some(img)=img_opt {
+                runtime.media.send_chat_image(&targets,&msg_id,&img.mime,&img.bytes).await
+            } else {Err(LlError::new(ErrorCode::InvalidState))};
+            if let Err(err)=sent {
+                if let Ok(mut session)=runtime.session.write(){session.chat.mark_send_timeout(&msg_id);}
+                runtime.emit_current_snapshot();return Err(err);
             }
             Ok(runtime.ui_snapshot())
         }
@@ -1132,7 +1146,8 @@ pub async fn chat_retry_or_delete(
     msg_id: String,
     action: String,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = chat_retry_or_delete_impl(&runtime, msg_id, action).await?;
+    let snap = chat_retry_or_delete_impl(&runtime, msg_id.clone(), action.clone()).await?;
+    if action=="retry" {schedule_chat_ack_timeout(&runtime,msg_id);}
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
