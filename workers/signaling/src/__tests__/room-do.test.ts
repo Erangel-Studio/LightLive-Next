@@ -1,6 +1,8 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  isValidScopeMask,
+  validateRtcSignalPayload,
   type ErrorPayload,
   type PeerCapabilities,
   type RoomCoordSnapshot,
@@ -206,38 +208,49 @@ describe("Signaling Worker HTTP routes & rate limiting (W1-A1)", () => {
     expect(badRes.status).toBe(400);
 
     const roomId = makeRoomId("turn_limit");
-    const beforeMs = Date.now();
-    for (let i = 0; i < 10; i++) {
-      const okRes = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
+    const peer = await joinPeer(roomId);
+    const secondRoom = makeRoomId("turn_other");
+    const other = await joinPeer(secondRoom);
+    const turn = (body: object, bearer?: string, ip = "198.51.100.42") =>
+      SELF.fetch("https://signaling.test/v1/turn-credentials", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
-        body: JSON.stringify({ roomId }),
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": ip,
+          ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+        },
+        body: JSON.stringify(body),
       });
-      expect(okRes.status).toBe(200);
-      const data = (await okRes.json()) as {
-        iceServers: Array<{ urls: string[] }>;
-        expiresAtMs: number;
-      };
+    const legacy = await turn({ roomId });
+    expect(legacy.status).toBe(200);
+    expect(await legacy.json()).toMatchObject({
+      iceServers: [{ urls: ["stun:stun.cloudflare.com:3478"] }],
+      relayAvailable: false, reason: "UPGRADE_FOR_AUTHENTICATED_TURN",
+    });
+    expect((await turn({ roomId, peerId: peer.peerId })).status).toBe(401);
+    expect((await turn({ roomId, peerId: other.peerId }, other.resumeToken)).status).toBe(403);
+
+    const beforeMs = Date.now();
+    const results = await Promise.all(Array.from({ length: 10 }, (_, i) =>
+      i % 2 === 0
+        ? turn({ roomId, peerId: peer.peerId }, peer.resumeToken)
+        : turn({ roomId: secondRoom, peerId: other.peerId }, other.resumeToken)));
+    for (const response of results) {
+      expect(response.status).toBe(200);
+      const data = await response.json<{ iceServers: unknown[]; expiresAtMs: number }>();
       expect(data.iceServers).toEqual([{ urls: ["stun:stun.cloudflare.com:3478"] }]);
       expect(data.expiresAtMs).toBeGreaterThanOrEqual(beforeMs + 3_500_000);
     }
-
-    // 11th request from same IP must be rate-limited.
-    const limited = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
-      body: JSON.stringify({ roomId }),
-    });
+    const limited = await turn({ roomId, peerId: peer.peerId }, peer.resumeToken);
     expect(limited.status).toBe(429);
     expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
-
-    // Distinct IP is unaffected.
-    const otherIp = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.99" },
-      body: JSON.stringify({ roomId }),
-    });
-    expect(otherIp.status).toBe(200);
+    expect((await turn({ roomId, peerId: peer.peerId }, peer.resumeToken, "198.51.100.99")).status).toBe(200);
+    const witness = await joinPeer(roomId);
+    peer.client.close();
+    expect((await witness.client.nextOfType<StateSyncPayload>("state_sync")).payload.reason).toBe("peer_left");
+    witness.client.close();
+    expect((await turn({ roomId, peerId: peer.peerId }, peer.resumeToken, "198.51.100.99")).status).toBe(403);
+    other.client.close();
   });
 });
 
@@ -364,6 +377,58 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     forger.client.close();
   });
 
+  it("does not restore gamepad or pending consent on resume; host reset to L1 drops pending consent", async () => {
+    const roomId = makeRoomId("consent_lifecycle");
+    const host = await joinPeer(roomId);
+    const viewer = await joinPeer(roomId);
+    const third = await joinPeer(roomId);
+    const snapshotAfter = async (reason: string) => {
+      for (;;) {
+        const { payload } = await host.client.nextOfType<StateSyncPayload>("state_sync");
+        if (payload.reason === reason) return payload.snapshot;
+      }
+    };
+    host.client.send("share_start", DISPLAY_SHARE);
+    await snapshotAfter("share_start");
+    host.client.send("ctrl_grant_direct", { controllerPeerId: viewer.peerId, grantedScope: SCOPE_GAMEPAD });
+    const assigned = await snapshotAfter("ctrl_grant_direct");
+    expect(assigned.control.gamepadSlots.map(s => s.peerId)).toEqual([viewer.peerId]);
+    viewer.client.send("ctrl_req", { targetPeerId: host.peerId, requestedScope: SCOPE_KM });
+    await snapshotAfter("ctrl_req");
+    const resumed = await joinPeer(roomId, { resumePeerId: viewer.peerId, resumeToken: viewer.resumeToken });
+    expect(resumed.snapshot.control).toMatchObject({ status: "none", pendingRequest: null, gamepadSlots: [], grantedScope: 0 });
+    expect(resumed.snapshot.peers.find(p => p.peerId === viewer.peerId)?.voiceMuted).toBe(true);
+    host.client.send("ctrl_grant_direct", { controllerPeerId: resumed.peerId, grantedScope: SCOPE_KM });
+    const active = await snapshotAfter("ctrl_grant_direct");
+    third.client.send("ctrl_req", { targetPeerId: host.peerId, requestedScope: SCOPE_GAMEPAD });
+    expect((await snapshotAfter("ctrl_req")).control.pendingRequest).not.toBeNull();
+    host.client.send("ctrl_revoke", { controlEpoch: active.control.controlEpoch, reason: "user", nextLevel: "L1" });
+    const idle = await snapshotAfter("ctrl_revoke");
+    expect(idle.share.status).toBe("idle");
+    expect(idle.control).toMatchObject({ status: "none", pendingRequest: null, gamepadSlots: [], grantedScope: 0 });
+    for (const peer of [host, resumed, third]) peer.client.close();
+  });
+
+  it("prunes an elapsed consent request before a newly admitted peer receives its first snapshot", async () => {
+    const roomId = makeRoomId("expired_welcome");
+    const host = await joinPeer(roomId);
+    const viewer = await joinPeer(roomId);
+    await host.client.nextOfType("state_sync");
+    viewer.client.send("ctrl_req", { targetPeerId: host.peerId, requestedScope: SCOPE_KM });
+    const requested = await host.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(requested.payload.snapshot.control.pendingRequest).not.toBeNull();
+    const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    await runInDurableObject(stub, async (_room, state) => {
+      const room = await state.storage.get<{ control: RoomCoordSnapshot["control"] }>("room_state");
+      room!.control.pendingRequest!.expiresAtMs = Date.now() - 1;
+      await state.storage.put("room_state", room);
+    });
+    const third = await joinPeer(roomId);
+    expect(third.snapshot.control).toMatchObject({ status: "none", pendingRequest: null });
+    expect((await host.client.nextOfType<StateSyncPayload>("state_sync")).payload.reason).toBe("ctrl_req_expired");
+    for (const p of [host, viewer, third]) p.client.close();
+  });
+
   it("supports 2-phase atomic swap_share commit and zero-interruption cancel", async () => {
     const roomId = makeRoomId("swap_share");
     const p1 = await joinPeer(roomId, { nickname: "Alice" });
@@ -449,6 +514,17 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     await p2.client.nextOfType<StateSyncPayload>("state_sync");
     expect(swapSync.payload.snapshot.share.pendingSwap).not.toBeNull();
 
+    // A premature/stale alarm must not expire a live request. Miniflare can
+    // explicitly deliver alarms before their scheduled time.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, async (_room, state) => {
+      const room = await state.storage.get<{ share: RoomCoordSnapshot["share"] }>("room_state");
+      expect(room!.share.pendingSwap?.swapId).toBe(swapSync.payload.snapshot.share.pendingSwap!.swapId);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+      // Restore an elapsed persisted deadline, as if this object just woke.
+      room!.share.pendingSwap!.expiresAtMs = Date.now() - 1;
+      await state.storage.put("room_state", room);
+    });
     const ranSwapAlarm = await runDurableObjectAlarm(stub);
     expect(ranSwapAlarm).toBe(true);
 
@@ -465,6 +541,11 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     expect(ctrlReqSync.payload.snapshot.control.status).toBe("pending");
     expect(ctrlReqSync.payload.snapshot.control.pendingRequest).not.toBeNull();
 
+    await runInDurableObject(stub, async (_room, state) => {
+      const room = await state.storage.get<{ control: RoomCoordSnapshot["control"] }>("room_state");
+      room!.control.pendingRequest!.expiresAtMs = Date.now() - 1;
+      await state.storage.put("room_state", room);
+    });
     const ranCtrlAlarm = await runDurableObjectAlarm(stub);
     expect(ranCtrlAlarm).toBe(true);
 
@@ -764,13 +845,33 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     expect(afterSwitch.payload.snapshot.control.controlEpoch).toBe(epochBeforeSwitch + 1);
     expect(afterSwitch.payload.snapshot.share.sourceDisplayId).toBe("DISPLAY-2");
 
-    // Orphan recovery via share_takeover_coord resets share back to idle.
+    // Neither a regular peer nor the coordinator can interrupt a live owner.
     p2.client.send("share_takeover_coord", { reason: "orphan_recovery" });
-    const recovered = await p1.client.nextOfType<StateSyncPayload>("state_sync");
-    await p2.client.nextOfType<StateSyncPayload>("state_sync");
-    expect(recovered.payload.snapshot.share.status).toBe("idle");
+    expect((await p2.client.nextOfType<ErrorPayload>("error")).payload.code).toBe("LL_E_INVALID_STATE");
+    p1.client.send("share_takeover_coord", { reason: "orphan_recovery" });
+    expect((await p1.client.nextOfType<ErrorPayload>("error")).payload.code).toBe("LL_E_SHARE_COORD_LOCKED");
 
     p1.client.close();
     p2.client.close();
+  });
+});
+
+
+describe("wire field validation", () => {
+  it("accepts nullable ICE proof but requires a proof on SDP", () => {
+    const rtc = { toPeerId: "test-peer", mediaEpoch: 1, data: {} };
+    for (const proof of [null, undefined]) {
+      expect(validateRtcSignalPayload({ ...rtc, kind: "ice", dtlsProof: proof })?.kind).toBe("ice");
+      for (const kind of ["offer", "answer"]) {
+        expect(validateRtcSignalPayload({ ...rtc, kind, dtlsProof: proof })).toBeNull();
+      }
+    }
+  });
+
+  it("accepts only assigned scope bits on the wire", () => {
+    for (const scope of [0, 1, 2, 3]) expect(isValidScopeMask(scope)).toBe(true);
+    for (const scope of [4, -1, 1.5, 2 ** 32, 2 ** 32 + 1, Number.MAX_SAFE_INTEGER]) {
+      expect(isValidScopeMask(scope)).toBe(false);
+    }
   });
 });

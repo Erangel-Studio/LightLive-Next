@@ -137,6 +137,13 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
+  // DO RPC is reachable only from its Worker binding, never from a public HTTP route.
+  async isActiveMember(peerId: string, token: string): Promise<boolean> {
+    const member = this.findPeerById(peerId);
+    return member !== null && member.ws.readyState === WebSocket.OPEN &&
+      constantTimeEqual(member.att.resumeToken, token);
+  }
+
   override async fetch(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response(JSON.stringify({ error: "UPGRADE_REQUIRED" }), {
@@ -205,6 +212,11 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       await this.syncAlarm(state);
     }
 
+    if (["invite_create", "invite_revoke", "room_approval_config", "entry_decide", "share_takeover_coord"].includes(envelope.type)
+      && sender.peerId !== state.coordinatorPeerId) {
+      this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Only the room coordinator may perform this operation");
+      return;
+    }
     switch (envelope.type) {
       case "rtc_signal":
         this.handleRtcSignal(ws, sender, envelope);
@@ -305,11 +317,15 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     const earliest = this.getEarliestPendingExpiry(stored);
     if (earliest === null) return;
 
-    // In production Cloudflare invokes alarm at or after `earliest`.
-    // In Miniflare `runDurableObjectAlarm` can invoke early, so advance to `earliest`.
-    const effectiveNow = Math.max(Date.now(), earliest);
-    const expiredReasons = this.pruneExpiredPending(stored, effectiveNow);
-    const expiredWaiting = this.pruneExpiredWaitingGuests(stored, effectiveNow);
+    // A rescheduled deadline can race an earlier alarm delivery. Never advance
+    // the production clock: keep future requests alive and rearm their deadline.
+    const now = Date.now();
+    if (earliest > now) {
+      await this.syncAlarm(stored);
+      return;
+    }
+    const expiredReasons = this.pruneExpiredPending(stored, now);
+    const expiredWaiting = this.pruneExpiredWaitingGuests(stored, now);
     if (expiredReasons.length === 0 && expiredWaiting.length === 0) return;
 
     if (expiredReasons.length > 0) {
@@ -338,10 +354,13 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     const state = await this.loadState();
     const now = Date.now();
+    const expiredReasons = this.pruneExpiredPending(state, now);
     const expiredWaiting = this.pruneExpiredWaitingGuests(state, now);
-    if (expiredWaiting.length > 0) {
+    if (expiredReasons.length || expiredWaiting.length) {
+      if (expiredReasons.length) state.stateEpoch++;
       await this.saveState(state);
       await this.syncAlarm(state);
+      if (expiredReasons.length) this.broadcastStateSync(state, expiredReasons.join(","));
     }
 
     const activeEntries = this.getActivePeerEntries();
@@ -391,14 +410,9 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       };
       ws.serializeAttachment(attachment);
 
-      // Reconnecting peer must never auto-resume active remote control (L3).
-      if (
-        (state.control.status === "active" || state.control.status === "paused") &&
-        (state.control.hostPeerId === attachment.peerId ||
-          state.control.controllerPeerId === attachment.peerId)
-      ) {
-        this.revokeControlInPlace(state);
-      }
+      // Consent and local capture do not survive a connection replacement.
+      this.detachSessionRights(state, attachment.peerId);
+      await this.syncAlarm(state);
       syncReason = "peer_resumed";
     } else {
       let validatedInvite: InviteRecord | null = null;
@@ -610,64 +624,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       }
     }
 
-    // Clear pending swap if requested by leaving peer.
-    if (state.share.pendingSwap?.requesterPeerId === leavingId) {
-      state.share.pendingSwap = null;
-    }
-
-    // If leaving peer was sharing, revoke any control first and reset share to idle.
-    if (state.share.status === "active" && state.share.sharerPeerId === leavingId) {
-      if (state.control.status === "active" || state.control.status === "paused") {
-        this.revokeControlInPlace(state);
-      }
-      state.share = createIdleShareState(state.share.shareEpoch);
-    }
-
-    // Clear pending control request involving the leaving peer.
-    if (
-      state.control.pendingRequest &&
-      (state.control.pendingRequest.requesterPeerId === leavingId ||
-        state.control.pendingRequest.targetPeerId === leavingId)
-    ) {
-      state.control.pendingRequest = null;
-      if (state.control.status === "pending") {
-        state.control.status = "none";
-      }
-    }
-
-    // Clean up active/paused control involving the leaving peer.
-    if (state.control.status === "active" || state.control.status === "paused") {
-      if (state.control.hostPeerId === leavingId) {
-        this.revokeControlInPlace(state);
-      } else {
-        let changed = false;
-        if (state.control.controllerPeerId === leavingId) {
-          state.control.controllerPeerId = null;
-          state.control.grantedScope &= ~SCOPE_KM;
-          changed = true;
-        }
-        const beforeSlots = state.control.gamepadSlots.length;
-        state.control.gamepadSlots = state.control.gamepadSlots.filter(
-          (s) => s.peerId !== leavingId,
-        );
-        if (state.control.gamepadSlots.length !== beforeSlots) {
-          if (state.control.gamepadSlots.length === 0) {
-            state.control.grantedScope &= ~SCOPE_GAMEPAD;
-          }
-          changed = true;
-        }
-        if (changed) {
-          if (
-            state.control.controllerPeerId === null &&
-            state.control.gamepadSlots.length === 0
-          ) {
-            this.revokeControlInPlace(state);
-          } else {
-            state.control.controlEpoch += 1;
-          }
-        }
-      }
-    }
+    this.detachSessionRights(state, leavingId);
 
     // Coordinator auto-failover to earliest remaining peer.
     this.ensureCoordinator(state, ws);
@@ -779,11 +736,10 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       return;
     }
 
-    // Atomically revoke active/paused control before switching source.
-    if (state.control.status === "active" || state.control.status === "paused") {
-      this.revokeControlInPlace(state);
-    }
-
+    // Consent and pending requests belonged to the previous capture source.
+    this.clearShareControl(state);
+    state.share.pendingSwap = null;
+    state.share.shareEpoch++;
     state.share.sourceKind = payload.sourceKind;
     state.share.sourceDisplayId = payload.sourceDisplayId ?? null;
     state.share.displayWidth = payload.displayWidth;
@@ -792,6 +748,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     state.stateEpoch += 1;
     await this.saveState(state);
+    await this.syncAlarm(state);
     this.broadcastStateSync(state, "share_source_change");
   }
 
@@ -931,19 +888,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       return;
     }
 
-    const oldSharerId = state.share.sharerPeerId;
-
-    // Atomically revoke existing remote control before switching sharer.
-    if (state.control.status === "active" || state.control.status === "paused") {
-      this.revokeControlInPlace(state);
-    }
-    if (oldSharerId && state.control.pendingRequest?.targetPeerId === oldSharerId) {
-      state.control.pendingRequest = null;
-      if (state.control.status === "pending") {
-        state.control.status = "none";
-      }
-    }
-
+    this.clearShareControl(state);
     this.activateShareInPlace(state, sender.peerId, payload);
     state.stateEpoch += 1;
     await this.saveState(state);
@@ -996,9 +941,11 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       return;
     }
 
-    if (state.control.status === "active" || state.control.status === "paused") {
-      this.revokeControlInPlace(state);
+    if (state.share.sharerPeerId && this.findPeerById(state.share.sharerPeerId)?.ws.readyState === WebSocket.OPEN) {
+      this.sendError(ws, "LL_E_SHARE_COORD_LOCKED", envelope.reqId, "Active sharer is still connected");
+      return;
     }
+    this.clearShareControl(state);
     state.share = createIdleShareState(state.share.shareEpoch);
     state.stateEpoch += 1;
     await this.saveState(state);
@@ -1128,11 +1075,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     }
 
     // Hard server-side invariant: NEVER allow privilege escalation beyond requestedScope.
-    if ((payload.grantedScope & ~pending.requestedScope) !== 0) {
-      this.sendError(ws, "LL_E_CTRL_PRIVILEGE_ESCALATION", envelope.reqId);
-      return;
-    }
-    if (!isValidScopeMask(payload.grantedScope)) {
+    if (!isValidScopeMask(payload.grantedScope) || (payload.grantedScope & ~pending.requestedScope) !== 0) {
       this.sendError(ws, "LL_E_CTRL_PRIVILEGE_ESCALATION", envelope.reqId);
       return;
     }
@@ -1366,9 +1309,11 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       return;
     }
 
-    this.revokeControlInPlace(state);
-    if (payload.nextLevel === "L1" && state.share.status === "active") {
+    if (payload.nextLevel === "L1") {
+      this.clearShareControl(state);
       state.share = createIdleShareState(state.share.shareEpoch);
+    } else {
+      this.revokeControlInPlace(state);
     }
 
     state.stateEpoch += 1;
@@ -1638,6 +1583,67 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
   // ---------- State Mutation Helpers ----------
 
+  private detachSessionRights(state: StoredRoomState, peerId: string): void {
+    // Clear pending swap if requested by leaving peer.
+    if (state.share.pendingSwap?.requesterPeerId === peerId) {
+      state.share.pendingSwap = null;
+    }
+
+    // If leaving peer was sharing, revoke any control first and reset share to idle.
+    if (state.share.status === "active" && state.share.sharerPeerId === peerId) {
+      if (state.control.status === "active" || state.control.status === "paused") {
+        this.revokeControlInPlace(state);
+      }
+      state.share = createIdleShareState(state.share.shareEpoch);
+    }
+
+    // Clear pending control request involving the leaving peer.
+    if (
+      state.control.pendingRequest &&
+      (state.control.pendingRequest.requesterPeerId === peerId ||
+        state.control.pendingRequest.targetPeerId === peerId)
+    ) {
+      state.control.pendingRequest = null;
+      if (state.control.status === "pending") {
+        state.control.status = "none";
+      }
+    }
+
+    // Clean up active/paused control involving the leaving peer.
+    if (state.control.status === "active" || state.control.status === "paused") {
+      if (state.control.hostPeerId === peerId) {
+        this.revokeControlInPlace(state);
+      } else {
+        let changed = false;
+        if (state.control.controllerPeerId === peerId) {
+          state.control.controllerPeerId = null;
+          state.control.grantedScope &= ~SCOPE_KM;
+          changed = true;
+        }
+        const beforeSlots = state.control.gamepadSlots.length;
+        state.control.gamepadSlots = state.control.gamepadSlots.filter(
+          (s) => s.peerId !== peerId,
+        );
+        if (state.control.gamepadSlots.length !== beforeSlots) {
+          if (state.control.gamepadSlots.length === 0) {
+            state.control.grantedScope &= ~SCOPE_GAMEPAD;
+          }
+          changed = true;
+        }
+        if (changed) {
+          if (
+            state.control.controllerPeerId === null &&
+            state.control.gamepadSlots.length === 0
+          ) {
+            this.revokeControlInPlace(state);
+          } else {
+            state.control.controlEpoch += 1;
+          }
+        }
+      }
+    }
+  }
+
   private activateShareInPlace(
     state: StoredRoomState,
     sharerPeerId: string,
@@ -1695,6 +1701,12 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     if (state.control.controllerPeerId !== null) combinedScope |= SCOPE_KM;
     if (state.control.gamepadSlots.length > 0) combinedScope |= SCOPE_GAMEPAD;
     state.control.grantedScope = combinedScope;
+  }
+
+  private clearShareControl(state: StoredRoomState): void {
+    if (state.control.status !== "none" || state.control.pendingRequest !== null) {
+      state.control = createNoneControlState(state.control.controlEpoch + 1);
+    }
   }
 
   private revokeControlInPlace(state: StoredRoomState): void {

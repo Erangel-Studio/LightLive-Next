@@ -1,16 +1,17 @@
 import {
   PROTO_VERSION,
-  TURN_RATE_LIMIT_MAX,
-  TURN_RATE_LIMIT_WINDOW_MS,
   TURN_TTL_SECONDS,
   isValidRoomId,
 } from "./protocol";
 import { RoomCoordinatorDO } from "./room-do";
 
-export { RoomCoordinatorDO };
+import { TurnRateLimiterDO } from "./turn-rate";
+
+export { RoomCoordinatorDO, TurnRateLimiterDO };
 
 export interface Env {
   ROOM_DO: DurableObjectNamespace<RoomCoordinatorDO>;
+  TURN_LIMIT_DO: DurableObjectNamespace<TurnRateLimiterDO>;
   CF_TURN_TOKEN_ID?: string;
   CF_TURN_API_TOKEN?: string;
 }
@@ -28,54 +29,6 @@ export interface TurnCredentialsResponse {
 
 const ROOM_WS_PATH_REGEX = /^\/v1\/rooms\/([^/]+)\/ws$/;
 const STUN_FALLBACK_SERVERS: IceServerEntry[] = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
-
-/** Per-isolate sliding-window rate limiter for `/v1/turn-credentials` (10 req / 60s / IP). */
-const turnRateWindows = new Map<string, number[]>();
-
-export function resetTurnRateLimiter(): void {
-  turnRateWindows.clear();
-}
-
-function checkTurnRateLimit(ip: string, nowMs: number): { allowed: boolean; retryAfterSec: number } {
-  const cutoff = nowMs - TURN_RATE_LIMIT_WINDOW_MS;
-  const existing = turnRateWindows.get(ip) ?? [];
-  const active = existing.filter((ts) => ts > cutoff);
-
-  if (active.length >= TURN_RATE_LIMIT_MAX) {
-    turnRateWindows.set(ip, active);
-    const oldest = active[0] ?? nowMs;
-    const retryAfterSec = Math.max(1, Math.ceil((oldest + TURN_RATE_LIMIT_WINDOW_MS - nowMs) / 1000));
-    return { allowed: false, retryAfterSec };
-  }
-
-  active.push(nowMs);
-  turnRateWindows.set(ip, active);
-
-  // Opportunistic bound to keep isolate memory O(active IPs).
-  if (turnRateWindows.size > 10_000) {
-    for (const [key, timestamps] of turnRateWindows.entries()) {
-      const fresh = timestamps.filter((ts) => ts > cutoff);
-      if (fresh.length === 0) {
-        turnRateWindows.delete(key);
-      } else {
-        turnRateWindows.set(key, fresh);
-      }
-    }
-  }
-
-  return { allowed: true, retryAfterSec: 0 };
-}
-
-function getClientIp(request: Request): string {
-  const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
-  if (cfIp) return cfIp;
-  const xff = request.headers.get("X-Forwarded-For");
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  return "local";
-}
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -106,7 +59,7 @@ function normalizeIceServers(raw: unknown): IceServerEntry[] {
     if (typeof rec.credential === "string") entry.credential = rec.credential;
     out.push(entry);
   }
-  return out.length > 0 ? out : STUN_FALLBACK_SERVERS;
+  return out;
 }
 
 async function handleTurnCredentials(request: Request, env: Env): Promise<Response> {
@@ -130,18 +83,32 @@ async function handleTurnCredentials(request: Request, env: Env): Promise<Respon
     return jsonResponse({ error: "INVALID_ROOM_ID" }, 400);
   }
 
-  const nowMs = Date.now();
-  const ip = getClientIp(request);
-  const rate = checkTurnRateLimit(ip, nowMs);
-  if (!rate.allowed) {
-    return jsonResponse(
-      { error: "RATE_LIMITED", retryAfterSec: rate.retryAfterSec },
-      429,
-      { "Retry-After": String(rate.retryAfterSec) },
-    );
+  const expiresAtMs = Date.now() + TURN_TTL_SECONDS * 1000;
+  const peerId = (body as Record<string, unknown>).peerId;
+  const authorization = request.headers.get("Authorization");
+  if (peerId === undefined && authorization === null) {
+    // Older clients fetch before hello. Public STUN preserves direct connectivity;
+    // never call the TURN provider or issue relay credentials to these clients.
+    return jsonResponse({ iceServers: STUN_FALLBACK_SERVERS, expiresAtMs, relayAvailable: false,
+      reason: "UPGRADE_FOR_AUTHENTICATED_TURN" });
+  }
+  const bearer = /^Bearer ([0-9a-f]{32})$/i.exec(authorization ?? "")?.[1];
+  if (!bearer || typeof peerId !== "string" || !/^[A-Za-z0-9_-]{12,16}$/.test(peerId)) {
+    return jsonResponse({ error: "ROOM_MEMBERSHIP_REQUIRED" }, 401);
+  }
+  const room = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+  if (!(await room.isActiveMember(peerId, bearer))) {
+    return jsonResponse({ error: "ROOM_MEMBERSHIP_REQUIRED" }, 403);
   }
 
-  const expiresAtMs = nowMs + TURN_TTL_SECONDS * 1000;
+  // Cloudflare sets this header at ingress; ignore user-supplied forwarding headers.
+  const ip = request.headers.get("CF-Connecting-IP") || "local";
+  const limiter = env.TURN_LIMIT_DO.get(env.TURN_LIMIT_DO.idFromName(ip));
+  const retryAfterSec = await limiter.consume();
+  if (retryAfterSec > 0) {
+    return jsonResponse({ error: "RATE_LIMITED", retryAfterSec }, 429, { "Retry-After": String(retryAfterSec) });
+  }
+
   const tokenId = env.CF_TURN_TOKEN_ID?.trim();
   const apiToken = env.CF_TURN_API_TOKEN?.trim();
 
@@ -153,26 +120,40 @@ async function handleTurnCredentials(request: Request, env: Env): Promise<Respon
     return jsonResponse(response, 200);
   }
 
+  return issueTurnCredentials(tokenId, apiToken, expiresAtMs);
+}
+
+/** Upstream boundary: bound connection AND body reads; never expose tokens or upstream bodies. */
+export async function issueTurnCredentials(
+  tokenId: string, apiToken: string, expiresAtMs: number,
+  fetchUpstream: typeof fetch = fetch, timeoutMs = 5_000,
+): Promise<Response> {
   const endpoint = `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(tokenId)}/credentials/generate-ice-servers`;
-  const upstream = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
-  });
-
-  if (!upstream.ok) {
-    return jsonResponse({ error: "TURN_UPSTREAM_ERROR", status: upstream.status }, 502);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const upstream = await fetchUpstream(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
+      signal: controller.signal,
+    });
+    if (!upstream.ok) return jsonResponse({ error: "TURN_UPSTREAM_ERROR" }, 502);
+    const raw: unknown = await upstream.json();
+    const iceServers = normalizeIceServers(
+      raw && typeof raw === "object" && "iceServers" in raw ? raw.iceServers : undefined,
+    );
+    if (!iceServers.some(s => s.username && s.credential && s.urls.some(u => /^turns?:/i.test(u)))) {
+      return jsonResponse({ error: "TURN_UPSTREAM_ERROR" }, 502);
+    }
+    return jsonResponse({ iceServers, expiresAtMs } satisfies TurnCredentialsResponse);
+  } catch {
+    return controller.signal.aborted
+      ? jsonResponse({ error: "TURN_UPSTREAM_TIMEOUT" }, 504)
+      : jsonResponse({ error: "TURN_UPSTREAM_ERROR" }, 502);
+  } finally {
+    clearTimeout(timer);
   }
-
-  const upstreamJson = (await upstream.json()) as { iceServers?: unknown };
-  const response: TurnCredentialsResponse = {
-    iceServers: normalizeIceServers(upstreamJson.iceServers),
-    expiresAtMs,
-  };
-  return jsonResponse(response, 200);
 }
 
 export default {
