@@ -10,8 +10,10 @@
 pub mod bitrate;
 pub mod chat_dc;
 pub mod engine;
+pub mod file_transfer;
 pub mod latency;
 pub mod peer;
+pub mod ping_probe;
 pub mod video;
 
 pub use bitrate::{
@@ -27,6 +29,15 @@ pub use chat_dc::{
     IMAGE_ASSEMBLY_TTL_MS, MAX_CONCURRENT_IMAGE_ASSEMBLIES_PER_PEER,
 };
 pub use engine::{MediaEngine, MediaEngineConfig};
+pub use file_transfer::{
+    decode_file_chunk, encode_file_chunk, extract_lowercase_extension, is_chat_only_image,
+    is_dangerous_executable, sanitize_outbound_filename, sanitize_outbound_filename_with_id,
+    CompletedInboundFile, FileChunkFrame, FileTransferControlMsg, FileTransferSession,
+    InboundFileOffer, InboundFileSummary, InboundTransferState, OutboundFileOptions,
+    PeerFileConsent, PreparedFileTransfer, CHAT_ONLY_IMAGE_EXTENSIONS, CHAT_ONLY_IMAGE_MIMES,
+    DANGEROUS_EXECUTABLE_EXTENSIONS, FILE_ASSEMBLY_TTL_MS, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_SIZE,
+    MAX_CONCURRENT_INBOUND_FILES_PER_PEER, MAX_FILE_TRANSFER_BYTES, MAX_SANITIZED_FILENAME_CHARS,
+};
 pub use latency::{
     encode_playout_delay_rtp_header_ext, inject_playout_delay_ext, preset_allows_hevc,
     verify_zero_playout_delay, EncoderCapabilities, EncoderFallbackChain, EncoderFallbackNotice,
@@ -39,6 +50,11 @@ pub use peer::{
     IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession, PeerSessionParams,
     RoomMediaAuth, DC_ID_CHAT, DC_ID_CTRL_REALTIME, DC_ID_CTRL_RELIABLE, DC_ID_FILE,
     DC_LABEL_CHAT, DC_LABEL_CTRL_REALTIME, DC_LABEL_CTRL_RELIABLE, DC_LABEL_FILE,
+};
+pub use ping_probe::{
+    IncomingPingRequest, PingProbeControl, PingProbePacket, PingProbeSession, PingProbeState,
+    PingStatsSnapshot, PingStatsWindow, DEFAULT_PING_TIMEOUT_US, PING_PROBE_MAGIC,
+    PING_PROBE_PACKET_LEN, PING_STATS_WINDOW_SIZE,
 };
 pub use video::{
     compute_fair_viewer_bitrates, effective_viewer_preset, extract_sdp_dtls_fingerprint,

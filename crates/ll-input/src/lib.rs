@@ -1,6 +1,7 @@
 //! LightLive-Next native remote input injection, keymap, UIPI throttling,
 //! lock/sleep guard, and 34px mini-pill geometry conversion.
 
+pub mod gamepad;
 pub mod keymap;
 pub mod mock;
 pub mod pill_geometry;
@@ -12,6 +13,16 @@ pub mod mac_inject;
 #[cfg(target_os = "windows")]
 pub mod win_inject;
 
+pub use gamepad::{
+    apply_deadzone, apply_default_deadzone, apply_watchdog_frames,
+    create_platform_gamepad_injector, decode_gamepad_frame, encode_gamepad_frame,
+    encode_gamepad_frame_into, gamepad_buttons, grabs_host_keyboard_mouse, is_gamepad_only_scope,
+    validate_gamepad_scope_for_source, GamepadDriverStatus, GamepadFrameDecision, GamepadInjector,
+    GamepadSlotManager, GamepadSlotState, GamepadStateFrame, GamepadWatchdog, MockGamepadInjector,
+    PlatformGamepadInjector, DEFAULT_RADIAL_DEADZONE, GAMEPAD_AXIS_CENTER_MS,
+    GAMEPAD_BUTTON_RELEASE_MS, GAMEPAD_MAX_SLOTS, GAMEPAD_WIRE_LEN, GAMEPAD_WIRE_TYPE,
+    UNSUPPORTED_HOST_OS_HINT_ZH, VIGEM_MISSING_HINT_ZH,
+};
 pub use keymap::{
     map_key_code_cross_os, web_code_to_mac_keycode, web_code_to_win_scancode, WinScanCode,
 };

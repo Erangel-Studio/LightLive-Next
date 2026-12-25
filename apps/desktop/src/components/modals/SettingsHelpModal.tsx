@@ -1,6 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
-import { HelpCircle, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { HelpCircle, RefreshCw, X } from "lucide-react";
+import { UpdateChannelCard } from "../../features/updater";
 import { ipcClient } from "../../ipc/client";
 import {
   extractErrorMessage,
@@ -255,126 +256,42 @@ export function SettingsHelpModal() {
               </Tabs.Content>
 
               <Tabs.Content value="update" style={{ paddingTop: "16px", display: "flex", flexDirection: "column", gap: "14px" }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <div>
-                    <div style={{ fontWeight: "var(--ll-weight-semibold)" }}>
-                      当前版本 <span className="mono">v{appVersion}</span>
-                    </div>
-                    <div style={{ fontSize: "var(--ll-text-xs)", color: "var(--ll-ink-muted)" }}>
-                      所有更新包均经过签名与哈希完整性校验
-                    </div>
-                  </div>
-
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                    <select
-                      className="ll-select"
-                      style={{ width: "auto", height: "32px" }}
-                      aria-label="更新通道"
-                      value={settings.updater.channel}
-                      onChange={(e) =>
-                        void handleChannelChange(e.target.value as UpdateChannel)
-                      }
-                    >
-                      <option value="stable">稳定版</option>
-                      <option value="beta">抢先版</option>
-                    </select>
-                    <button
-                      type="button"
-                      className="ll-btn sm primary"
-                      disabled={updater.status === "checking" || updater.status === "downloading"}
-                      onClick={() =>
-                        void ipcClient
-                          .updaterCheck(settings.updater.channel)
-                          .then(() => showToast("正在检查新版本…", "info"))
-                          .catch((err) => showToast(extractErrorMessage(err), "warn"))
-                      }
-                    >
-                      <ShieldCheck size={14} strokeWidth={1.75} aria-hidden="true" />
-                      <span>{updater.status === "checking" ? "检查中…" : "检查更新"}</span>
-                    </button>
-                  </div>
-                </div>
+                <UpdateChannelCard
+                  currentVersion={appVersion}
+                  channel={settings.updater.channel}
+                  status={updater.status}
+                  latestVersion={updater.latestVersion}
+                  notesMd={updater.notesMd}
+                  totalBytes={updater.sizeBytes ?? 0}
+                  downloadPct={updater.downloadPct}
+                  onChannelChange={(ch) => void handleChannelChange(ch)}
+                  onCheckUpdate={(ch) =>
+                    void ipcClient
+                      .updaterCheck(ch)
+                      .then(() => showToast("正在检查新版本…", "info"))
+                      .catch((err) => showToast(extractErrorMessage(err), "warn"))
+                  }
+                  onStartOrResumeDownload={() => void ipcClient.updaterDownload()}
+                  onCancelDownload={() => void ipcClient.updaterCancel()}
+                  onInstallAndRestart={() => void ipcClient.updaterInstall()}
+                />
 
                 {updater.status === "available" && (
-                  <div
-                    style={{
-                      padding: "12px",
-                      borderRadius: "var(--ll-radius-sm)",
-                      background: "var(--ll-accent-soft)",
-                      border: "1px solid var(--ll-accent-soft-border)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "10px",
-                    }}
-                  >
-                    <div style={{ fontWeight: "var(--ll-weight-semibold)", color: "var(--ll-accent-ink)" }}>
-                      发现新版本 v{updater.latestVersion}
-                      {updater.sizeBytes
-                        ? ` · ${(updater.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
-                        : ""}
-                    </div>
-                    {updater.notesMd && (
-                      <div style={{ fontSize: "var(--ll-text-sm)", whiteSpace: "pre-wrap" }}>
-                        {updater.notesMd}
-                      </div>
-                    )}
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      <button
-                        type="button"
-                        className="ll-btn sm primary"
-                        onClick={() => void ipcClient.updaterDownload()}
-                      >
-                        立即下载
-                      </button>
-                      <button
-                        type="button"
-                        className="ll-btn sm"
-                        onClick={() => void handleSnooze24h()}
-                      >
-                        24 小时后提醒
-                      </button>
-                      <button
-                        type="button"
-                        className="ll-btn sm ghost"
-                        onClick={() => void handleSkipVersion()}
-                      >
-                        跳过此版本
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {updater.status === "downloading" && (
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-                    <span className="tabular-nums">
-                      正在下载更新包… {updater.downloadPct ?? 0}%
-                    </span>
+                  <div style={{ display: "flex", gap: "8px" }}>
                     <button
                       type="button"
                       className="ll-btn sm"
-                      onClick={() => void ipcClient.updaterCancel()}
+                      onClick={() => void handleSnooze24h()}
                     >
-                      取消下载
+                      24 小时后提醒
                     </button>
-                  </div>
-                )}
-
-                {updater.status === "ready" && (
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-                    <span>更新包已完成安全校验，随时可安装重启。</span>
                     <button
                       type="button"
-                      className="ll-btn sm primary"
-                      onClick={() => void ipcClient.updaterInstall()}
+                      className="ll-btn sm ghost"
+                      onClick={() => void handleSkipVersion()}
                     >
-                      立即安装并重启
+                      跳过此版本
                     </button>
-                  </div>
-                )}
-
-                {updater.status === "unconfigured" && (
-                  <div style={{ fontSize: "var(--ll-text-sm)", color: "var(--ll-ink-muted)" }}>
-                    当前安装包未配置更新服务地址，请手动获取新版本。
                   </div>
                 )}
               </Tabs.Content>

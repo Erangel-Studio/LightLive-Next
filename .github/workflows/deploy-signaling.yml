@@ -1,0 +1,54 @@
+name: Deploy Signaling Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'workers/signaling/**'
+      - '.github/workflows/deploy-signaling.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-deploy:
+    name: Test & Deploy Cloudflare Signaling Worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck & Miniflare tests
+        run: pnpm --filter signaling test
+
+      - name: Deploy Worker & sync TURN secrets
+        working-directory: workers/signaling
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_TURN_TOKEN_ID: ${{ secrets.CF_TURN_TOKEN_ID }}
+          CF_TURN_API_TOKEN: ${{ secrets.CF_TURN_API_TOKEN }}
+        run: |
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID}" ] || [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
+            echo "::error::Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN secret"
+            exit 1
+          fi
+
+          pnpm exec wrangler deploy
+
+          if [ -n "${CF_TURN_TOKEN_ID}" ]; then
+            printf '%s' "${CF_TURN_TOKEN_ID}" | pnpm exec wrangler secret put CF_TURN_TOKEN_ID
+          fi
+          if [ -n "${CF_TURN_API_TOKEN}" ]; then
+            printf '%s' "${CF_TURN_API_TOKEN}" | pnpm exec wrangler secret put CF_TURN_API_TOKEN
+          fi

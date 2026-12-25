@@ -815,4 +815,292 @@ mod tests {
         let _ = ws_a.close(None).await;
         let _ = ws_b.close(None).await;
     }
+
+    #[tokio::test]
+    async fn w3_m_real_wire_v3_features_smoke() {
+        use ll_input::{
+            apply_watchdog_frames, decode_gamepad_frame, encode_gamepad_frame, gamepad_buttons,
+            GamepadFrameDecision, GamepadInjector, GamepadSlotManager, GamepadStateFrame,
+            GamepadWatchdog, MockGamepadInjector, DEFAULT_RADIAL_DEADZONE,
+        };
+        use ll_media::{
+            FileTransferControlMsg, FileTransferSession, InboundFileOffer, InboundTransferState,
+            OutboundFileOptions, PingProbeControl, PingProbePacket, PingProbeSession,
+            PingProbeState,
+        };
+        use ll_proto::{ShareSourceKind, SCOPE_GAMEPAD};
+        use ll_updater::{
+            CrashConsentChoice, CrashReportStore, CrashUploadDecision, DEFAULT_R2_PUBLIC_BASE_URL,
+            DEFAULT_UPDATE_PUBKEY, DEFAULT_UPDATE_PUBKEY_PEM,
+        };
+
+        let port = pick_free_port();
+        let _wrangler = spawn_wrangler(port).await;
+
+        let raw_key = generate_random_room_key();
+        let derived = derive_room_keys(&raw_key).expect("derive_room_keys");
+        let ws_url = format!("ws://127.0.0.1:{port}/v1/rooms/{}/ws", derived.room_id);
+
+        // ------------------------------------------------------------------
+        // 1. One-Time Invite & Zero-Leakage Entry Approval over real Wrangler
+        // ------------------------------------------------------------------
+        let (mut ws_host, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws_send(&mut ws_host, "hello", hello_payload("HostAlice")).await;
+        let _welcome_host = ws_recv_until_type(&mut ws_host, "welcome").await;
+
+        // Enable room entry approval & create one-time invite
+        ws_send(
+            &mut ws_host,
+            "room_approval_config",
+            json!({ "enabled": true }),
+        )
+        .await;
+        let _ = ws_recv_until_type(&mut ws_host, "invite_state").await;
+
+        ws_send(
+            &mut ws_host,
+            "invite_create",
+            json!({ "ttlSec": 600, "maxUses": 1, "requireApproval": true }),
+        )
+        .await;
+        let inv_state = ws_recv_until_type(&mut ws_host, "invite_state").await;
+        let code = inv_state.payload["invites"][0]["code"]
+            .as_str()
+            .expect("invite code")
+            .to_owned();
+
+        // Guest connects with valid one-time invite -> enters waiting lobby
+        let (mut ws_guest, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let mut guest_hello = hello_payload("GuestBob");
+        guest_hello["inviteCode"] = json!(code);
+        ws_send(&mut ws_guest, "hello", guest_hello).await;
+
+        let waiting = ws_recv_until_type(&mut ws_guest, "entry_waiting").await;
+        let request_id = waiting.payload["requestId"]
+            .as_str()
+            .expect("requestId")
+            .to_owned();
+
+        let entry_req = ws_recv_until_type(&mut ws_host, "entry_request").await;
+        assert_eq!(entry_req.payload["requestId"], request_id);
+
+        // Host toggles voice while Guest is waiting -> Guest MUST receive ZERO state_sync!
+        ws_send(&mut ws_host, "voice_state", json!({ "muted": false })).await;
+        let _ = ws_recv_until_type(&mut ws_host, "state_sync").await;
+        let leaked = tokio::time::timeout(Duration::from_millis(250), ws_guest.next()).await;
+        assert!(
+            leaked.is_err(),
+            "waiting guest must receive zero room state_sync / audio / video before approval"
+        );
+
+        // Host approves -> Guest promoted & receives welcome; invite consumed
+        ws_send(
+            &mut ws_host,
+            "entry_decide",
+            json!({ "requestId": request_id, "decision": "approve" }),
+        )
+        .await;
+        let guest_welcome = ws_recv_until_type(&mut ws_guest, "welcome").await;
+        let guest_snap: RoomCoordSnapshot =
+            serde_json::from_value(guest_welcome.payload["snapshot"].clone()).unwrap();
+        assert_eq!(guest_snap.peers.len(), 2);
+
+        // 2nd guest trying to reuse exhausted one-time invite MUST be rejected!
+        let (mut ws_replay, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let mut replay_hello = hello_payload("ReplayEve");
+        replay_hello["inviteCode"] = json!(code);
+        ws_send(&mut ws_replay, "hello", replay_hello).await;
+        let replay_err = ws_recv_until_type(&mut ws_replay, "error").await;
+        assert_eq!(replay_err.payload["code"], "LL_E_INVALID_STATE");
+        let _ = ws_replay.close(None).await;
+
+        // ------------------------------------------------------------------
+        // 2. 4-Slot Gamepad-Only (Window Share Allowed) + 250ms/500ms Watchdog
+        // ------------------------------------------------------------------
+        let mut gp_mgr = GamepadSlotManager::new();
+        gp_mgr
+            .configure_session(1, SCOPE_GAMEPAD, ShareSourceKind::Window)
+            .expect("gamepad-only scope must allow window sharing");
+        assert!(!gp_mgr.grabs_host_keyboard_mouse());
+        let slot0 = gp_mgr.assign_slot_at("peer-b", None, 1_000).unwrap();
+        let slot1 = gp_mgr.assign_slot_at("peer-c", None, 1_000).unwrap();
+        assert_eq!((slot0, slot1), (0, 1));
+
+        let gp_inj = MockGamepadInjector::new();
+        gp_inj.plug_in(slot0).unwrap();
+        let mut gp_wd = GamepadWatchdog::new();
+        let raw_gp = GamepadStateFrame {
+            slot: slot0,
+            seq: 1,
+            buttons: gamepad_buttons::A,
+            lx: 24_000,
+            ly: -16_000,
+            rx: 0,
+            ry: 0,
+            lt: 200,
+            rt: 0,
+        };
+        let decoded_gp = decode_gamepad_frame(&encode_gamepad_frame(&raw_gp).unwrap())
+            .unwrap()
+            .with_deadzone(DEFAULT_RADIAL_DEADZONE);
+        match gp_mgr.accept_frame("peer-b", 1, decoded_gp, 1_050) {
+            GamepadFrameDecision::Accepted(frame) => {
+                gp_wd.on_frame(frame, 1_050);
+                gp_inj.submit_report(&frame).unwrap();
+            }
+            other => panic!("unexpected gamepad decision: {other:?}"),
+        }
+        // After 250 ms idle -> axes/triggers centered; after 500 ms -> buttons released
+        let centered = gp_wd.tick(1_300);
+        assert!(apply_watchdog_frames(&gp_inj, &centered).is_empty());
+        assert!(!gp_inj.latest_frame(slot0).unwrap().has_active_axes_or_triggers());
+        let released = gp_wd.tick(1_550);
+        assert!(apply_watchdog_frames(&gp_inj, &released).is_empty());
+        assert!(gp_inj.latest_frame(slot0).unwrap().is_neutral());
+
+        // ------------------------------------------------------------------
+        // 3. Mutual Opt-In <=10MB File Transfer + F8 Ping Probe Instant Stop
+        // ------------------------------------------------------------------
+        let mut ft_a = FileTransferSession::new().with_non_image_only_inbound(true);
+        let mut ft_b = FileTransferSession::new().with_non_image_only_inbound(true);
+        let payload_bytes = vec![0x5Au8; 40 * 1024];
+
+        // Rejected before mutual opt-in
+        assert!(ft_a
+            .prepare_outbound_file(
+                "peer-b",
+                r"C:\Users\AliceSecret\Desktop\boss-save.sav",
+                &payload_bytes,
+                OutboundFileOptions::default(),
+            )
+            .is_err());
+
+        // Enable both sides -> sender path stripped -> chunked -> SHA-256 verified -> ManualSaveRequired
+        let _ = ft_a.set_local_enabled("peer-b", true);
+        ft_a.apply_remote_opt_in("peer-b", true);
+        let _ = ft_b.set_local_enabled("peer-a", true);
+        ft_b.apply_remote_opt_in("peer-a", true);
+
+        let prepared = ft_a
+            .prepare_outbound_file(
+                "peer-b",
+                r"C:\Users\AliceSecret\Desktop\boss-save.sav",
+                &payload_bytes,
+                OutboundFileOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(prepared.sanitized_name, "boss-save.sav");
+        assert!(!prepared.requires_manual_warning);
+
+        if let FileTransferControlMsg::Offer {
+            transfer_id,
+            file_name,
+            byte_len,
+            total_chunks,
+            sha256,
+            mime,
+            requires_manual_warning,
+        } = prepared.offer_msg
+        {
+            ft_b.receive_offer(
+                "peer-a",
+                InboundFileOffer {
+                    transfer_id: transfer_id.clone(),
+                    file_name,
+                    byte_len,
+                    total_chunks,
+                    sha256,
+                    mime,
+                    requires_manual_warning,
+                },
+                1_000,
+            )
+            .unwrap();
+            ft_b.accept_offer("peer-a", &transfer_id, 1_010).unwrap();
+            for (idx, chunk) in prepared.chunks.iter().enumerate() {
+                let summary = ft_b
+                    .push_chunk("peer-a", chunk, 1_020 + idx as u64)
+                    .unwrap();
+                if idx + 1 == prepared.chunks.len() {
+                    assert_eq!(summary.state, InboundTransferState::ManualSaveRequired);
+                }
+            }
+            let saved = ft_b
+                .take_completed_for_manual_save("peer-a", &transfer_id)
+                .expect("manual save buffer ready");
+            assert_eq!(saved.bytes, payload_bytes);
+        } else {
+            panic!("expected Offer message");
+        }
+
+        // F8 Ping Probe mutual consent & instant disconnect
+        let mut pp_a = PingProbeSession::new();
+        let mut pp_b = PingProbeSession::new();
+        let _ = pp_a.request_probe("peer-b", 2_000).unwrap();
+        pp_b.receive_request("peer-a", 2_000).unwrap();
+        let _ = pp_b.accept_incoming("peer-a", 77, 2_010).unwrap();
+        pp_a.handle_accept("peer-b", 77, 2_020).unwrap();
+
+        let ping_pkt = pp_a.next_ping_packet(100_000).unwrap();
+        let ping_wire = ping_pkt.encode();
+        let pong_pkt = pp_b
+            .handle_probe_packet(PingProbePacket::decode(&ping_wire).unwrap(), 112_000)
+            .unwrap()
+            .expect("pong");
+        let pong_wire = pong_pkt.encode();
+        let _ = pp_a
+            .handle_probe_packet(PingProbePacket::decode(&pong_wire).unwrap(), 124_000)
+            .unwrap();
+        assert!(pp_a.stats().current_rtt_ms >= 23.0);
+
+        // Press F8 -> immediate Idle & session_id=77 permanently revoked
+        assert_eq!(pp_a.disconnect(), PingProbeControl::Stop { session_id: 77 });
+        assert_eq!(pp_a.state(), &PingProbeState::Idle);
+        let stale = PingProbePacket {
+            session_id: 77,
+            seq: 99,
+            sent_at_us: 130_000,
+            is_pong: 1,
+        };
+        assert!(pp_a.handle_probe_packet(stale, 140_000).is_err());
+
+        // ------------------------------------------------------------------
+        // 4. Updater Real Production Key + R2 Base URL + Sanitized Crash Opt-In
+        // ------------------------------------------------------------------
+        assert_eq!(
+            DEFAULT_R2_PUBLIC_BASE_URL,
+            "https://pub-b3c2469a773a464f8973139d76cfa2cb.r2.dev"
+        );
+        assert!(DEFAULT_UPDATE_PUBKEY_PEM.contains("MCowBQYDK2VwAyEA6Xd3b0cT9DMz"));
+        assert_eq!(DEFAULT_UPDATE_PUBKEY[0], 0xe9);
+        assert_eq!(DEFAULT_UPDATE_PUBKEY[31], 0xb0);
+
+        let crash_path = std::env::temp_dir().join(format!(
+            "ll-e2e-crash-{}.json",
+            std::process::id()
+        ));
+        let crash_store = CrashReportStore::new(crash_path.clone());
+        assert_eq!(crash_store.consent().unwrap(), CrashConsentChoice::AskEveryTime);
+        let rec = crash_store
+            .record_sanitized(
+                "3.0.0",
+                "macos",
+                "/Users/alice/src/main.rs:42",
+                "panic roomKey=ABCD-EFGH-JKLM-2345 ip=203.0.113.9",
+                &["0: ll_media::peer::connect".to_owned()],
+                5_000,
+            )
+            .unwrap();
+        assert!(!rec.panic_location.contains("alice"));
+        assert!(!rec.sanitized_message.contains("ABCD-EFGH-JKLM-2345"));
+        assert!(!rec.sanitized_message.contains("203.0.113.9"));
+        assert!(crash_store
+            .prepare_upload_payload(&rec.id, CrashUploadDecision::Deny)
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_file(&crash_path);
+
+        let _ = ws_host.close(None).await;
+        let _ = ws_guest.close(None).await;
+    }
 }

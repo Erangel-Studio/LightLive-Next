@@ -23,10 +23,10 @@ use ll_proto::{
 };
 use ll_audio::AudioPipeline;
 use ll_capture::CaptureManager;
-use ll_input::{create_native_injector, MockInputInjector};
-use ll_media::{MediaEngine, MediaEngineConfig};
+use ll_input::{create_native_injector, GamepadSlotManager, GamepadWatchdog, MockInputInjector};
+use ll_media::{FileTransferSession, MediaEngine, MediaEngineConfig, PingProbeSession};
 use ll_room::{export_sanitized_json, RoomSession, SensitiveSecrets};
-use ll_updater::{R2Updater, R2UpdaterConfig};
+use ll_updater::{CrashReportStore, R2Updater, R2UpdaterConfig, DEFAULT_R2_PUBLIC_BASE_URL};
 use zeroize::Zeroizing;
 
 use crate::protocols::generate_session_nonce;
@@ -372,6 +372,12 @@ pub struct AppRuntime {
     pub latest_manifest: RwLock<Option<UpdateManifest>>,
     pub downloaded_installer_path: RwLock<Option<String>>,
     pub key_reveal_generation: AtomicU64,
+    // Wave 3 subsystems
+    pub gamepad_slots: Mutex<GamepadSlotManager>,
+    pub gamepad_watchdog: Mutex<GamepadWatchdog>,
+    pub file_transfer: Mutex<FileTransferSession>,
+    pub ping_probe: Mutex<PingProbeSession>,
+    pub crash_store: CrashReportStore,
 }
 
 impl AppRuntime {
@@ -383,7 +389,14 @@ impl AppRuntime {
         let settings = load_settings(&settings_path);
         let update_base = option_env!("LL_UPDATE_BASE_URL")
             .map(str::to_owned)
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if enable_os_hooks {
+                    Some(DEFAULT_R2_PUBLIC_BASE_URL.to_owned())
+                } else {
+                    None
+                }
+            });
         let mut upd_cfg = R2UpdaterConfig::new(
             update_base,
             env!("CARGO_PKG_VERSION"),
@@ -450,6 +463,12 @@ impl AppRuntime {
             app_version,
             session: RwLock::new(RoomSession::new()),
             settings: RwLock::new(settings),
+            crash_store: CrashReportStore::new(
+                settings_path
+                    .parent()
+                    .map(|p| p.join("crash-reports.json"))
+                    .unwrap_or_else(|| PathBuf::from("crash-reports.json")),
+            ),
             settings_path,
             active_nonce: RwLock::new(None),
             raw_room_key: RwLock::new(None),
@@ -468,6 +487,10 @@ impl AppRuntime {
             latest_manifest: RwLock::new(None),
             downloaded_installer_path: RwLock::new(None),
             key_reveal_generation: AtomicU64::new(0),
+            gamepad_slots: Mutex::new(GamepadSlotManager::new()),
+            gamepad_watchdog: Mutex::new(GamepadWatchdog::new()),
+            file_transfer: Mutex::new(FileTransferSession::new().with_non_image_only_inbound(true)),
+            ping_probe: Mutex::new(PingProbeSession::new()),
         }
     }
 
@@ -667,6 +690,15 @@ impl AppRuntime {
         }
         self.clear_nonce();
         self.wake_lock.set_needed(false);
+        if let Ok(mut gp) = self.gamepad_slots.lock() {
+            gp.release_all();
+        }
+        if let Ok(mut ft) = self.file_transfer.lock() {
+            *ft = FileTransferSession::new().with_non_image_only_inbound(true);
+        }
+        if let Ok(mut pp) = self.ping_probe.lock() {
+            let _ = pp.disconnect();
+        }
     }
 }
 

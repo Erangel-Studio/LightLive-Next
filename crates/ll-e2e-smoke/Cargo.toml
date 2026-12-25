@@ -12,6 +12,7 @@ ll-input = { workspace = true }
 ll-media = { workspace = true }
 ll-proto = { workspace = true }
 ll-room = { workspace = true }
+ll-updater = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

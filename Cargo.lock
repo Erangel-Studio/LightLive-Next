@@ -1010,6 +1010,7 @@ dependencies = [
  "ll-media",
  "ll-proto",
  "ll-room",
+ "ll-updater",
  "reqwest",
  "serde_json",
  "tokio",

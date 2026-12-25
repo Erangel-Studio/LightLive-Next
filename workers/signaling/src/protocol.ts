@@ -4,6 +4,16 @@
  * `docs/06-Detailed-Design.md` § 4 & § 8.2.
  */
 
+import {
+  INVITE_DEFAULT_MAX_USES,
+  INVITE_DEFAULT_TTL_SEC,
+  INVITE_MAX_MAX_USES,
+  INVITE_MAX_TTL_SEC,
+  INVITE_MIN_MAX_USES,
+  INVITE_MIN_TTL_SEC,
+  type InviteRecord,
+} from "./invite";
+
 export const PROTO_VERSION = 1 as const;
 export const MAX_ROOM_PEERS = 3;
 export const MAX_NICKNAME_CHARS = 24;
@@ -303,9 +313,23 @@ export type ClientMessageType =
   | "ctrl_grant_direct"
   | "ctrl_pause"
   | "ctrl_resume"
-  | "ctrl_revoke";
+  | "ctrl_revoke"
+  | "invite_create"
+  | "invite_revoke"
+  | "invite_list"
+  | "room_approval_config"
+  | "entry_decide";
 
-export type ServerMessageType = "welcome" | "state_sync" | "rtc_signal" | "error";
+export type ServerMessageType =
+  | "welcome"
+  | "state_sync"
+  | "rtc_signal"
+  | "error"
+  | "invite_state"
+  | "entry_waiting"
+  | "entry_request"
+  | "entry_rejected"
+  | "entry_resolved";
 
 export type SignalingMessageType = ClientMessageType | ServerMessageType;
 
@@ -325,6 +349,7 @@ export interface HelloPayload {
   capabilities: PeerCapabilities;
   resumePeerId?: string;
   resumeToken?: string;
+  inviteCode?: string;
 }
 
 export interface WelcomePayload {
@@ -441,6 +466,65 @@ export interface CtrlRevokePayload {
   nextLevel: "L2" | "L1";
 }
 
+// ---------- V3 Invite & Entry Approval Payloads ----------
+
+export interface InviteCreatePayload {
+  ttlSec: number;
+  maxUses: number;
+  requireApproval: boolean;
+}
+
+export interface InviteRevokePayload {
+  code: string;
+}
+
+export type InviteListPayload = Record<string, never>;
+
+export interface RoomApprovalConfigPayload {
+  enabled: boolean;
+}
+
+export interface EntryDecidePayload {
+  requestId: string;
+  decision: "approve" | "deny";
+}
+
+export interface InviteStatePayload {
+  entryApprovalEnabled: boolean;
+  invites: InviteRecord[];
+  createdInvite?: InviteRecord;
+}
+
+export interface EntryWaitingPayload {
+  requestId: string;
+  expiresAtMs: number;
+}
+
+export interface EntryRequestPayload {
+  requestId: string;
+  nickname: string;
+  platform: Platform;
+  expiresAtMs: number;
+}
+
+export type EntryRejectReason =
+  | "denied"
+  | "timeout"
+  | "room_full"
+  | "invite_invalid"
+  | "room_closed";
+
+export interface EntryRejectedPayload {
+  requestId: string;
+  reason: EntryRejectReason;
+}
+
+export interface EntryResolvedPayload {
+  requestId: string;
+  decision: "approved" | "denied" | "expired" | "cancelled";
+  decidedByPeerId?: string;
+}
+
 // ---------- Runtime Validators ----------
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -499,6 +583,11 @@ const VALID_CLIENT_TYPES: ReadonlySet<string> = new Set<ClientMessageType>([
   "ctrl_pause",
   "ctrl_resume",
   "ctrl_revoke",
+  "invite_create",
+  "invite_revoke",
+  "invite_list",
+  "room_approval_config",
+  "entry_decide",
 ]);
 
 export function parseWsEnvelope(raw: string): WsEnvelope | null {
@@ -553,12 +642,19 @@ export function validateHelloPayload(value: unknown): HelloPayload | null {
   if (value.nickname !== undefined && typeof value.nickname !== "string") return null;
   if (value.resumePeerId !== undefined && typeof value.resumePeerId !== "string") return null;
   if (value.resumeToken !== undefined && typeof value.resumeToken !== "string") return null;
+  if (
+    value.inviteCode !== undefined &&
+    (typeof value.inviteCode !== "string" || value.inviteCode.length > 64)
+  ) {
+    return null;
+  }
   return {
     nickname: value.nickname,
     platform: value.platform,
     capabilities,
     resumePeerId: value.resumePeerId,
     resumeToken: value.resumeToken,
+    inviteCode: value.inviteCode,
   };
 }
 
@@ -773,6 +869,72 @@ export function validateCtrlRevokePayload(value: unknown): CtrlRevokePayload | n
     controlEpoch: value.controlEpoch,
     reason: value.reason,
     nextLevel: value.nextLevel,
+  };
+}
+
+export function validateInviteCreatePayload(value: unknown): InviteCreatePayload | null {
+  if (!isRecord(value)) return null;
+  let ttlSec = INVITE_DEFAULT_TTL_SEC;
+  if (value.ttlSec !== undefined) {
+    if (
+      typeof value.ttlSec !== "number" ||
+      !Number.isInteger(value.ttlSec) ||
+      value.ttlSec < INVITE_MIN_TTL_SEC ||
+      value.ttlSec > INVITE_MAX_TTL_SEC
+    ) {
+      return null;
+    }
+    ttlSec = value.ttlSec;
+  }
+
+  let maxUses = INVITE_DEFAULT_MAX_USES;
+  if (value.maxUses !== undefined) {
+    if (
+      typeof value.maxUses !== "number" ||
+      !Number.isInteger(value.maxUses) ||
+      value.maxUses < INVITE_MIN_MAX_USES ||
+      value.maxUses > INVITE_MAX_MAX_USES
+    ) {
+      return null;
+    }
+    maxUses = value.maxUses;
+  }
+
+  let requireApproval = false;
+  if (value.requireApproval !== undefined) {
+    if (typeof value.requireApproval !== "boolean") return null;
+    requireApproval = value.requireApproval;
+  }
+
+  return { ttlSec, maxUses, requireApproval };
+}
+
+export function validateInviteRevokePayload(value: unknown): InviteRevokePayload | null {
+  if (!isRecord(value)) return null;
+  if (!isNonEmptyString(value.code) || value.code.length > 64) return null;
+  return { code: value.code };
+}
+
+export function validateInviteListPayload(value: unknown): InviteListPayload | null {
+  if (!isRecord(value)) return null;
+  return {};
+}
+
+export function validateRoomApprovalConfigPayload(
+  value: unknown,
+): RoomApprovalConfigPayload | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.enabled !== "boolean") return null;
+  return { enabled: value.enabled };
+}
+
+export function validateEntryDecidePayload(value: unknown): EntryDecidePayload | null {
+  if (!isRecord(value)) return null;
+  if (!isNonEmptyString(value.requestId)) return null;
+  if (value.decision !== "approve" && value.decision !== "deny") return null;
+  return {
+    requestId: value.requestId,
+    decision: value.decision,
   };
 }
 

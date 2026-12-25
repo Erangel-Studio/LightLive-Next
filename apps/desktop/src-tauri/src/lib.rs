@@ -249,6 +249,12 @@ pub fn run() {
             commands::updater_download,
             commands::updater_cancel,
             commands::updater_install,
+            commands::gamepad_get_slots,
+            commands::gamepad_revoke_slot,
+            commands::tools_set_file_transfer_enabled,
+            commands::tools_ping_disconnect,
+            commands::crash_list_reports,
+            commands::crash_clear_reports,
         ]);
 
     builder

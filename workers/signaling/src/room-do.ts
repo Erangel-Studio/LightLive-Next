@@ -1,10 +1,31 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
 import {
+  ENTRY_APPROVAL_TTL_MS,
+  type InviteRecord,
+  MAX_ACTIVE_INVITES_PER_ROOM,
+  MAX_WAITING_GUESTS_PER_ROOM,
+  type WaitingGuestAttachment,
+  type WaitingGuestRecord,
+  consumeInviteUse,
+  createInviteRecord,
+  listActiveInvites,
+  pruneInactiveInvites,
+  revokeInviteCode,
+  validateInviteCode,
+} from "./invite";
+import {
   type AvatarSlot,
   CTRL_COOLDOWN_MS,
   type ControlCoordState,
+  type EntryRejectReason,
+  type EntryRejectedPayload,
+  type EntryRequestPayload,
+  type EntryResolvedPayload,
+  type EntryWaitingPayload,
   type ErrorCode,
+  type InviteStatePayload,
+  MAX_NICKNAME_CHARS,
   MAX_ROOM_PEERS,
   PROTO_VERSION,
   type PeerAttachment,
@@ -31,7 +52,12 @@ import {
   validateCtrlGrantDirectPayload,
   validateCtrlReqPayload,
   validateCtrlRevokePayload,
+  validateEntryDecidePayload,
   validateHelloPayload,
+  validateInviteCreatePayload,
+  validateInviteListPayload,
+  validateInviteRevokePayload,
+  validateRoomApprovalConfigPayload,
   validateRtcSignalPayload,
   validateShareSourceChangePayload,
   validateShareStartPayload,
@@ -54,6 +80,9 @@ interface StoredRoomState {
   control: ControlCoordState;
   hostBlockedRequesters: Record<string, string[]>;
   ctrlCooldowns: Record<string, Record<string, number>>;
+  entryApprovalEnabled: boolean;
+  invites: Record<string, InviteRecord>;
+  waitingGuests: Record<string, WaitingGuestRecord>;
 }
 
 function createInitialRoomState(): StoredRoomState {
@@ -64,6 +93,9 @@ function createInitialRoomState(): StoredRoomState {
     control: createNoneControlState(0),
     hostBlockedRequesters: {},
     ctrlCooldowns: {},
+    entryApprovalEnabled: false,
+    invites: {},
+    waitingGuests: {},
   };
 }
 
@@ -144,6 +176,10 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     const sender = this.getAttachment(ws);
     if (!sender) {
+      if (this.getWaitingAttachment(ws) !== null) {
+        this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "WAITING_APPROVAL");
+        return;
+      }
       this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Client must send hello first");
       return;
     }
@@ -158,11 +194,15 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     const now = Date.now();
     const expiredReasons = this.pruneExpiredPending(state, now);
+    const expiredWaiting = this.pruneExpiredWaitingGuests(state, now);
     if (expiredReasons.length > 0) {
       state.stateEpoch += 1;
       await this.saveState(state);
       await this.syncAlarm(state);
       this.broadcastStateSync(state, expiredReasons.join(","));
+    } else if (expiredWaiting.length > 0) {
+      await this.saveState(state);
+      await this.syncAlarm(state);
     }
 
     switch (envelope.type) {
@@ -217,6 +257,21 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       case "ctrl_revoke":
         await this.handleCtrlRevoke(ws, sender, state, envelope);
         break;
+      case "invite_create":
+        await this.handleInviteCreate(ws, sender, state, envelope, now);
+        break;
+      case "invite_revoke":
+        await this.handleInviteRevoke(ws, state, envelope, now);
+        break;
+      case "invite_list":
+        this.handleInviteList(ws, state, envelope, now);
+        break;
+      case "room_approval_config":
+        await this.handleRoomApprovalConfig(ws, state, envelope, now);
+        break;
+      case "entry_decide":
+        await this.handleEntryDecide(ws, sender, state, envelope, now);
+        break;
       default:
         this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Unsupported message type");
         break;
@@ -239,15 +294,14 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     const activePeers = this.getActivePeerEntries();
     if (activePeers.length === 0) {
-      if (this.ctx.getWebSockets().length === 0) {
+      this.rejectAllWaitingSockets("room_closed", 4004);
+      if (this.ctx.getWebSockets().length === 0 || this.getWaitingGuestEntries().length === 0) {
         await this.ctx.storage.deleteAll();
       }
       return;
     }
 
-    const stored = await this.ctx.storage.get<StoredRoomState>(ROOM_STATE_KEY);
-    if (!stored) return;
-
+    const stored = await this.loadState();
     const earliest = this.getEarliestPendingExpiry(stored);
     if (earliest === null) return;
 
@@ -255,18 +309,23 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     // In Miniflare `runDurableObjectAlarm` can invoke early, so advance to `earliest`.
     const effectiveNow = Math.max(Date.now(), earliest);
     const expiredReasons = this.pruneExpiredPending(stored, effectiveNow);
-    if (expiredReasons.length === 0) return;
+    const expiredWaiting = this.pruneExpiredWaitingGuests(stored, effectiveNow);
+    if (expiredReasons.length === 0 && expiredWaiting.length === 0) return;
 
-    stored.stateEpoch += 1;
+    if (expiredReasons.length > 0) {
+      stored.stateEpoch += 1;
+    }
     await this.saveState(stored);
     await this.syncAlarm(stored);
-    this.broadcastStateSync(stored, expiredReasons.join(","));
+    if (expiredReasons.length > 0) {
+      this.broadcastStateSync(stored, expiredReasons.join(","));
+    }
   }
 
   // ---------- Peer Join / Resume / Leave ----------
 
   private async handleHello(ws: WebSocket, envelope: WsEnvelope): Promise<void> {
-    if (this.getAttachment(ws) !== null) {
+    if (this.getAttachment(ws) !== null || this.getWaitingAttachment(ws) !== null) {
       this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Already authenticated");
       return;
     }
@@ -278,6 +337,13 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     }
 
     const state = await this.loadState();
+    const now = Date.now();
+    const expiredWaiting = this.pruneExpiredWaitingGuests(state, now);
+    if (expiredWaiting.length > 0) {
+      await this.saveState(state);
+      await this.syncAlarm(state);
+    }
+
     const activeEntries = this.getActivePeerEntries();
 
     // Check valid resumeToken takeover against an existing live peer slot.
@@ -296,6 +362,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     let attachment: PeerAttachment;
     let syncReason: string;
+    let usedInviteCode: string | null = null;
 
     if (resumedEntry) {
       const oldWs = resumedEntry.ws;
@@ -334,6 +401,78 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       }
       syncReason = "peer_resumed";
     } else {
+      let validatedInvite: InviteRecord | null = null;
+      if (payload.inviteCode !== undefined) {
+        const validation = validateInviteCode(state.invites, payload.inviteCode, now);
+        if (!validation.ok) {
+          this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "INVITE_INVALID_OR_EXPIRED");
+          try {
+            ws.close(4003, "INVITE_INVALID_OR_EXPIRED");
+          } catch {
+            // Ignore close failure.
+          }
+          return;
+        }
+        validatedInvite = validation.invite;
+      }
+
+      const requiresApproval =
+        activeEntries.length > 0 &&
+        (state.entryApprovalEnabled || Boolean(validatedInvite?.requireApproval));
+
+      if (requiresApproval) {
+        if (Object.keys(state.waitingGuests).length >= MAX_WAITING_GUESTS_PER_ROOM) {
+          this.sendError(ws, "LL_E_ROOM_FULL", envelope.reqId);
+          try {
+            ws.close(4000, "LL_E_ROOM_FULL");
+          } catch {
+            // Ignore close failure.
+          }
+          return;
+        }
+
+        const requestId = randomBase64Url(16);
+        const expiresAtMs = now + ENTRY_APPROVAL_TTL_MS;
+        const trimmed = (payload.nickname ?? "").trim();
+        const waitingNickname =
+          trimmed.length > 0 ? Array.from(trimmed).slice(0, MAX_NICKNAME_CHARS).join("") : "访客";
+
+        const waitingRecord: WaitingGuestRecord = {
+          requestId,
+          nickname: waitingNickname,
+          ...(payload.nickname !== undefined ? { rawNickname: payload.nickname } : {}),
+          platform: payload.platform,
+          capabilities: payload.capabilities,
+          ...(validatedInvite ? { inviteCode: validatedInvite.code } : {}),
+          requestedAtMs: now,
+          expiresAtMs,
+        };
+        const waitingAttachment: WaitingGuestAttachment = {
+          kind: "waiting_guest",
+          ...waitingRecord,
+        };
+
+        ws.serializeAttachment(waitingAttachment);
+        state.waitingGuests[requestId] = waitingRecord;
+        await this.saveState(state);
+        await this.syncAlarm(state);
+
+        // ZERO LEAKAGE: waiting guest receives ONLY entry_waiting (no welcome, state_sync, peers, or rtc_signal).
+        this.sendEnvelope(ws, {
+          v: PROTO_VERSION,
+          type: "entry_waiting",
+          ...(envelope.reqId !== undefined ? { reqId: envelope.reqId } : {}),
+          payload: {
+            requestId,
+            expiresAtMs,
+          } satisfies EntryWaitingPayload,
+        });
+
+        // Notify authenticated room members ONLY.
+        this.broadcastEntryRequest(waitingRecord);
+        return;
+      }
+
       if (activeEntries.length >= MAX_ROOM_PEERS) {
         this.sendError(ws, "LL_E_ROOM_FULL", envelope.reqId);
         try {
@@ -344,11 +483,24 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
         return;
       }
 
+      if (validatedInvite) {
+        const consumed = consumeInviteUse(state.invites, validatedInvite.code, now);
+        if (!consumed) {
+          this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "INVITE_INVALID_OR_EXPIRED");
+          try {
+            ws.close(4003, "INVITE_INVALID_OR_EXPIRED");
+          } catch {
+            // Ignore close failure.
+          }
+          return;
+        }
+        usedInviteCode = validatedInvite.code;
+      }
+
       const usedSlots = new Set<AvatarSlot>(activeEntries.map((e) => e.att.avatarSlot));
       const freeSlot: AvatarSlot = !usedSlots.has(0) ? 0 : !usedSlots.has(1) ? 1 : 2;
       const peerId = this.generateUniquePeerId(activeEntries.map((e) => e.att.peerId));
       const resumeToken = generateResumeToken();
-      const now = Date.now();
 
       attachment = {
         peerId,
@@ -383,15 +535,39 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     // Notify all other authenticated peers with state_sync (keeping new peer IN the snapshot!).
     this.broadcastStateSync(state, syncReason, { excludeRecipient: ws });
+
+    // If an invite was consumed, sync updated active invite list to existing authenticated members.
+    if (usedInviteCode !== null) {
+      this.broadcastInviteState(state, now, { excludeRecipient: ws });
+    }
   }
 
   private async handleSocketGone(ws: WebSocket): Promise<void> {
     const leaving = this.getAttachment(ws);
+    const leavingWaiting = this.getWaitingAttachment(ws);
     // Clear attachment immediately so this socket is excluded even if still in ctx.getWebSockets().
     try {
       ws.serializeAttachment(null);
     } catch {
       // Socket may already be closed.
+    }
+
+    if (leavingWaiting) {
+      const state = await this.loadState();
+      if (state.waitingGuests[leavingWaiting.requestId]) {
+        delete state.waitingGuests[leavingWaiting.requestId];
+        await this.saveState(state);
+        await this.syncAlarm(state);
+        this.broadcastEntryResolved({
+          requestId: leavingWaiting.requestId,
+          decision: "cancelled",
+        });
+      }
+      const remainingSocketsAfterWaiter = this.ctx.getWebSockets().filter((s) => s !== ws);
+      if (remainingSocketsAfterWaiter.length === 0) {
+        await this.ctx.storage.deleteAll();
+      }
+      return;
     }
 
     const remainingSockets = this.ctx.getWebSockets().filter((s) => s !== ws);
@@ -407,6 +583,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
     const remainingPeers = this.getActivePeerEntries(ws);
     if (remainingPeers.length === 0) {
+      this.rejectAllWaitingSockets("room_closed", 4004, ws);
       await this.ctx.storage.deleteAll();
       return;
     }
@@ -1200,6 +1377,265 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     this.broadcastStateSync(state, "ctrl_revoke");
   }
 
+  // ---------- V3 Invite & Entry Approval Handlers ----------
+
+  private async handleInviteCreate(
+    ws: WebSocket,
+    sender: PeerAttachment,
+    state: StoredRoomState,
+    envelope: WsEnvelope,
+    now: number,
+  ): Promise<void> {
+    const payload = validateInviteCreatePayload(envelope.payload);
+    if (!payload) {
+      this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Invalid invite_create payload");
+      return;
+    }
+
+    pruneInactiveInvites(state.invites, now);
+    const active = listActiveInvites(state.invites, now);
+    if (active.length >= MAX_ACTIVE_INVITES_PER_ROOM) {
+      this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "INVITE_LIMIT_REACHED");
+      return;
+    }
+
+    const existingCodes = new Set(Object.keys(state.invites));
+    const created = createInviteRecord({
+      createdByPeerId: sender.peerId,
+      nowMs: now,
+      ttlSec: payload.ttlSec,
+      maxUses: payload.maxUses,
+      requireApproval: payload.requireApproval,
+      existingCodes,
+    });
+    state.invites[created.code] = created;
+    await this.saveState(state);
+
+    const activeAfter = listActiveInvites(state.invites, now);
+    this.sendEnvelope(ws, {
+      v: PROTO_VERSION,
+      type: "invite_state",
+      ...(envelope.reqId !== undefined ? { reqId: envelope.reqId } : {}),
+      payload: {
+        entryApprovalEnabled: state.entryApprovalEnabled,
+        invites: activeAfter,
+        createdInvite: created,
+      } satisfies InviteStatePayload,
+    });
+    this.broadcastInviteState(state, now, { excludeRecipient: ws });
+  }
+
+  private async handleInviteRevoke(
+    ws: WebSocket,
+    state: StoredRoomState,
+    envelope: WsEnvelope,
+    now: number,
+  ): Promise<void> {
+    const payload = validateInviteRevokePayload(envelope.payload);
+    if (!payload) {
+      this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Invalid invite_revoke payload");
+      return;
+    }
+
+    const revoked = revokeInviteCode(state.invites, payload.code);
+    if (!revoked) {
+      this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "INVITE_NOT_FOUND");
+      return;
+    }
+
+    await this.saveState(state);
+    this.sendEnvelope(ws, {
+      v: PROTO_VERSION,
+      type: "invite_state",
+      ...(envelope.reqId !== undefined ? { reqId: envelope.reqId } : {}),
+      payload: {
+        entryApprovalEnabled: state.entryApprovalEnabled,
+        invites: listActiveInvites(state.invites, now),
+      } satisfies InviteStatePayload,
+    });
+    this.broadcastInviteState(state, now, { excludeRecipient: ws });
+  }
+
+  private handleInviteList(
+    ws: WebSocket,
+    state: StoredRoomState,
+    envelope: WsEnvelope,
+    now: number,
+  ): void {
+    const payload = validateInviteListPayload(envelope.payload);
+    if (!payload) {
+      this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Invalid invite_list payload");
+      return;
+    }
+
+    this.sendEnvelope(ws, {
+      v: PROTO_VERSION,
+      type: "invite_state",
+      ...(envelope.reqId !== undefined ? { reqId: envelope.reqId } : {}),
+      payload: {
+        entryApprovalEnabled: state.entryApprovalEnabled,
+        invites: listActiveInvites(state.invites, now),
+      } satisfies InviteStatePayload,
+    });
+  }
+
+  private async handleRoomApprovalConfig(
+    ws: WebSocket,
+    state: StoredRoomState,
+    envelope: WsEnvelope,
+    now: number,
+  ): Promise<void> {
+    const payload = validateRoomApprovalConfigPayload(envelope.payload);
+    if (!payload) {
+      this.sendError(
+        ws,
+        "LL_E_INVALID_STATE",
+        envelope.reqId,
+        "Invalid room_approval_config payload",
+      );
+      return;
+    }
+
+    state.entryApprovalEnabled = payload.enabled;
+    await this.saveState(state);
+
+    this.sendEnvelope(ws, {
+      v: PROTO_VERSION,
+      type: "invite_state",
+      ...(envelope.reqId !== undefined ? { reqId: envelope.reqId } : {}),
+      payload: {
+        entryApprovalEnabled: state.entryApprovalEnabled,
+        invites: listActiveInvites(state.invites, now),
+      } satisfies InviteStatePayload,
+    });
+    this.broadcastInviteState(state, now, { excludeRecipient: ws });
+  }
+
+  private async handleEntryDecide(
+    ws: WebSocket,
+    sender: PeerAttachment,
+    state: StoredRoomState,
+    envelope: WsEnvelope,
+    now: number,
+  ): Promise<void> {
+    const payload = validateEntryDecidePayload(envelope.payload);
+    if (!payload) {
+      this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Invalid entry_decide payload");
+      return;
+    }
+
+    const waitingRecord = state.waitingGuests[payload.requestId];
+    const waitingEntry = this.findWaitingGuestByRequestId(payload.requestId);
+    if (!waitingRecord || !waitingEntry) {
+      if (waitingRecord) {
+        delete state.waitingGuests[payload.requestId];
+        await this.saveState(state);
+        await this.syncAlarm(state);
+      }
+      this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "ENTRY_REQUEST_NOT_FOUND");
+      return;
+    }
+
+    const guestWs = waitingEntry.ws;
+
+    if (payload.decision === "deny") {
+      delete state.waitingGuests[payload.requestId];
+      this.rejectWaitingSocket(guestWs, payload.requestId, "denied", 4004);
+      await this.saveState(state);
+      await this.syncAlarm(state);
+      this.broadcastEntryResolved({
+        requestId: payload.requestId,
+        decision: "denied",
+        decidedByPeerId: sender.peerId,
+      });
+      return;
+    }
+
+    // decision === "approve"
+    const activeEntries = this.getActivePeerEntries();
+    if (activeEntries.length >= MAX_ROOM_PEERS) {
+      delete state.waitingGuests[payload.requestId];
+      this.rejectWaitingSocket(guestWs, payload.requestId, "room_full", 4000);
+      await this.saveState(state);
+      await this.syncAlarm(state);
+      this.sendError(ws, "LL_E_ROOM_FULL", envelope.reqId);
+      this.broadcastEntryResolved({
+        requestId: payload.requestId,
+        decision: "denied",
+        decidedByPeerId: sender.peerId,
+      });
+      return;
+    }
+
+    let consumedInvite = false;
+    if (waitingRecord.inviteCode) {
+      const ok = consumeInviteUse(state.invites, waitingRecord.inviteCode, now);
+      if (!ok) {
+        delete state.waitingGuests[payload.requestId];
+        this.sendError(guestWs, "LL_E_INVALID_STATE", undefined, "INVITE_INVALID_OR_EXPIRED");
+        this.rejectWaitingSocket(guestWs, payload.requestId, "invite_invalid", 4003);
+        await this.saveState(state);
+        await this.syncAlarm(state);
+        this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "INVITE_INVALID_OR_EXPIRED");
+        this.broadcastEntryResolved({
+          requestId: payload.requestId,
+          decision: "denied",
+          decidedByPeerId: sender.peerId,
+        });
+        return;
+      }
+      consumedInvite = true;
+    }
+
+    const usedSlots = new Set<AvatarSlot>(activeEntries.map((e) => e.att.avatarSlot));
+    const freeSlot: AvatarSlot = !usedSlots.has(0) ? 0 : !usedSlots.has(1) ? 1 : 2;
+    const peerId = this.generateUniquePeerId(activeEntries.map((e) => e.att.peerId));
+    const resumeToken = generateResumeToken();
+
+    const attachment: PeerAttachment = {
+      peerId,
+      resumeToken,
+      avatarSlot: freeSlot,
+      nickname: normalizeNickname(waitingRecord.rawNickname ?? waitingRecord.nickname, freeSlot),
+      platform: waitingRecord.platform,
+      capabilities: waitingRecord.capabilities,
+      voiceMuted: true,
+      joinedAtMs: now,
+    };
+
+    delete state.waitingGuests[payload.requestId];
+    guestWs.serializeAttachment(attachment);
+
+    this.ensureCoordinator(state);
+    state.stateEpoch += 1;
+    await this.saveState(state);
+    await this.syncAlarm(state);
+
+    const snapshot = this.buildSnapshot(state);
+    this.sendEnvelope(guestWs, {
+      v: PROTO_VERSION,
+      type: "welcome",
+      payload: {
+        selfPeerId: attachment.peerId,
+        resumeToken: attachment.resumeToken,
+        snapshot,
+      } satisfies WelcomePayload,
+    });
+
+    this.broadcastStateSync(state, "peer_joined", { excludeRecipient: guestWs });
+    this.broadcastEntryResolved(
+      {
+        requestId: payload.requestId,
+        decision: "approved",
+        decidedByPeerId: sender.peerId,
+      },
+      { excludeRecipient: guestWs },
+    );
+    if (consumedInvite) {
+      this.broadcastInviteState(state, now, { excludeRecipient: guestWs });
+    }
+  }
+
   // ---------- State Mutation Helpers ----------
 
   private activateShareInPlace(
@@ -1303,12 +1739,37 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     return reasons;
   }
 
+  private pruneExpiredWaitingGuests(state: StoredRoomState, now: number): string[] {
+    const expiredIds: string[] = [];
+    for (const [requestId, guest] of Object.entries(state.waitingGuests)) {
+      if (guest.expiresAtMs <= now) {
+        delete state.waitingGuests[requestId];
+        expiredIds.push(requestId);
+        const entry = this.findWaitingGuestByRequestId(requestId);
+        if (entry) {
+          this.rejectWaitingSocket(entry.ws, requestId, "timeout", 4004);
+        }
+        this.broadcastEntryResolved({
+          requestId,
+          decision: "expired",
+        });
+      }
+    }
+    return expiredIds;
+  }
+
   private getEarliestPendingExpiry(state: StoredRoomState): number | null {
-    const swapExp = state.share.pendingSwap?.expiresAtMs ?? null;
-    const ctrlExp = state.control.pendingRequest?.expiresAtMs ?? null;
-    if (swapExp === null) return ctrlExp;
-    if (ctrlExp === null) return swapExp;
-    return Math.min(swapExp, ctrlExp);
+    let earliest: number | null = null;
+    const consider = (ts: number | undefined | null) => {
+      if (typeof ts !== "number") return;
+      if (earliest === null || ts < earliest) earliest = ts;
+    };
+    consider(state.share.pendingSwap?.expiresAtMs);
+    consider(state.control.pendingRequest?.expiresAtMs);
+    for (const guest of Object.values(state.waitingGuests)) {
+      consider(guest.expiresAtMs);
+    }
+    return earliest;
   }
 
   private async syncAlarm(state: StoredRoomState): Promise<void> {
@@ -1324,7 +1785,12 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
   private async loadState(): Promise<StoredRoomState> {
     const stored = await this.ctx.storage.get<StoredRoomState>(ROOM_STATE_KEY);
-    if (stored) return stored;
+    if (stored) {
+      if (stored.entryApprovalEnabled === undefined) stored.entryApprovalEnabled = false;
+      if (!stored.invites) stored.invites = {};
+      if (!stored.waitingGuests) stored.waitingGuests = {};
+      return stored;
+    }
     return createInitialRoomState();
   }
 
@@ -1333,11 +1799,144 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
   }
 
   private getAttachment(ws: WebSocket): PeerAttachment | null {
-    const raw = ws.deserializeAttachment() as PeerAttachment | null | undefined;
-    if (!raw || typeof raw !== "object" || typeof raw.peerId !== "string") {
+    const raw = ws.deserializeAttachment() as (PeerAttachment & { kind?: unknown }) | null | undefined;
+    if (!raw || typeof raw !== "object" || raw.kind === "waiting_guest" || typeof raw.peerId !== "string") {
       return null;
     }
     return raw;
+  }
+
+  private getWaitingAttachment(ws: WebSocket): WaitingGuestAttachment | null {
+    const raw = ws.deserializeAttachment() as WaitingGuestAttachment | null | undefined;
+    if (!raw || typeof raw !== "object" || raw.kind !== "waiting_guest" || typeof raw.requestId !== "string") {
+      return null;
+    }
+    return raw;
+  }
+
+  private getWaitingGuestEntries(
+    excludeWs?: WebSocket,
+  ): Array<{ ws: WebSocket; att: WaitingGuestAttachment }> {
+    const entries: Array<{ ws: WebSocket; att: WaitingGuestAttachment }> = [];
+    for (const socket of this.ctx.getWebSockets()) {
+      if (excludeWs && socket === excludeWs) continue;
+      const att = this.getWaitingAttachment(socket);
+      if (att) {
+        entries.push({ ws: socket, att });
+      }
+    }
+    return entries;
+  }
+
+  private findWaitingGuestByRequestId(
+    requestId: string,
+  ): { ws: WebSocket; att: WaitingGuestAttachment } | null {
+    for (const entry of this.getWaitingGuestEntries()) {
+      if (entry.att.requestId === requestId) return entry;
+    }
+    return null;
+  }
+
+  private rejectWaitingSocket(
+    ws: WebSocket,
+    requestId: string,
+    reason: EntryRejectReason,
+    closeCode: number,
+  ): void {
+    try {
+      ws.serializeAttachment(null);
+    } catch {
+      // Ignore closed socket.
+    }
+    this.sendEnvelope(ws, {
+      v: PROTO_VERSION,
+      type: "entry_rejected",
+      payload: { requestId, reason } satisfies EntryRejectedPayload,
+    });
+    try {
+      ws.close(closeCode, reason);
+    } catch {
+      // Ignore already closed socket.
+    }
+  }
+
+  private rejectAllWaitingSockets(
+    reason: EntryRejectReason,
+    closeCode: number,
+    excludeWs?: WebSocket,
+  ): void {
+    for (const entry of this.getWaitingGuestEntries(excludeWs)) {
+      this.rejectWaitingSocket(entry.ws, entry.att.requestId, reason, closeCode);
+    }
+  }
+
+  private broadcastInviteState(
+    state: StoredRoomState,
+    now: number,
+    opts?: { excludeRecipient?: WebSocket },
+  ): void {
+    const payload: InviteStatePayload = {
+      entryApprovalEnabled: state.entryApprovalEnabled,
+      invites: listActiveInvites(state.invites, now),
+    };
+    const serialized = JSON.stringify({
+      v: PROTO_VERSION,
+      type: "invite_state",
+      payload,
+    } satisfies WsEnvelope<InviteStatePayload>);
+
+    // ONLY authenticated peers receive invite_state (NEVER waiting guests).
+    for (const entry of this.getActivePeerEntries()) {
+      if (opts?.excludeRecipient && entry.ws === opts.excludeRecipient) continue;
+      try {
+        entry.ws.send(serialized);
+      } catch {
+        // Ignore broken sockets.
+      }
+    }
+  }
+
+  private broadcastEntryRequest(guest: WaitingGuestRecord): void {
+    const payload: EntryRequestPayload = {
+      requestId: guest.requestId,
+      nickname: guest.nickname,
+      platform: guest.platform,
+      expiresAtMs: guest.expiresAtMs,
+    };
+    const serialized = JSON.stringify({
+      v: PROTO_VERSION,
+      type: "entry_request",
+      payload,
+    } satisfies WsEnvelope<EntryRequestPayload>);
+
+    // ONLY authenticated peers receive entry_request (NEVER waiting guests).
+    for (const entry of this.getActivePeerEntries()) {
+      try {
+        entry.ws.send(serialized);
+      } catch {
+        // Ignore broken sockets.
+      }
+    }
+  }
+
+  private broadcastEntryResolved(
+    payload: EntryResolvedPayload,
+    opts?: { excludeRecipient?: WebSocket },
+  ): void {
+    const serialized = JSON.stringify({
+      v: PROTO_VERSION,
+      type: "entry_resolved",
+      payload,
+    } satisfies WsEnvelope<EntryResolvedPayload>);
+
+    for (const entry of this.getActivePeerEntries()) {
+      if (opts?.excludeRecipient && entry.ws === opts.excludeRecipient) continue;
+      try {
+        entry.ws.send(serialized);
+      } catch {
+        // Ignore broken sockets.
+      }
+    }
   }
 
   private getActivePeerEntries(excludeWs?: WebSocket): Array<{ ws: WebSocket; att: PeerAttachment }> {

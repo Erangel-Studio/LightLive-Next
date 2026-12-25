@@ -17,22 +17,44 @@ use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use ll_crypto::verify_update_manifest;
 use ll_proto::{ErrorCode, LlError, UpdateAsset, UpdateChannel, UpdateManifest};
+use reqwest::header::RANGE;
 use reqwest::redirect::Policy;
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{info, warn};
 
-pub use ll_proto::UpdaterPort;
+pub mod crash_report;
+pub mod resume;
 
-/// Placeholder production Ed25519 verifying key embedded in the binary.
-/// Release builds override this at compile time via `LL_UPDATE_PUBKEY_HEX` or runtime config.
+pub use crash_report::{
+    sanitize_crash_text, CrashConsentChoice, CrashReportStore, CrashSummaryRecord,
+    CrashUploadDecision, CrashUploadPayload, MAX_CRASH_REPORTS, MAX_CRASH_STORE_BYTES,
+    MAX_CRASH_SUMMARY_BYTES,
+};
+pub use ll_proto::UpdaterPort;
+pub use resume::{
+    channel_download_dir, check_disk_space_preflight, required_download_space_bytes,
+    resolve_download_paths, DiskSpacePreflightResult, DiskSpaceProbe, MockDiskSpaceProbe,
+    PartMetadata, RangeDownloadStream, SystemDiskSpaceProbe, DISK_HEADROOM_BYTES,
+};
+
+/// Real production Ed25519 verifying key embedded in the binary.
+// SPKI PEM: MCowBQYDK2VwAyEA6Xd3b0cT9DMz/tn8x+hUdfeZTbvHvhJNWkaV28nP1LA=
 pub const DEFAULT_UPDATE_PUBKEY: [u8; 32] = [
-    0x71, 0x4b, 0x92, 0xe8, 0x10, 0x33, 0x5c, 0xa4, 0x2f, 0x89, 0xd1, 0x67, 0x45, 0xbc, 0xef, 0x01,
-    0x19, 0x82, 0x34, 0x76, 0xab, 0xcd, 0xef, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+    0xe9, 0x77, 0x77, 0x6f, 0x47, 0x13, 0xf4, 0x33,
+    0x33, 0xfe, 0xd9, 0xfc, 0xc7, 0xe8, 0x54, 0x75,
+    0xf7, 0x99, 0x4d, 0xbb, 0xc7, 0xbe, 0x12, 0x4d,
+    0x5a, 0x46, 0x95, 0xdb, 0xc9, 0xcf, 0xd4, 0xb0,
 ];
+
+/// SPKI PEM encoding of [`DEFAULT_UPDATE_PUBKEY`].
+pub const DEFAULT_UPDATE_PUBKEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA6Xd3b0cT9DMz/tn8x+hUdfeZTbvHvhJNWkaV28nP1LA=\n-----END PUBLIC KEY-----";
+
+/// Production Cloudflare R2 public base URL hosting `/<channel>/latest.json` and installers.
+pub const DEFAULT_R2_PUBLIC_BASE_URL: &str = "https://pub-b3c2469a773a464f8973139d76cfa2cb.r2.dev";
 
 /// Progress event emitted during streaming installer download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +62,7 @@ pub struct DownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub percent: u8,
+    pub resumed_from_bytes: u64,
 }
 
 pub type ProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
@@ -52,6 +75,22 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, LlError>> + Send
 pub trait HttpTransport: Send + Sync {
     async fn fetch_text(&self, url: &Url) -> Result<String, LlError>;
     async fn download_stream(&self, url: &Url) -> Result<ByteStream, LlError>;
+
+    /// Streams an update asset starting at `start_byte` via HTTP `Range: bytes={start_byte}-`.
+    /// Default implementation falls back to full `download_stream` with `resumed_from = 0`.
+    async fn download_range_stream(
+        &self,
+        url: &Url,
+        start_byte: u64,
+    ) -> Result<RangeDownloadStream, LlError> {
+        let _ = start_byte;
+        let stream = self.download_stream(url).await?;
+        Ok(RangeDownloadStream {
+            stream,
+            resumed_from: 0,
+            status_partial: false,
+        })
+    }
 }
 
 /// Validates that a URL string parses cleanly and strictly uses the `https` scheme with a host.
@@ -170,8 +209,21 @@ impl HttpTransport for ReqwestHttpsTransport {
     }
 
     async fn download_stream(&self, url: &Url) -> Result<ByteStream, LlError> {
+        let resp = self.download_range_stream(url, 0).await?;
+        Ok(resp.stream)
+    }
+
+    async fn download_range_stream(
+        &self,
+        url: &Url,
+        start_byte: u64,
+    ) -> Result<RangeDownloadStream, LlError> {
         ensure_https_url(url.as_str())?;
-        let resp = self.client.get(url.clone()).send().await.map_err(|e| {
+        let mut req = self.client.get(url.clone());
+        if start_byte > 0 {
+            req = req.header(RANGE, format!("bytes={start_byte}-"));
+        }
+        let resp = req.send().await.map_err(|e| {
             let msg = e.to_string();
             if msg.contains("downgrade") || msg.contains("https") || e.is_redirect() {
                 LlError::with_detail(ErrorCode::UpdateVerifyFail, msg)
@@ -180,17 +232,28 @@ impl HttpTransport for ReqwestHttpsTransport {
             }
         })?;
         ensure_https_url(resp.url().as_str())?;
-        if !resp.status().is_success() {
+
+        let status = resp.status();
+        let (resumed_from, status_partial) = if status == StatusCode::PARTIAL_CONTENT && start_byte > 0 {
+            (start_byte, true)
+        } else if status.is_success() {
+            (0, false)
+        } else {
             return Err(LlError::with_detail(
                 ErrorCode::Internal,
-                format!("download HTTP {}", resp.status()),
+                format!("download HTTP {status}"),
             ));
-        }
+        };
+
         let stream = resp.bytes_stream().map(|res| {
             res.map(|b| b.to_vec())
                 .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("stream read: {e}")))
         });
-        Ok(Box::pin(stream))
+        Ok(RangeDownloadStream {
+            stream: Box::pin(stream),
+            resumed_from,
+            status_partial,
+        })
     }
 }
 
@@ -226,15 +289,27 @@ impl R2UpdaterConfig {
             snooze_until_ms: 0,
         }
     }
+
+    /// Creates a production updater config pointing at [`DEFAULT_R2_PUBLIC_BASE_URL`]
+    /// and verifying manifests with [`DEFAULT_UPDATE_PUBKEY`].
+    pub fn production_default(current_version: impl Into<String>, download_dir: PathBuf) -> Self {
+        Self::new(
+            Some(DEFAULT_R2_PUBLIC_BASE_URL.to_owned()),
+            current_version,
+            download_dir,
+        )
+    }
 }
 
 /// Cloudflare R2 in-app updater implementing [`UpdaterPort`].
 pub struct R2Updater {
     config: R2UpdaterConfig,
     transport: Arc<dyn HttpTransport>,
+    disk_probe: Arc<dyn DiskSpaceProbe>,
     policy: RwLock<UpdatePolicyState>,
     progress_cb: RwLock<Option<ProgressCallback>>,
     cancel_flag: Arc<AtomicBool>,
+    active_partial: RwLock<Option<(PathBuf, PathBuf)>>,
 }
 
 impl R2Updater {
@@ -244,6 +319,14 @@ impl R2Updater {
     }
 
     pub fn with_transport(config: R2UpdaterConfig, transport: Arc<dyn HttpTransport>) -> Self {
+        Self::with_transport_and_disk_probe(config, transport, Arc::new(SystemDiskSpaceProbe))
+    }
+
+    pub fn with_transport_and_disk_probe(
+        config: R2UpdaterConfig,
+        transport: Arc<dyn HttpTransport>,
+        disk_probe: Arc<dyn DiskSpaceProbe>,
+    ) -> Self {
         let policy = UpdatePolicyState {
             skipped_version: config.skipped_version.clone(),
             snooze_until_ms: config.snooze_until_ms,
@@ -251,9 +334,11 @@ impl R2Updater {
         Self {
             config,
             transport,
+            disk_probe,
             policy: RwLock::new(policy),
             progress_cb: RwLock::new(None),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            active_partial: RwLock::new(None),
         }
     }
 
@@ -400,7 +485,7 @@ impl R2Updater {
         Ok(Some(manifest))
     }
 
-    fn emit_progress(&self, downloaded: u64, total: u64) {
+    fn emit_progress(&self, downloaded: u64, total: u64, resumed_from: u64) {
         let pct = downloaded
             .saturating_mul(100)
             .checked_div(total)
@@ -412,52 +497,95 @@ impl R2Updater {
                     downloaded_bytes: downloaded,
                     total_bytes: total,
                     percent: pct,
+                    resumed_from_bytes: resumed_from,
                 });
             }
         }
     }
-}
 
-#[async_trait]
-impl UpdaterPort for R2Updater {
-    async fn check(&self, channel: UpdateChannel) -> Result<Option<UpdateManifest>, LlError> {
-        self.check_at(channel, Self::now_ms(), true).await
+    /// Channel-isolated download wrapper that enforces `manifest.channel == expected_channel`
+    /// before resuming or downloading.
+    pub async fn download_for_channel(
+        &self,
+        expected_channel: UpdateChannel,
+        manifest: &UpdateManifest,
+    ) -> Result<String, LlError> {
+        self.validate_manifest_and_asset(manifest, Some(expected_channel))?;
+        self.download_resumable(manifest).await
     }
 
-    async fn download(&self, manifest: &UpdateManifest) -> Result<String, LlError> {
+    /// Resumable installer download with disk-space preflight, HTTP `Range` support,
+    /// channel-isolated paths, and SHA-256 + exact-size verification.
+    pub async fn download_resumable(&self, manifest: &UpdateManifest) -> Result<String, LlError> {
         // Re-verify manifest signature and asset URL before touching disk or network.
         let asset = self.validate_manifest_and_asset(manifest, None)?;
         let asset_url = ensure_https_url(&asset.url)?;
 
         self.cancel_flag.store(false, Ordering::SeqCst);
 
-        fs::create_dir_all(&self.config.download_dir)
-            .await
-            .map_err(|e| {
-                LlError::with_detail(ErrorCode::Internal, format!("create download dir: {e}"))
-            })?;
-
-        let final_path = self.config.download_dir.join(&asset.file_name);
-        let part_path = self
-            .config
-            .download_dir
-            .join(format!("{}.part", asset.file_name));
-
-        // Clean any leftover partial file before starting fresh.
-        let _ = fs::remove_file(&part_path).await;
-
-        let mut stream = self.transport.download_stream(&asset_url).await?;
-        let mut file = fs::File::create(&part_path).await.map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("create temp file: {e}"))
+        let channel_dir = channel_download_dir(&self.config.download_dir, manifest.channel);
+        fs::create_dir_all(&channel_dir).await.map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("create download dir: {e}"))
         })?;
 
-        let mut hasher = Sha256::new();
-        let mut written: u64 = 0;
+        // Pre-download disk space preflight (`asset.size_bytes * 2 + 16 MiB`).
+        check_disk_space_preflight(self.disk_probe.as_ref(), &channel_dir, asset.size_bytes)?;
+
+        let (final_path, part_path, meta_path) =
+            resolve_download_paths(&self.config.download_dir, manifest.channel, &asset.file_name);
+
+        if let Ok(mut guard) = self.active_partial.write() {
+            *guard = Some((part_path.clone(), meta_path.clone()));
+        }
+
+        // Determine if an existing `.part` + `.part.meta.json` pair is eligible for resumption.
+        let expected_meta = PartMetadata::from_manifest_asset(manifest, asset);
+        let resume_offset = self
+            .inspect_resumable_part(&part_path, &meta_path, manifest, asset)
+            .await;
+
+        let range_resp = self
+            .transport
+            .download_range_stream(&asset_url, resume_offset)
+            .await?;
+
+        let (mut file, mut hasher, mut written, resumed_from) = if range_resp.status_partial
+            && resume_offset > 0
+            && range_resp.resumed_from == resume_offset
+        {
+            // Server honored `Range: bytes={resume_offset}-` with `206 Partial Content`.
+            // Pre-hash existing `.part` bytes into SHA-256 and open in append mode.
+            let pre_hasher = hash_existing_file(&part_path, resume_offset).await?;
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open(&part_path)
+                .await
+                .map_err(|e| {
+                    LlError::with_detail(ErrorCode::Internal, format!("open temp file for append: {e}"))
+                })?;
+            self.emit_progress(resume_offset, asset.size_bytes, resume_offset);
+            (f, pre_hasher, resume_offset, resume_offset)
+        } else {
+            // Fresh download OR server ignored Range (200 OK): cleanly truncate and restart from 0.
+            let _ = fs::remove_file(&part_path).await;
+            let _ = fs::remove_file(&meta_path).await;
+            let f = fs::File::create(&part_path).await.map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("create temp file: {e}"))
+            })?;
+            let meta_json = expected_meta.to_json_string()?;
+            fs::write(&meta_path, meta_json).await.map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("write part metadata: {e}"))
+            })?;
+            (f, Sha256::new(), 0_u64, 0_u64)
+        };
+
+        let mut stream = range_resp.stream;
 
         while let Some(chunk_res) = stream.next().await {
             if self.cancel_flag.load(Ordering::SeqCst) {
                 drop(file);
-                let _ = fs::remove_file(&part_path).await;
+                self.cleanup_partial_files(&part_path, &meta_path).await;
                 return Err(LlError::with_detail(
                     ErrorCode::InvalidState,
                     "download cancelled by user",
@@ -467,8 +595,13 @@ impl UpdaterPort for R2Updater {
             let chunk = match chunk_res {
                 Ok(c) => c,
                 Err(e) => {
+                    // On verification errors, purge partial files; on transient network errors,
+                    // flush & KEEP `.part` + `.part.meta.json` so the next attempt can resume.
+                    let _ = file.flush().await;
                     drop(file);
-                    let _ = fs::remove_file(&part_path).await;
+                    if e.code == ErrorCode::UpdateVerifyFail {
+                        self.cleanup_partial_files(&part_path, &meta_path).await;
+                    }
                     return Err(e);
                 }
             };
@@ -476,7 +609,7 @@ impl UpdaterPort for R2Updater {
             written = written.saturating_add(chunk.len() as u64);
             if written > asset.size_bytes {
                 drop(file);
-                let _ = fs::remove_file(&part_path).await;
+                self.cleanup_partial_files(&part_path, &meta_path).await;
                 return Err(LlError::with_detail(
                     ErrorCode::UpdateVerifyFail,
                     format!(
@@ -488,19 +621,19 @@ impl UpdaterPort for R2Updater {
 
             if let Err(e) = file.write_all(&chunk).await {
                 drop(file);
-                let _ = fs::remove_file(&part_path).await;
+                self.cleanup_partial_files(&part_path, &meta_path).await;
                 return Err(LlError::with_detail(
                     ErrorCode::Internal,
                     format!("write temp file: {e}"),
                 ));
             }
             hasher.update(&chunk);
-            self.emit_progress(written, asset.size_bytes);
+            self.emit_progress(written, asset.size_bytes, resumed_from);
         }
 
         if self.cancel_flag.load(Ordering::SeqCst) {
             drop(file);
-            let _ = fs::remove_file(&part_path).await;
+            self.cleanup_partial_files(&part_path, &meta_path).await;
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "download cancelled by user",
@@ -509,7 +642,7 @@ impl UpdaterPort for R2Updater {
 
         if let Err(e) = file.flush().await {
             drop(file);
-            let _ = fs::remove_file(&part_path).await;
+            self.cleanup_partial_files(&part_path, &meta_path).await;
             return Err(LlError::with_detail(
                 ErrorCode::Internal,
                 format!("flush temp file: {e}"),
@@ -517,7 +650,7 @@ impl UpdaterPort for R2Updater {
         }
         if let Err(e) = file.sync_all().await {
             drop(file);
-            let _ = fs::remove_file(&part_path).await;
+            self.cleanup_partial_files(&part_path, &meta_path).await;
             return Err(LlError::with_detail(
                 ErrorCode::Internal,
                 format!("sync temp file: {e}"),
@@ -526,7 +659,7 @@ impl UpdaterPort for R2Updater {
         drop(file);
 
         if written != asset.size_bytes {
-            let _ = fs::remove_file(&part_path).await;
+            self.cleanup_partial_files(&part_path, &meta_path).await;
             return Err(LlError::with_detail(
                 ErrorCode::UpdateVerifyFail,
                 format!(
@@ -543,7 +676,7 @@ impl UpdaterPort for R2Updater {
                 actual = %actual_sha256,
                 "update installer SHA-256 mismatch"
             );
-            let _ = fs::remove_file(&part_path).await;
+            self.cleanup_partial_files(&part_path, &meta_path).await;
             return Err(LlError::with_detail(
                 ErrorCode::UpdateVerifyFail,
                 "SHA-256 verification failed",
@@ -553,13 +686,111 @@ impl UpdaterPort for R2Updater {
         fs::rename(&part_path, &final_path).await.map_err(|e| {
             LlError::with_detail(ErrorCode::Internal, format!("rename installer: {e}"))
         })?;
+        let _ = fs::remove_file(&meta_path).await;
+        if let Ok(mut guard) = self.active_partial.write() {
+            *guard = None;
+        }
 
-        info!(path = %final_path.display(), version = %manifest.version, "verified update installer ready");
+        info!(
+            path = %final_path.display(),
+            version = %manifest.version,
+            channel = channel_segment(manifest.channel),
+            resumed_from,
+            "verified update installer ready"
+        );
         Ok(final_path.to_string_lossy().into_owned())
+    }
+
+    async fn inspect_resumable_part(
+        &self,
+        part_path: &Path,
+        meta_path: &Path,
+        manifest: &UpdateManifest,
+        asset: &UpdateAsset,
+    ) -> u64 {
+        let part_meta_fs = match fs::metadata(part_path).await {
+            Ok(m) => m,
+            Err(_) => {
+                let _ = fs::remove_file(meta_path).await;
+                return 0;
+            }
+        };
+        let existing_len = part_meta_fs.len();
+        if existing_len == 0 || existing_len >= asset.size_bytes {
+            let _ = fs::remove_file(part_path).await;
+            let _ = fs::remove_file(meta_path).await;
+            return 0;
+        }
+
+        let Ok(raw_meta) = fs::read_to_string(meta_path).await else {
+            let _ = fs::remove_file(part_path).await;
+            let _ = fs::remove_file(meta_path).await;
+            return 0;
+        };
+
+        match PartMetadata::from_json_str(&raw_meta) {
+            Some(meta) if meta.matches(manifest, asset) => existing_len,
+            _ => {
+                // Mismatched channel/version/sha256/sizeBytes -> purge cleanly so channels never cross-contaminate.
+                let _ = fs::remove_file(part_path).await;
+                let _ = fs::remove_file(meta_path).await;
+                0
+            }
+        }
+    }
+
+    async fn cleanup_partial_files(&self, part_path: &Path, meta_path: &Path) {
+        let _ = fs::remove_file(part_path).await;
+        let _ = fs::remove_file(meta_path).await;
+        if let Ok(mut guard) = self.active_partial.write() {
+            *guard = None;
+        }
+    }
+}
+
+async fn hash_existing_file(path: &Path, expected_len: u64) -> Result<Sha256, LlError> {
+    let mut file = fs::File::open(path).await.map_err(|e| {
+        LlError::with_detail(ErrorCode::Internal, format!("open existing part for hash: {e}"))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    let mut total_read = 0_u64;
+    loop {
+        let n = file.read(&mut buf).await.map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("read existing part for hash: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_read = total_read.saturating_add(n as u64);
+    }
+    if total_read != expected_len {
+        return Err(LlError::with_detail(
+            ErrorCode::InvalidState,
+            format!("partial file length changed during resume: expected={expected_len}, actual={total_read}"),
+        ));
+    }
+    Ok(hasher)
+}
+
+#[async_trait]
+impl UpdaterPort for R2Updater {
+    async fn check(&self, channel: UpdateChannel) -> Result<Option<UpdateManifest>, LlError> {
+        self.check_at(channel, Self::now_ms(), true).await
+    }
+
+    async fn download(&self, manifest: &UpdateManifest) -> Result<String, LlError> {
+        self.download_resumable(manifest).await
     }
 
     async fn cancel_download(&self) -> Result<(), LlError> {
         self.cancel_flag.store(true, Ordering::SeqCst);
+        let paths = self.active_partial.write().ok().and_then(|mut g| g.take());
+        if let Some((part_path, meta_path)) = paths {
+            let _ = fs::remove_file(&part_path).await;
+            let _ = fs::remove_file(&meta_path).await;
+        }
         Ok(())
     }
 
@@ -1100,5 +1331,415 @@ mod tests {
             assert_eq!(prog, "C:\\Temp\\LightLive-1.0.0-Windows-x64-setup.exe");
             assert!(args.is_empty());
         }
+    }
+
+    fn decode_base64_simple(input: &str) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut vals = Vec::new();
+        for b in input.bytes() {
+            if b.is_ascii_whitespace() || b == b'=' {
+                continue;
+            }
+            let pos = TABLE
+                .iter()
+                .position(|&c| c == b)
+                .expect("valid base64 char");
+            vals.push(pos as u8);
+        }
+        let mut out = Vec::new();
+        for chunk in vals.chunks(4) {
+            if chunk.len() >= 2 {
+                out.push((chunk[0] << 2) | (chunk[1] >> 4));
+            }
+            if chunk.len() >= 3 {
+                out.push((chunk[1] << 4) | (chunk[2] >> 2));
+            }
+            if chunk.len() == 4 {
+                out.push((chunk[2] << 6) | chunk[3]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn production_ed25519_pubkey_is_valid_and_matches_spki_pem() {
+        use ed25519_dalek::VerifyingKey;
+
+        let vk = VerifyingKey::from_bytes(&DEFAULT_UPDATE_PUBKEY)
+            .expect("DEFAULT_UPDATE_PUBKEY must be a valid Ed25519 verifying key");
+        assert_eq!(vk.to_bytes(), DEFAULT_UPDATE_PUBKEY);
+
+        let pem_body: String = DEFAULT_UPDATE_PUBKEY_PEM
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        let der = decode_base64_simple(&pem_body);
+        // Ed25519 SPKI DER is 12-byte ASN.1 header + 32-byte raw public key = 44 bytes.
+        assert_eq!(der.len(), 44);
+        assert_eq!(&der[12..], &DEFAULT_UPDATE_PUBKEY);
+
+        let prod_cfg = R2UpdaterConfig::production_default("3.0.0", temp_test_dir("prod-cfg"));
+        assert_eq!(
+            prod_cfg.base_url.as_deref(),
+            Some(DEFAULT_R2_PUBLIC_BASE_URL)
+        );
+        assert_eq!(prod_cfg.verifying_key, DEFAULT_UPDATE_PUBKEY);
+        assert!(ensure_https_url(DEFAULT_R2_PUBLIC_BASE_URL).is_ok());
+    }
+
+    struct RangeMockTransport {
+        payload: Vec<u8>,
+        chunk_size: usize,
+        fail_first_attempt_after_chunks: Mutex<Option<usize>>,
+        honor_range: bool,
+        seen_start_bytes: Mutex<Vec<u64>>,
+    }
+
+    impl RangeMockTransport {
+        fn new(
+            payload: Vec<u8>,
+            chunk_size: usize,
+            fail_first_attempt_after_chunks: Option<usize>,
+            honor_range: bool,
+        ) -> Self {
+            Self {
+                payload,
+                chunk_size,
+                fail_first_attempt_after_chunks: Mutex::new(fail_first_attempt_after_chunks),
+                honor_range,
+                seen_start_bytes: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for RangeMockTransport {
+        async fn fetch_text(&self, _url: &Url) -> Result<String, LlError> {
+            Err(LlError::with_detail(ErrorCode::Internal, "unused"))
+        }
+
+        async fn download_stream(&self, url: &Url) -> Result<ByteStream, LlError> {
+            Ok(self.download_range_stream(url, 0).await?.stream)
+        }
+
+        async fn download_range_stream(
+            &self,
+            url: &Url,
+            start_byte: u64,
+        ) -> Result<RangeDownloadStream, LlError> {
+            ensure_https_url(url.as_str())?;
+            self.seen_start_bytes.lock().unwrap().push(start_byte);
+
+            let (effective_start, status_partial) = if start_byte > 0 && self.honor_range {
+                (start_byte as usize, true)
+            } else {
+                (0usize, false)
+            };
+
+            let slice = &self.payload[effective_start..];
+            let fail_after = self.fail_first_attempt_after_chunks.lock().unwrap().take();
+
+            let mut items: Vec<Result<Vec<u8>, LlError>> = Vec::new();
+            for (idx, chunk) in slice.chunks(self.chunk_size).enumerate() {
+                if fail_after == Some(idx) {
+                    items.push(Err(LlError::with_detail(
+                        ErrorCode::Internal,
+                        "simulated transient TCP reset",
+                    )));
+                    break;
+                }
+                items.push(Ok(chunk.to_vec()));
+            }
+
+            Ok(RangeDownloadStream {
+                stream: Box::pin(futures_util::stream::iter(items)),
+                resumed_from: if status_partial { start_byte } else { 0 },
+                status_partial,
+            })
+        }
+    }
+
+    fn make_signed_manifest_for_channel(
+        sk: &SigningKey,
+        channel: UpdateChannel,
+        version: &str,
+        asset_url: &str,
+        payload: &[u8],
+    ) -> UpdateManifest {
+        let mut manifest = make_signed_manifest(sk, version, asset_url, payload, None);
+        manifest.channel = channel;
+        manifest.signature_ed25519 = None;
+        sign_update_manifest(&mut manifest, sk).expect("re-sign channel manifest");
+        manifest
+    }
+
+    #[tokio::test]
+    async fn download_resumable_recovers_after_transient_error_with_206() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let vk = sk.verifying_key().to_bytes();
+        let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let manifest = make_signed_manifest_for_channel(
+            &sk,
+            UpdateChannel::Stable,
+            "3.1.0",
+            "https://updates.example.com/stable/3.1.0/installer.pkg",
+            &payload,
+        );
+        let dir = temp_test_dir("resume-206");
+
+        let mut cfg = R2UpdaterConfig::new(
+            Some("https://updates.example.com".into()),
+            "3.0.0",
+            dir.clone(),
+        );
+        cfg.verifying_key = vk;
+
+        let transport = Arc::new(RangeMockTransport::new(
+            payload.clone(),
+            2_000,
+            Some(2), // fail after 2 chunks (4_000 bytes written)
+            true,
+        ));
+        let disk_probe = Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024));
+        let updater =
+            R2Updater::with_transport_and_disk_probe(cfg, transport.clone(), disk_probe);
+
+        // Attempt 1 fails with transient network error; `.part` + `.part.meta.json` MUST remain.
+        let err = updater.download_resumable(&manifest).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal);
+
+        let asset = &manifest.assets[current_platform_key()];
+        let (final_path, part_path, meta_path) =
+            resolve_download_paths(&dir, UpdateChannel::Stable, &asset.file_name);
+        assert!(part_path.exists());
+        assert!(meta_path.exists());
+        assert_eq!(std::fs::metadata(&part_path).unwrap().len(), 4_000);
+        assert!(!final_path.exists());
+
+        // Attempt 2 resumes from byte 4_000 via Range 206 and completes with valid SHA-256.
+        let resumed_events = Arc::new(Mutex::new(Vec::new()));
+        let resumed_clone = Arc::clone(&resumed_events);
+        updater.set_progress_callback(Some(Arc::new(move |p| {
+            resumed_clone.lock().unwrap().push(p);
+        })));
+
+        let saved_path = updater.download_resumable(&manifest).await.unwrap();
+        assert_eq!(PathBuf::from(&saved_path), final_path);
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        assert!(!part_path.exists());
+        assert!(!meta_path.exists());
+        assert_eq!(*transport.seen_start_bytes.lock().unwrap(), vec![0, 4_000]);
+
+        let events = resumed_events.lock().unwrap();
+        assert!(events.iter().all(|p| p.resumed_from_bytes == 4_000));
+        assert_eq!(events.last().unwrap().percent, 100);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_resumable_restarts_cleanly_when_server_returns_200() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let vk = sk.verifying_key().to_bytes();
+        let payload: Vec<u8> = (0..6_000u32).map(|i| ((i * 7) % 256) as u8).collect();
+        let manifest = make_signed_manifest_for_channel(
+            &sk,
+            UpdateChannel::Stable,
+            "3.2.0",
+            "https://updates.example.com/stable/3.2.0/installer.pkg",
+            &payload,
+        );
+        let dir = temp_test_dir("resume-200");
+
+        let mut cfg = R2UpdaterConfig::new(
+            Some("https://updates.example.com".into()),
+            "3.0.0",
+            dir.clone(),
+        );
+        cfg.verifying_key = vk;
+
+        let transport = Arc::new(RangeMockTransport::new(
+            payload.clone(),
+            2_000,
+            Some(1), // interrupt after 2_000 bytes
+            false,   // server ignores Range and responds 200 OK
+        ));
+        let disk_probe = Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024));
+        let updater =
+            R2Updater::with_transport_and_disk_probe(cfg, transport.clone(), disk_probe);
+
+        assert!(updater.download_resumable(&manifest).await.is_err());
+        let saved = updater.download_resumable(&manifest).await.unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), payload);
+        assert_eq!(*transport.seen_start_bytes.lock().unwrap(), vec![0, 2_000]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_resumable_rejects_low_disk_space_before_network_io() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let vk = sk.verifying_key().to_bytes();
+        let payload = vec![0x42u8; 4096];
+        let manifest = make_signed_manifest_for_channel(
+            &sk,
+            UpdateChannel::Stable,
+            "3.3.0",
+            "https://updates.example.com/stable/3.3.0/installer.pkg",
+            &payload,
+        );
+        let dir = temp_test_dir("low-disk");
+
+        let mut cfg = R2UpdaterConfig::new(
+            Some("https://updates.example.com".into()),
+            "3.0.0",
+            dir.clone(),
+        );
+        cfg.verifying_key = vk;
+
+        let transport = Arc::new(RangeMockTransport::new(payload, 1024, None, true));
+        // Only 1 MiB free (< 16 MiB headroom)
+        let low_disk = Arc::new(MockDiskSpaceProbe::new(1024 * 1024));
+        let updater =
+            R2Updater::with_transport_and_disk_probe(cfg, transport.clone(), low_disk);
+
+        let err = updater.download_resumable(&manifest).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(err
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("insufficient disk space"));
+        // Must reject before making any network request.
+        assert!(transport.seen_start_bytes.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_channel_isolation_and_stale_part_purge() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let vk = sk.verifying_key().to_bytes();
+        let stable_payload = b"stable-channel-installer-bytes".to_vec();
+        let beta_payload = b"beta-channel-installer-bytes-v2".to_vec();
+
+        let stable_manifest = make_signed_manifest_for_channel(
+            &sk,
+            UpdateChannel::Stable,
+            "3.4.0",
+            "https://updates.example.com/stable/3.4.0/installer.pkg",
+            &stable_payload,
+        );
+        let beta_manifest = make_signed_manifest_for_channel(
+            &sk,
+            UpdateChannel::Beta,
+            "3.4.0-beta.1",
+            "https://updates.example.com/beta/3.4.0-beta.1/installer.pkg",
+            &beta_payload,
+        );
+        let dir = temp_test_dir("channel-iso");
+
+        let mut cfg = R2UpdaterConfig::new(
+            Some("https://updates.example.com".into()),
+            "3.0.0",
+            dir.clone(),
+        );
+        cfg.verifying_key = vk;
+
+        // 1. Checking Stable channel with a Beta manifest MUST be rejected.
+        let beta_json = serde_json::to_string(&beta_manifest).unwrap();
+        let updater_check = R2Updater::with_transport_and_disk_probe(
+            cfg.clone(),
+            Arc::new(MockTransport::new(beta_json, vec![])),
+            Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024)),
+        );
+        let err = updater_check
+            .check_at(UpdateChannel::Stable, 1_000, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UpdateVerifyFail);
+
+        // 2. download_for_channel(Beta, &stable_manifest) MUST reject cross-channel manifest.
+        let transport_beta = Arc::new(RangeMockTransport::new(beta_payload.clone(), 8, None, true));
+        let updater_dl = R2Updater::with_transport_and_disk_probe(
+            cfg,
+            transport_beta.clone(),
+            Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024)),
+        );
+        let cross_err = updater_dl
+            .download_for_channel(UpdateChannel::Beta, &stable_manifest)
+            .await
+            .unwrap_err();
+        assert_eq!(cross_err.code, ErrorCode::UpdateVerifyFail);
+
+        // 3. Seed a mismatched `.part` + `.part.meta.json` tagged as `stable` inside `beta/` dir;
+        // downloading beta MUST purge it and start cleanly from byte 0!
+        let beta_asset = &beta_manifest.assets[current_platform_key()];
+        let (beta_final, beta_part, beta_meta) =
+            resolve_download_paths(&dir, UpdateChannel::Beta, &beta_asset.file_name);
+        std::fs::create_dir_all(beta_part.parent().unwrap()).unwrap();
+        std::fs::write(&beta_part, b"contaminated-stable-bytes").unwrap();
+        let wrong_meta = PartMetadata {
+            version: beta_manifest.version.clone(),
+            channel: UpdateChannel::Stable, // wrong channel!
+            sha256: beta_asset.sha256.clone(),
+            size_bytes: beta_asset.size_bytes,
+        };
+        std::fs::write(&beta_meta, wrong_meta.to_json_string().unwrap()).unwrap();
+
+        let saved_beta = updater_dl
+            .download_for_channel(UpdateChannel::Beta, &beta_manifest)
+            .await
+            .unwrap();
+        assert_eq!(PathBuf::from(&saved_beta), beta_final);
+        assert!(saved_beta.contains("beta"));
+        assert_eq!(std::fs::read(&beta_final).unwrap(), beta_payload);
+        // Must have requested byte 0, NOT resumed from contaminated partial bytes.
+        assert_eq!(*transport_beta.seen_start_bytes.lock().unwrap(), vec![0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_download_after_interruption_cleans_part_and_meta() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let vk = sk.verifying_key().to_bytes();
+        let payload = vec![0x7Au8; 6_000];
+        let manifest = make_signed_manifest_for_channel(
+            &sk,
+            UpdateChannel::Stable,
+            "3.5.0",
+            "https://updates.example.com/stable/3.5.0/installer.pkg",
+            &payload,
+        );
+        let dir = temp_test_dir("cancel-paused");
+
+        let mut cfg = R2UpdaterConfig::new(
+            Some("https://updates.example.com".into()),
+            "3.0.0",
+            dir.clone(),
+        );
+        cfg.verifying_key = vk;
+
+        let transport = Arc::new(RangeMockTransport::new(payload, 2_000, Some(1), true));
+        let updater = R2Updater::with_transport_and_disk_probe(
+            cfg,
+            transport,
+            Arc::new(MockDiskSpaceProbe::new(100 * 1024 * 1024)),
+        );
+
+        assert!(updater.download_resumable(&manifest).await.is_err());
+        let asset = &manifest.assets[current_platform_key()];
+        let (_, part_path, meta_path) =
+            resolve_download_paths(&dir, UpdateChannel::Stable, &asset.file_name);
+        assert!(part_path.exists());
+        assert!(meta_path.exists());
+
+        updater.cancel_download().await.unwrap();
+        assert!(!part_path.exists());
+        assert!(!meta_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1889,6 +1889,126 @@ pub async fn updater_install(
     Ok(())
 }
 
+// ============================================================================
+// 9. Wave 3 Extensions (4-Slot Gamepad, File Transfer, F8 Ping, Crash Reports)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GamepadSlotDto {
+    pub slot: u8,
+    pub peer_id: String,
+    pub control_epoch: u32,
+    pub last_seq: Option<u32>,
+    pub last_activity_ms: u64,
+}
+
+impl From<ll_input::GamepadSlotState> for GamepadSlotDto {
+    fn from(s: ll_input::GamepadSlotState) -> Self {
+        Self {
+            slot: s.slot,
+            peer_id: s.peer_id,
+            control_epoch: s.control_epoch,
+            last_seq: s.last_seq,
+            last_activity_ms: s.last_activity_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashSummaryDto {
+    pub id: String,
+    pub created_at_ms: u64,
+    pub app_version: String,
+    pub platform: String,
+    pub panic_location: String,
+    pub sanitized_message: String,
+    pub backtrace_frames: Vec<String>,
+}
+
+impl From<ll_updater::CrashSummaryRecord> for CrashSummaryDto {
+    fn from(r: ll_updater::CrashSummaryRecord) -> Self {
+        Self {
+            id: r.id,
+            created_at_ms: r.created_at_ms,
+            app_version: r.app_version,
+            platform: r.platform,
+            panic_location: r.panic_location,
+            sanitized_message: r.sanitized_message,
+            backtrace_frames: r.backtrace_frames,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn gamepad_get_slots(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<GamepadSlotDto>, LlError> {
+    let slots = runtime
+        .gamepad_slots
+        .lock()
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    Ok(slots.snapshot().into_iter().map(Into::into).collect())
+}
+
+#[tauri::command]
+pub fn gamepad_revoke_slot(
+    runtime: State<'_, Arc<AppRuntime>>,
+    slot: u8,
+) -> Result<Vec<GamepadSlotDto>, LlError> {
+    let mut slots = runtime
+        .gamepad_slots
+        .lock()
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    slots.release_slot(slot);
+    if let Ok(mut wd) = runtime.gamepad_watchdog.lock() {
+        let _ = wd.on_controller_disconnect(slot, AppRuntime::now_ms());
+    }
+    Ok(slots.snapshot().into_iter().map(Into::into).collect())
+}
+
+#[tauri::command]
+pub fn tools_set_file_transfer_enabled(
+    runtime: State<'_, Arc<AppRuntime>>,
+    peer_id: String,
+    enabled: bool,
+) -> Result<bool, LlError> {
+    let mut ft = runtime
+        .file_transfer
+        .lock()
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    let _ = ft.set_local_enabled(&peer_id, enabled);
+    Ok(ft.is_mutually_enabled(&peer_id))
+}
+
+#[tauri::command]
+pub fn tools_ping_disconnect(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
+    let mut pp = runtime
+        .ping_probe
+        .lock()
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    let _ = pp.disconnect();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn crash_list_reports(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<CrashSummaryDto>, LlError> {
+    Ok(runtime
+        .crash_store
+        .list_reports()?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+#[tauri::command]
+pub fn crash_clear_reports(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
+    runtime.crash_store.clear_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

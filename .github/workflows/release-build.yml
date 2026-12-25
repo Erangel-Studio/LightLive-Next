@@ -135,7 +135,7 @@ jobs:
         if: matrix.platform_key == 'windows-x64'
         shell: pwsh
         env:
-          LL_UPDATE_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          LL_UPDATE_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL }}
         run: |
           pnpm --filter desktop tauri build --target ${{ matrix.target }} --bundles nsis
           $outDir = "dist-artifacts/windows-x64"
@@ -154,7 +154,7 @@ jobs:
         if: matrix.platform_key == 'macos-aarch64'
         shell: bash
         env:
-          LL_UPDATE_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          LL_UPDATE_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL }}
         run: |
           pnpm --filter desktop tauri build --target ${{ matrix.target }} --bundles app
           OUT_DIR="dist-artifacts/macos-aarch64"
@@ -208,7 +208,7 @@ jobs:
         id: manifest
         env:
           UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.UPDATE_ED25519_PRIVATE_KEY }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL }}
           RELEASE_CHANNEL: ${{ inputs.channel || (contains(github.ref, '-') && 'beta' || 'stable') }}
         run: |
           if [ -z "${UPDATE_ED25519_PRIVATE_KEY}" ]; then
@@ -216,7 +216,7 @@ jobs:
             exit 1
           fi
           if [ -z "${R2_PUBLIC_BASE_URL}" ]; then
-            echo "::error::Missing repository variable R2_PUBLIC_BASE_URL"
+            echo "::error::Missing secret/variable R2_PUBLIC_BASE_URL"
             exit 1
           fi
 
@@ -326,44 +326,45 @@ jobs:
 
       - name: Upload installers first, then latest.json to Cloudflare R2
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_UPDATE_BUCKET: ${{ secrets.R2_UPDATE_BUCKET || vars.R2_UPDATE_BUCKET || 'lightlive-next-updates' }}
           CHANNEL: ${{ steps.manifest.outputs.channel }}
           VERSION: ${{ steps.manifest.outputs.version }}
         run: |
-          test -n "${R2_ENDPOINT}"
-          test -n "${R2_BUCKET}"
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID}" ] || [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
+            echo "::error::Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN secret"
+            exit 1
+          fi
+          test -n "${R2_UPDATE_BUCKET}"
           WIN_FILE="LightLive-${VERSION}-Windows-x64-setup.exe"
           MAC_PKG="LightLive-${VERSION}-macOS-arm64.pkg"
           MAC_ZIP="LightLive-${VERSION}-macOS-arm64.app.zip"
 
           # Upload binary installers before updating latest.json so clients never see a broken link.
-          aws s3 cp "release-artifacts/lightlive-windows-x64/${WIN_FILE}" \
-            "s3://${R2_BUCKET}/${CHANNEL}/${VERSION}/${WIN_FILE}" \
-            --endpoint-url "${R2_ENDPOINT}" \
+          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/${VERSION}/${WIN_FILE}" \
+            --file "release-artifacts/lightlive-windows-x64/${WIN_FILE}" \
+            --remote \
             --cache-control "public, max-age=31536000, immutable"
 
-          aws s3 cp "release-artifacts/lightlive-macos-aarch64/${MAC_PKG}" \
-            "s3://${R2_BUCKET}/${CHANNEL}/${VERSION}/${MAC_PKG}" \
-            --endpoint-url "${R2_ENDPOINT}" \
+          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/${VERSION}/${MAC_PKG}" \
+            --file "release-artifacts/lightlive-macos-aarch64/${MAC_PKG}" \
+            --remote \
             --cache-control "public, max-age=31536000, immutable"
 
-          aws s3 cp "release-artifacts/lightlive-macos-aarch64/${MAC_ZIP}" \
-            "s3://${R2_BUCKET}/${CHANNEL}/${VERSION}/${MAC_ZIP}" \
-            --endpoint-url "${R2_ENDPOINT}" \
+          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/${VERSION}/${MAC_ZIP}" \
+            --file "release-artifacts/lightlive-macos-aarch64/${MAC_ZIP}" \
+            --remote \
             --cache-control "public, max-age=31536000, immutable"
 
-          aws s3 cp "release-artifacts/publish/SHA256SUMS.txt" \
-            "s3://${R2_BUCKET}/${CHANNEL}/${VERSION}/SHA256SUMS.txt" \
-            --endpoint-url "${R2_ENDPOINT}" \
+          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/${VERSION}/SHA256SUMS.txt" \
+            --file "release-artifacts/publish/SHA256SUMS.txt" \
+            --remote \
             --content-type "text/plain; charset=utf-8"
 
           # Publish latest.json last with short cache TTL
-          aws s3 cp "release-artifacts/publish/latest.json" \
-            "s3://${R2_BUCKET}/${CHANNEL}/latest.json" \
-            --endpoint-url "${R2_ENDPOINT}" \
+          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/latest.json" \
+            --file "release-artifacts/publish/latest.json" \
+            --remote \
             --content-type "application/json; charset=utf-8" \
             --cache-control "public, max-age=60"
