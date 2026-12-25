@@ -64,6 +64,12 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace -- --nocapture
 
+      - name: Install Chrome and verify the actual native probe frame
+        run: |
+          pnpm --filter desktop exec playwright install chrome
+          pnpm --filter desktop test:decode
+          pnpm --filter desktop build
+
       - name: Check & Test Tauri desktop shell
         run: |
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
@@ -92,8 +98,11 @@ jobs:
 
       - name: Run Desktop frontend typecheck & tests
         run: |
-          pnpm --filter desktop --if-present typecheck
-          pnpm --filter desktop --if-present test
+          pnpm --filter desktop typecheck
+          pnpm --filter desktop test
+          pnpm --filter desktop build
+          pnpm --filter desktop exec playwright install chrome
+          pnpm --filter desktop test:e2e
 
   build-desktop:
     name: Build Desktop (${{ matrix.platform_key }})

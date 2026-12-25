@@ -1,4 +1,4 @@
-name: Cross-Platform CI
+name: Wave 0 Cross-Platform CI
 
 on:
   push:
