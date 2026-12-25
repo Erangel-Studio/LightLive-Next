@@ -1003,7 +1003,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 }
                 if let Ok(guard) = rt.native_speaker.lock() {
                     if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(peer_id, &scaled); }
-                }
+                };
             })));
             let weak = Arc::downgrade(self);
             engine.set_remote_share_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
@@ -1014,7 +1014,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 let scaled: Vec<i16> = samples.iter().map(|s| (f32::from(*s)*gain).clamp(-32768.0,32767.0) as i16).collect();
                 if let Ok(guard) = rt.native_speaker.lock() {
                     if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(&format!("screen:{peer_id}"),&scaled); }
-                }
+                };
             })));
 
         }
