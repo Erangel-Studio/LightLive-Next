@@ -400,6 +400,9 @@ pub struct AppRuntime {
     pub native_speaker: Arc<Mutex<Option<ll_audio::NativeSpeakerPlayback>>>,
     pub input: Arc<dyn InputInjectorPort>,
     pub power_monitor: Mutex<Option<ll_input::SessionPowerMonitor>>,
+    pub pending_local_grant: Mutex<Option<crate::remote_safety::LocalGrantConsent>>,
+    pub pill_ready: AtomicBool,
+
     pub updater: Arc<dyn UpdaterPort>,
     pub update_op: AsyncMutex<()>,
     pub ctrl_input_seq: AtomicU32,
@@ -578,6 +581,8 @@ impl AppRuntime {
             native_speaker: Arc::new(Mutex::new(None)),
             input: Arc::new(MockInputInjector::new(Self::current_platform())),
             power_monitor: Mutex::new(None),
+            pending_local_grant: Mutex::new(None),
+            pill_ready: AtomicBool::new(false),
             updater,
             update_op: AsyncMutex::new(()),
             ctrl_input_seq: AtomicU32::new(1),
@@ -747,6 +752,56 @@ impl AppRuntime {
         }
     }
 
+    pub fn can_host_control(&self) -> bool {
+        let registered = self.session.read().map(|s| s.guard.host_hotkey_registered).unwrap_or(false);
+        let monitor = self.power_monitor.lock().map(|m| m.is_some()).unwrap_or(false);
+        let screen = self.real_capture.as_ref().is_some_and(|c| c.has_screen_capture_permission());
+        #[cfg(target_os = "macos")]
+        let accessibility = ll_input::mac_inject::is_accessibility_trusted();
+        #[cfg(target_os = "windows")]
+        let accessibility = true;
+        #[cfg(not(any(target_os = "windows",target_os = "macos")))]
+        let accessibility = false;
+        self.real_media.is_some() && registered && monitor && screen && accessibility
+            && self.pill_ready.load(Ordering::Acquire)
+    }
+
+    pub fn hide_control_pill(&self) {
+        if let Ok(handle) = self.app_handle.read() {
+            if let Some(app) = handle.as_ref() { crate::remote_pill::hide_mini_pill(app); }
+        }
+        if let Ok(mut session) = self.session.write() {
+            session.guard.update_pill_rect(None);
+            session.local_control.mini_pill_visible = false;
+        }
+    }
+
+    pub fn clear_local_grant(&self) {
+        if let Ok(mut pending) = self.pending_local_grant.lock() { *pending = None; }
+        self.hide_control_pill();
+    }
+
+    pub async fn prepare_control_grant(&self, controller: PeerId, scope: ll_proto::ControlScopeMask, display_id:&str, expected_epoch: u32) -> Result<(),LlError> {
+        if scope != ll_proto::SCOPE_KM { return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation)); }
+        if !self.can_host_control() { return Err(LlError::new(ErrorCode::CtrlHotkeyConflict)); }
+        let source = self.capture.list_sources().await?.into_iter().find(|source| source.id==display_id && source.kind==ShareSourceKind::Display)
+            .ok_or_else(|| LlError::new(ErrorCode::CtrlWindowOnlyDeny))?;
+        let handle = self.app_handle.read().map_err(|_| LlError::new(ErrorCode::Internal))?.clone()
+            .ok_or_else(|| LlError::new(ErrorCode::Internal))?;
+        let rect = crate::remote_pill::show_mini_pill_on_display(&handle, source.bounds)
+            .map_err(|e| LlError::with_detail(ErrorCode::CtrlHotkeyConflict,e.to_string()))?
+            .ok_or_else(|| LlError::new(ErrorCode::CtrlHotkeyConflict))?;
+        {
+            let mut session = self.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            session.guard.update_pill_rect(Some(rect));
+            session.local_control.mini_pill_visible = true;
+        }
+        *self.pending_local_grant.lock().map_err(|_| LlError::new(ErrorCode::Internal))? = Some(crate::remote_safety::LocalGrantConsent {
+            controller_peer_id:controller, granted_scope:scope, locked_display:source.bounds, expected_epoch,
+        });
+        Ok(())
+    }
+
     pub fn emergency_remote_stop(&self) {
         let snapshot = self.ui_snapshot();
         let host = snapshot.coord.as_ref().is_some_and(|c| c.control.host_peer_id.is_some() && c.control.host_peer_id == snapshot.self_peer_id);
@@ -763,9 +818,7 @@ impl AppRuntime {
         let _ = self.send_signaling_checked("ctrl_revoke", json!({
             "controlEpoch": epoch, "reason":reason, "nextLevel":"L2"
         }));
-        if let Ok(handle) = self.app_handle.read() {
-            if let Some(app) = handle.as_ref() { crate::remote_pill::hide_mini_pill(app); }
-        }
+        self.clear_local_grant();
         self.emit_current_snapshot();
     }
 
@@ -801,10 +854,26 @@ impl AppRuntime {
         let weak = Arc::downgrade(self);
         tauri::async_runtime::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(50));
+            let mut last_ping = 0u64;
             loop {
                 tick.tick().await;
                 let Some(rt) = weak.upgrade() else { break; };
-                let epoch = rt.ui_snapshot().coord.map(|c| c.control.control_epoch).unwrap_or(0);
+                let now = Self::now_ms();
+                let snapshot = rt.ui_snapshot();
+                let epoch = snapshot.coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
+                if now.saturating_sub(last_ping) >= 300 {
+                    last_ping = now;
+                    if let Some(c) = snapshot.coord.as_ref().filter(|c| snapshot.phase == RoomPhase::Active
+                        && c.control.status == ll_proto::ControlCoordStatus::Active
+                        && c.control.controller_peer_id.is_some() && c.control.controller_peer_id == snapshot.self_peer_id) {
+                        if let Some(host) = &c.control.host_peer_id {
+                            let packet = CtrlRealtimePacket {flags:0,control_epoch:epoch,
+                                seq:rt.ctrl_input_seq.fetch_add(1,Ordering::Relaxed),
+                                payload:ll_proto::CtrlRealtimePayload::Ping{sent_ts_ms:now as u32}};
+                            let _ = rt.media.send_ctrl_realtime(host,&packet).await;
+                        }
+                    }
+                }
                 match crate::remote_safety::watchdog_tick(&rt.session, rt.input.as_ref(), Self::now_ms()) {
                     Ok(true) => rt.notify_remote_revoked(epoch, "heartbeat_timeout"),
                     Ok(false) => {},
@@ -815,6 +884,7 @@ impl AppRuntime {
     }
 
     pub async fn stop_local_share(&self) {
+        self.clear_local_grant();
         {
             let result = self.session.write().map(|mut sess| {
                 sess.local_share.hide_local_mirror = false;
@@ -1009,7 +1079,7 @@ impl AppRuntime {
                             }
                             continue;
                         }
-                        if rt.real_media.is_some() { continue; } // V2 native control not released
+                        if rt.real_media.is_some() && !rt.can_host_control() { rt.emergency_remote_stop(); continue; }
                         if let Err(err) = crate::remote_safety::handle_reliable_locked(
                             &rt.session, rt.input.as_ref(), &peer_id, &msg, Self::now_ms()) {
                             rt.emit_custom_event("ll://signaling_error",err);
@@ -1017,7 +1087,7 @@ impl AppRuntime {
                         }
                     }
                     InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
-                        if rt.real_media.is_some() { continue; } // V2 native control not released
+                        if rt.real_media.is_some() && !rt.can_host_control() { rt.emergency_remote_stop(); continue; }
                         match crate::remote_safety::handle_realtime_locked(&rt.session, rt.input.as_ref(), &peer_id, &packet, Self::now_ms()) {
                             Ok(Some(GuardAction::Pong {control_epoch, seq, sent_ts_ms})) => {
                                 let pong = CtrlRealtimePacket {flags:0, control_epoch, seq,

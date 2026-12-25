@@ -164,6 +164,9 @@ pub fn run() {
             }
             runtime.start_remote_watchdog();
             runtime.start_power_monitor();
+            let pill = remote_pill::ensure_mini_pill_window(app.handle(), &remote_pill::MiniPillSpec::default());
+            runtime.pill_ready.store(pill.is_ok(), std::sync::atomic::Ordering::Release);
+
             runtime.start_stats_emitter();
 
             if let Some(window) = app.get_webview_window("main") {
