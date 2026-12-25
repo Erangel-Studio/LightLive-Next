@@ -460,7 +460,14 @@ pub async fn room_join_live_impl(
     });
 
     let _ = runtime.audio.set_muted(true).await;
+    runtime.mic_muted.store(true, Ordering::Release);
+    runtime.start_live_audio_io();
     runtime.refresh_wake_lock();
+    eprintln!(
+        "[LightLive] Joined room live as {} (peers={})",
+        handle.self_peer_id,
+        handle.initial_snapshot.peers.len()
+    );
     runtime.record_event("info", "room.joined_live", None);
     Ok(snapshot)
 }
@@ -630,6 +637,7 @@ pub async fn audio_set_muted_impl(
         sess.set_muted(muted)?;
     }
     runtime.audio.set_muted(muted).await?;
+    runtime.mic_muted.store(muted, Ordering::Release);
     runtime.send_signaling("voice_state", json!({ "muted": muted }));
     runtime.refresh_wake_lock();
     Ok(runtime.ui_snapshot())
@@ -662,11 +670,13 @@ pub async fn audio_set_devices(
 ) -> Result<(), LlError> {
     if let Some(id) = input_id {
         let opt = if id.is_empty() { None } else { Some(id) };
-        runtime.audio.set_input_device(opt).await?;
+        runtime.audio.set_input_device(opt.clone()).await?;
+        runtime.restart_live_audio_input(opt.as_deref());
     }
     if let Some(id) = output_id {
         let opt = if id.is_empty() { None } else { Some(id) };
-        runtime.audio.set_output_device(opt).await?;
+        runtime.audio.set_output_device(opt.clone()).await?;
+        runtime.restart_live_audio_output(opt.as_deref());
         runtime.output_switched_count.fetch_add(1, Ordering::SeqCst);
     }
     if let Some(pid) = mac_app_pid {
@@ -1014,10 +1024,15 @@ pub async fn share_start_impl(
         .capture
         .start_capture(source_kind, &source_id, preset_id)
         .await?;
-    let width = src.bounds.width.max(1) as u32;
-    let height = src.bounds.height.max(1) as u32;
+    let raw_w = src.bounds.width.max(2) as u32;
+    let raw_h = src.bounds.height.max(2) as u32;
+    let (width, height) = ll_capture::fit_dimensions_to_preset(raw_w, raw_h, preset_id);
     if let Some(engine) = &runtime.real_media {
-        let _ = engine.start_screen_video(width, height, preset_id).await;
+        if let Err(err) = engine.start_screen_video(width, height, preset_id).await {
+            eprintln!("[LightLive] start_screen_video failed: {err}");
+        } else {
+            eprintln!("[LightLive] Screen share video started ({width}x{height} preset={preset_id:?})");
+        }
     }
     runtime.media.set_share_preset(preset_id).await?;
     if with_audio {
@@ -1138,8 +1153,12 @@ pub async fn share_switch_source_impl(
 
     let hide_mirror = source_kind == ShareSourceKind::Display
         && runtime.capture.is_self_window_on_display(&source_id);
-    let width = src.bounds.width.max(1) as u32;
-    let height = src.bounds.height.max(1) as u32;
+    let raw_w = src.bounds.width.max(2) as u32;
+    let raw_h = src.bounds.height.max(2) as u32;
+    let (width, height) = ll_capture::fit_dimensions_to_preset(raw_w, raw_h, preset);
+    if let Some(engine) = &runtime.real_media {
+        let _ = engine.start_screen_video(width, height, preset).await;
+    }
 
     if runtime.has_live_signaling() {
         runtime.send_signaling(
@@ -1375,8 +1394,9 @@ pub async fn share_swap_commit(
             .capture
             .start_capture(source_kind, &source_id, preset_id)
             .await?;
-        let width = src.bounds.width.max(1) as u32;
-        let height = src.bounds.height.max(1) as u32;
+        let raw_w = src.bounds.width.max(2) as u32;
+        let raw_h = src.bounds.height.max(2) as u32;
+        let (width, height) = ll_capture::fit_dimensions_to_preset(raw_w, raw_h, preset_id);
         if let Some(engine) = &runtime.real_media {
             let _ = engine.start_screen_video(width, height, preset_id).await;
         }

@@ -5,10 +5,11 @@
 //! Wave 1-Merge (`W1-M1`) swaps `MockAudioPipeline` / `MockVideoCapture` / `MockMediaEngine`
 //! for the real `ll-audio` / `ll-capture` / `ll-media` backends in [`AppRuntime::new_with_defaults`].
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use ll_proto::ports::{
@@ -22,7 +23,7 @@ use ll_proto::{
     VideoCapturePort,
 };
 use ll_audio::AudioPipeline;
-use ll_capture::CaptureManager;
+use ll_capture::{CaptureManager, NativeCaptureBackend, RawFrameFormat};
 use ll_input::{
     create_native_injector, execute_guard_action, GamepadSlotManager, GamepadWatchdog,
     MockInputInjector,
@@ -34,7 +35,7 @@ use ll_media::{
 use ll_room::{export_sanitized_json, GuardAction, RoomSession, SensitiveSecrets};
 use ll_updater::{CrashReportStore, R2Updater, R2UpdaterConfig, DEFAULT_R2_PUBLIC_BASE_URL};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use zeroize::Zeroizing;
@@ -42,6 +43,9 @@ use zeroize::Zeroizing;
 use crate::commands::EVENT_STATE_SNAPSHOT;
 use crate::protocols::generate_session_nonce;
 use crate::settings::load_settings;
+
+pub const EVENT_AUDIO_LEVELS: &str = "ll://audio_levels";
+pub const EVENT_MEDIA_STATS: &str = "ll://media_stats";
 
 pub type SharedOutboundSignalRx = Arc<AsyncMutex<mpsc::UnboundedReceiver<OutboundSignal>>>;
 pub type SharedInboundMediaRx = Arc<AsyncMutex<mpsc::UnboundedReceiver<InboundMediaEvent>>>;
@@ -374,6 +378,7 @@ pub struct AppRuntime {
     pub derived_room_id: RwLock<Option<String>>,
     pub audio: Arc<dyn AudioPipelinePort>,
     pub capture: Arc<dyn VideoCapturePort>,
+    pub real_capture: Option<Arc<CaptureManager<NativeCaptureBackend>>>,
     pub media: Arc<dyn MediaEnginePort>,
     pub real_media: Option<Arc<MediaEngine>>,
     pub outbound_signal_rx: Option<SharedOutboundSignalRx>,
@@ -381,6 +386,12 @@ pub struct AppRuntime {
     pub signaling_base_url: Option<String>,
     pub signaling: RwLock<Option<Arc<SignalingHandle>>>,
     pub app_handle: RwLock<Option<AppHandle>>,
+    pub mic_muted: Arc<AtomicBool>,
+    pub peer_speaking_until_ms: Arc<Mutex<BTreeMap<PeerId, u64>>>,
+    #[cfg(target_os = "windows")]
+    pub win_mic: Mutex<Option<ll_audio::win_io::WinMicCapture>>,
+    #[cfg(target_os = "windows")]
+    pub win_speaker: Arc<Mutex<Option<ll_audio::win_io::WinSpeakerPlayback>>>,
     pub input: Arc<dyn InputInjectorPort>,
     pub updater: Arc<dyn UpdaterPort>,
     pub ctrl_input_seq: AtomicU32,
@@ -435,10 +446,15 @@ impl AppRuntime {
         } else {
             Arc::new(MockAudioPipeline::default())
         };
-        let capture: Arc<dyn VideoCapturePort> = if enable_os_hooks {
-            Arc::new(CaptureManager::new_native())
+        let (capture, real_capture): (
+            Arc<dyn VideoCapturePort>,
+            Option<Arc<CaptureManager<NativeCaptureBackend>>>,
+        ) = if enable_os_hooks {
+            let mgr = Arc::new(CaptureManager::new_native());
+            let port: Arc<dyn VideoCapturePort> = mgr.clone();
+            (port, Some(mgr))
         } else {
-            Arc::new(MockVideoCapture::default())
+            (Arc::new(MockVideoCapture::default()), None)
         };
         let (media, real_media, outbound_signal_rx, inbound_media_rx) = if enable_os_hooks {
             let engine = Arc::new(MediaEngine::new(MediaEngineConfig::default()));
@@ -454,6 +470,19 @@ impl AppRuntime {
             let port: Arc<dyn MediaEnginePort> = Arc::new(MockMediaEngine::default());
             (port, None, None, None)
         };
+        if let (Some(cap_mgr), Some(engine)) = (&real_capture, &real_media) {
+            let engine_for_frames = Arc::clone(engine);
+            cap_mgr.set_frame_callback(Some(Arc::new(move |frame| {
+                if frame.format == RawFrameFormat::Bgra {
+                    let _ = engine_for_frames.push_bgra_video_frame(
+                        frame.width,
+                        frame.height,
+                        &frame.i420_or_bgra,
+                        frame.timestamp_us,
+                    );
+                }
+            })));
+        }
         let signaling_base_url = if enable_os_hooks {
             Some(
                 option_env!("LL_SIGNALING_BASE_URL")
@@ -482,6 +511,7 @@ impl AppRuntime {
             Some(r2),
             enable_os_hooks,
         );
+        rt.real_capture = real_capture;
         rt.real_media = real_media;
         rt.outbound_signal_rx = outbound_signal_rx;
         rt.inbound_media_rx = inbound_media_rx;
@@ -519,6 +549,7 @@ impl AppRuntime {
             derived_room_id: RwLock::new(None),
             audio,
             capture,
+            real_capture: None,
             media,
             real_media: None,
             outbound_signal_rx: None,
@@ -526,6 +557,12 @@ impl AppRuntime {
             signaling_base_url: None,
             signaling: RwLock::new(None),
             app_handle: RwLock::new(None),
+            mic_muted: Arc::new(AtomicBool::new(true)),
+            peer_speaking_until_ms: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(target_os = "windows")]
+            win_mic: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            win_speaker: Arc::new(Mutex::new(None)),
             input: Arc::new(MockInputInjector::new(Self::current_platform())),
             updater,
             ctrl_input_seq: AtomicU32::new(1),
@@ -790,9 +827,265 @@ impl AppRuntime {
                         }
                     }
                     InboundMediaEvent::PeerConnectionStateChanged { peer_id, state } => {
+                        eprintln!("[LightLive] WebRTC peer={peer_id} state={state}");
                         rt.record_event("info", &format!("rtc.{peer_id}.{state}"), None);
                     }
                     InboundMediaEvent::FileChunk { .. } | InboundMediaEvent::DataChannelOpen { .. } => {}
+                }
+            }
+        });
+    }
+
+#[cfg(target_os = "windows")]
+fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s) / 32768.0;
+            v * v
+        })
+        .sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+    /// Starts real OS microphone capture & speaker playback bound to `MediaEngine`'s Opus tracks.
+    pub fn start_live_audio_io(self: &Arc<Self>) {
+        #[cfg(target_os = "windows")]
+        {
+            let Some(engine) = self.real_media.clone() else {
+                return;
+            };
+            let (pref_in, pref_out) = self
+                .settings
+                .read()
+                .map(|s| {
+                    (
+                        s.audio.preferred_input_id.clone(),
+                        s.audio.preferred_output_id.clone(),
+                    )
+                })
+                .unwrap_or((None, None));
+
+            // 1. Open speaker playback and bind remote Opus audio callback -> speaker + peerSpeaking.
+            self.restart_live_audio_output(pref_out.as_deref());
+            let rt_for_remote = Arc::clone(self);
+            let speaker_ref = Arc::clone(&self.win_speaker);
+            let peer_speaking_ref = Arc::clone(&self.peer_speaking_until_ms);
+            engine.set_remote_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
+                let (gain, muted) = rt_for_remote
+                    .session
+                    .read()
+                    .ok()
+                    .map(|s| {
+                        let g = s
+                            .local_voice
+                            .peer_volumes
+                            .get(peer_id)
+                            .copied()
+                            .unwrap_or(1.0);
+                        let m = s
+                            .local_voice
+                            .peer_muted
+                            .get(peer_id)
+                            .copied()
+                            .unwrap_or(false);
+                        (g, m)
+                    })
+                    .unwrap_or((1.0, false));
+                if muted || gain <= 0.001 {
+                    return;
+                }
+                let scaled: Vec<i16> = if (gain - 1.0).abs() < 0.001 {
+                    samples.to_vec()
+                } else {
+                    samples
+                        .iter()
+                        .map(|&s| {
+                            let f = (f32::from(s) / 32768.0) * gain;
+                            (ll_audio::soft_clip(f) * 32767.0).round() as i16
+                        })
+                        .collect()
+                };
+                let rms = Self::compute_pcm_i16_rms(&scaled);
+                if rms >= 0.015 {
+                    if let Ok(mut map) = peer_speaking_ref.lock() {
+                        map.insert(peer_id.clone(), Self::now_ms().saturating_add(300));
+                    }
+                }
+                if let Ok(guard) = speaker_ref.lock() {
+                    if let Some(spk) = guard.as_ref() {
+                        spk.play_pcm(&scaled);
+                    }
+                }
+            })));
+
+            // 2. Open microphone capture and bridge 10ms PCM -> WebRTC Opus + 15 Hz ll://audio_levels.
+            self.restart_live_audio_input(pref_in.as_deref());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = self;
+        }
+    }
+
+    pub fn restart_live_audio_input(self: &Arc<Self>, device_id: Option<&str>) {
+        #[cfg(target_os = "windows")]
+        {
+            let Some(engine) = self.real_media.clone() else {
+                return;
+            };
+            if let Ok(mut guard) = self.win_mic.lock() {
+                *guard = None;
+            }
+            let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(8);
+            let engine_for_send = Arc::clone(&engine);
+            let muted_for_send = Arc::clone(&self.mic_muted);
+            tauri::async_runtime::spawn(async move {
+                while let Some(pcm) = mic_rx.recv().await {
+                    if muted_for_send.load(Ordering::Acquire) {
+                        let silence = [0i16; 480];
+                        let _ = engine_for_send.push_mic_audio_frame(&silence).await;
+                    } else {
+                        let _ = engine_for_send.push_mic_audio_frame(&pcm).await;
+                    }
+                }
+            });
+
+            let muted_for_cb = Arc::clone(&self.mic_muted);
+            let rt_for_levels = Arc::clone(self);
+            let last_emit_ms = Arc::new(AtomicU64::new(0));
+            match ll_audio::win_io::WinMicCapture::start(
+                device_id,
+                Arc::new(move |pcm| {
+                    let _ = mic_tx.try_send(pcm.to_vec());
+                    let now = Self::now_ms();
+                    let prev = last_emit_ms.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 66 {
+                        last_emit_ms.store(now, Ordering::Relaxed);
+                        let is_muted = muted_for_cb.load(Ordering::Acquire);
+                        let rms = if is_muted {
+                            0.0
+                        } else {
+                            Self::compute_pcm_i16_rms(pcm)
+                        };
+                        let self_speaking = !is_muted && rms >= 0.02;
+                        let peer_speaking: BTreeMap<String, bool> = rt_for_levels
+                            .peer_speaking_until_ms
+                            .lock()
+                            .ok()
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(k, &until)| (k.clone(), until >= now))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        rt_for_levels.emit_custom_event(
+                            EVENT_AUDIO_LEVELS,
+                            json!({
+                                "selfRms": rms,
+                                "selfSpeaking": self_speaking,
+                                "peerSpeaking": peer_speaking,
+                            }),
+                        );
+                    }
+                }),
+            ) {
+                Ok(cap) => {
+                    eprintln!("[LightLive] Windows mic capture started (device={device_id:?})");
+                    if let Ok(mut guard) = self.win_mic.lock() {
+                        *guard = Some(cap);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[LightLive] Windows mic capture failed: {err}");
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (self, device_id);
+        }
+    }
+
+    pub fn restart_live_audio_output(&self, device_id: Option<&str>) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(mut guard) = self.win_speaker.lock() {
+                *guard = None;
+            }
+            match ll_audio::win_io::WinSpeakerPlayback::start(device_id) {
+                Ok(spk) => {
+                    eprintln!("[LightLive] Windows speaker playback started (device={device_id:?})");
+                    if let Ok(mut guard) = self.win_speaker.lock() {
+                        *guard = Some(spk);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[LightLive] Windows speaker playback failed: {err}");
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = device_id;
+        }
+    }
+
+    pub fn stop_live_audio_io(&self) {
+        if let Some(engine) = &self.real_media {
+            engine.set_remote_audio_callback(None);
+        }
+        self.mic_muted.store(true, Ordering::Release);
+        if let Ok(mut map) = self.peer_speaking_until_ms.lock() {
+            map.clear();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(mut guard) = self.win_mic.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = self.win_speaker.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    /// Emits `ll://media_stats` at 1 Hz while in an active room.
+    pub fn start_stats_emitter(self: &Arc<Self>) {
+        if self.real_media.is_none() {
+            return;
+        }
+        let rt = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let in_room = rt
+                    .session
+                    .read()
+                    .map(|s| s.phase == RoomPhase::Active || s.phase == RoomPhase::Reconnecting)
+                    .unwrap_or(false);
+                if !in_room {
+                    continue;
+                }
+                if let Some(stats) = rt.media.collect_stats().await {
+                    rt.emit_custom_event(
+                        EVENT_MEDIA_STATS,
+                        json!({
+                            "connectionType": stats.connection_type,
+                            "rttMs": stats.rtt_ms,
+                            "lossPct": stats.loss_pct,
+                            "width": stats.width,
+                            "height": stats.height,
+                            "fps": stats.fps,
+                            "bitrateKbps": stats.bitrate_kbps,
+                            "qualityState": stats.quality_state,
+                        }),
+                    );
                 }
             }
         });
@@ -902,6 +1195,7 @@ impl AppRuntime {
     /// Full cleanup on room leave or window close: revokes remote control, stops capture & audio,
     /// disconnects media & signaling, wipes chat & keys, rotates nonce, and releases wake lock.
     pub async fn shutdown_all(&self) {
+        self.stop_live_audio_io();
         self.close_signaling();
         let _ = self.capture.stop_capture().await;
         let _ = self.audio.stop_share_audio().await;

@@ -81,16 +81,8 @@ impl Default for WinWasapiBackend {
 impl WinWasapiBackend {
     pub fn new() -> Self {
         let state = WinWasapiState {
-            inputs: vec![AudioDeviceInfo {
-                id: "wasapi-default-capture".to_owned(),
-                name: "Default Communication Microphone".to_owned(),
-                is_default: true,
-            }],
-            outputs: vec![AudioDeviceInfo {
-                id: "wasapi-default-render".to_owned(),
-                name: "Default Playback Device".to_owned(),
-                is_default: true,
-            }],
+            inputs: crate::win_io::enumerate_winmm_inputs(),
+            outputs: crate::win_io::enumerate_winmm_outputs(),
             mic_perm: MicPermState::Granted,
             active_input_id: None,
             active_output_id: None,

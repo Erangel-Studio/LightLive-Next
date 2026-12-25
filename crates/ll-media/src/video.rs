@@ -29,6 +29,7 @@ struct TapSubscriber {
     share_epoch: Arc<AtomicU32>,
     callback: Arc<RwLock<Option<EncodedVideoCallback>>>,
     last_config: Mutex<Option<StreamConfig>>,
+    last_keyframe: Mutex<Option<VideoFramePacket>>,
 }
 
 struct TapRegistry {
@@ -73,15 +74,6 @@ fn dispatch_tapped_frame(
         };
 
         for sub in reg.subscribers.values() {
-            let cb_opt = sub
-                .callback
-                .read()
-                .ok()
-                .and_then(|guard| guard.clone());
-            let Some(cb) = cb_opt else {
-                continue;
-            };
-
             let config_changed = match sub.last_config.lock() {
                 Ok(mut last) => {
                     if *last != Some(cfg) {
@@ -111,7 +103,23 @@ fn dispatch_tapped_frame(
                 timestamp_us,
                 payload: payload.to_vec(),
             };
-            out.push((cb, pkt));
+
+            if is_keyframe {
+                if let Ok(mut kf_slot) = sub.last_keyframe.lock() {
+                    let mut cached = pkt.clone();
+                    cached.flags |= VIDEO_FLAG_CONFIG_RESET;
+                    *kf_slot = Some(cached);
+                }
+            }
+
+            let cb_opt = sub
+                .callback
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(cb) = cb_opt {
+                out.push((cb, pkt));
+            }
         }
         out
     };
@@ -148,6 +156,7 @@ impl VideoTapHandle {
             share_epoch: Arc::new(AtomicU32::new(initial_share_epoch)),
             callback: Arc::new(RwLock::new(None)),
             last_config: Mutex::new(None),
+            last_keyframe: Mutex::new(None),
         });
 
         let mut reg = registry().lock().expect("tap registry mutex poisoned");
@@ -167,13 +176,32 @@ impl VideoTapHandle {
 
     pub fn set_callback(&self, cb: Option<EncodedVideoCallback>) {
         if let Ok(mut guard) = self.subscriber.callback.write() {
-            *guard = cb;
+            *guard = cb.clone();
         }
         self.reset_stream_config();
+        // Immediately replay the cached keyframe so a late-mounting WebCodecsCanvas renders
+        // without stalling until the next periodic IDR.
+        if let Some(callback) = cb {
+            let cached = self
+                .subscriber
+                .last_keyframe
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(mut pkt) = cached {
+                pkt.share_epoch = self.subscriber.share_epoch.load(Ordering::Acquire);
+                callback(pkt);
+            }
+        }
     }
 
     pub fn set_share_epoch(&self, epoch: ShareEpoch) {
-        self.subscriber.share_epoch.store(epoch, Ordering::Release);
+        let prev = self.subscriber.share_epoch.swap(epoch, Ordering::AcqRel);
+        if prev != epoch {
+            if let Ok(mut kf_slot) = self.subscriber.last_keyframe.lock() {
+                *kf_slot = None;
+            }
+        }
         self.reset_stream_config();
     }
 

@@ -1,11 +1,15 @@
 //! Top-level `MediaEngine` implementing `ll_proto::MediaEnginePort` backed by
 //! prebuilt `libwebrtc 0.5.2` (`PeerConnectionFactory::with_zero_playout_delay()`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use async_trait::async_trait;
+use libwebrtc::audio_frame::AudioFrame;
+use libwebrtc::audio_source::native::NativeAudioSource;
+use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::peer_connection_factory::{
     ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory,
     RtcConfiguration,
@@ -25,7 +29,7 @@ use crate::chat_dc::{encode_text_message, prepare_image_transfer, ChatDcSession}
 use crate::latency::{EncoderCapabilities, EncoderFallbackChain, LowLatencyConfig};
 use crate::peer::{
     now_unix_ms, IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession,
-    PeerSessionParams, RoomMediaAuth,
+    PeerSessionParams, RemoteAudioCallback, RoomMediaAuth,
 };
 use crate::video::{needs_turn_refresh, VideoTapHandle};
 
@@ -54,6 +58,8 @@ pub struct MediaEngine {
     // so `PassthroughTapVideoDecoder` is advertised in receiver capabilities.
     video_tap: VideoTapHandle,
     factory: PeerConnectionFactory,
+    audio_source: NativeAudioSource,
+    remote_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     runtime: Arc<RwLock<RuntimeState>>,
     peers: Arc<Mutex<HashMap<PeerId, PeerSession>>>,
     chat_session: Arc<StdMutex<ChatDcSession>>,
@@ -78,12 +84,24 @@ impl MediaEngine {
     pub fn new(config: MediaEngineConfig) -> Self {
         let video_tap = VideoTapHandle::register(0);
         let factory = PeerConnectionFactory::with_zero_playout_delay();
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions {
+                echo_cancellation: true,
+                noise_suppression: true,
+                auto_gain_control: true,
+            },
+            48_000,
+            1,
+            0,
+        );
         let (outbound_signal_tx, outbound_signal_rx) = mpsc::unbounded_channel();
         let (inbound_event_tx, inbound_event_rx) = mpsc::unbounded_channel();
 
         Self {
             video_tap,
             factory,
+            audio_source,
+            remote_audio_cb: Arc::new(RwLock::new(None)),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 ice_servers: config.ice_servers,
                 turn_expires_at_ms: config.turn_expires_at_ms,
@@ -338,6 +356,27 @@ impl MediaEngine {
         Ok(source)
     }
 
+    /// Registers or clears the callback receiving decoded 48 kHz mono PCM audio from remote peers.
+    pub fn set_remote_audio_callback(&self, cb: Option<RemoteAudioCallback>) {
+        if let Ok(mut guard) = self.remote_audio_cb.write() {
+            *guard = cb;
+        }
+    }
+
+    /// Feeds one 10 ms (480 samples at 48 kHz mono) microphone PCM frame into WebRTC Opus encoding.
+    pub async fn push_mic_audio_frame(&self, pcm_i16: &[i16]) -> bool {
+        if pcm_i16.len() != 480 {
+            return false;
+        }
+        let frame = AudioFrame {
+            data: Cow::Borrowed(pcm_i16),
+            sample_rate: 48_000,
+            num_channels: 1,
+            samples_per_channel: 480,
+        };
+        self.audio_source.capture_frame(&frame).await.is_ok()
+    }
+
     /// Injects a captured video frame into the active screen `NativeVideoSource`.
     pub fn push_video_frame<T: AsRef<dyn libwebrtc::video_frame::VideoBuffer>>(
         &self,
@@ -348,6 +387,48 @@ impl MediaEngine {
             Some(src) => src.capture_frame(frame),
             None => false,
         }
+    }
+
+    /// Converts a top-down 32-bit BGRA frame (Windows GDI / macOS CGImage) to I420 via `libyuv`
+    /// and pushes it into the active screen `NativeVideoSource`.
+    pub fn push_bgra_video_frame(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        timestamp_us: u64,
+    ) -> bool {
+        let w = (width & !1).max(2);
+        let h = (height & !1).max(2);
+        let expected_bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if bgra.len() < expected_bytes {
+            return false;
+        }
+        let mut i420 = libwebrtc::video_frame::I420Buffer::new(w, h);
+        let (stride_y, stride_u, stride_v) = i420.strides();
+        let (data_y, data_u, data_v) = i420.data_mut();
+        // Little-endian BGRA in memory matches libyuv's ARGB fourcc layout.
+        libwebrtc::native::yuv_helper::argb_to_i420(
+            bgra,
+            width * 4,
+            data_y,
+            stride_y,
+            data_u,
+            stride_u,
+            data_v,
+            stride_v,
+            w as i32,
+            h as i32,
+        );
+        let frame = VideoFrame {
+            rotation: libwebrtc::video_frame::VideoRotation::VideoRotation0,
+            timestamp_us: timestamp_us as i64,
+            buffer: &i420,
+            frame_metadata: None,
+        };
+        self.push_video_frame(&frame)
     }
 
     /// Stops screen video capture and detaches the video sender from connected peers.
@@ -486,6 +567,8 @@ impl MediaEnginePort for MediaEngine {
                 peer_id: peer_id.clone(),
                 polite,
                 media_epoch: next_epoch,
+                audio_source: self.audio_source.clone(),
+                remote_audio_cb: Arc::clone(&self.remote_audio_cb),
                 chat_session: Arc::clone(&self.chat_session),
                 bitrate_controller: Arc::clone(&self.bitrate_controller),
                 share_epoch: Arc::clone(&self.share_epoch),

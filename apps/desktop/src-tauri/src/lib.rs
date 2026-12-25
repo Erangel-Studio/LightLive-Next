@@ -144,6 +144,7 @@ pub fn run() {
             ));
             runtime.set_app_handle(app.handle().clone());
             runtime.start_inbound_media_pump();
+            runtime.start_stats_emitter();
 
             if let Some(window) = app.get_webview_window("main") {
                 restore_window_bounds(&window, &runtime);

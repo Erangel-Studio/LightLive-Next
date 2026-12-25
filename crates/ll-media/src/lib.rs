@@ -49,8 +49,8 @@ pub use latency::{
 pub use ll_proto::MediaEnginePort;
 pub use peer::{
     IceCandidatePayload, InboundMediaEvent, OutboundSignal, PeerSession, PeerSessionParams,
-    RoomMediaAuth, DC_ID_CHAT, DC_ID_CTRL_REALTIME, DC_ID_CTRL_RELIABLE, DC_ID_FILE,
-    DC_LABEL_CHAT, DC_LABEL_CTRL_REALTIME, DC_LABEL_CTRL_RELIABLE, DC_LABEL_FILE,
+    RemoteAudioCallback, RoomMediaAuth, DC_ID_CHAT, DC_ID_CTRL_REALTIME, DC_ID_CTRL_RELIABLE,
+    DC_ID_FILE, DC_LABEL_CHAT, DC_LABEL_CTRL_REALTIME, DC_LABEL_CTRL_RELIABLE, DC_LABEL_FILE,
 };
 pub use ping_probe::{
     IncomingPingRequest, PingProbeControl, PingProbePacket, PingProbeSession, PingProbeState,

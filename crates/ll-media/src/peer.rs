@@ -5,16 +5,19 @@
 //! - 1 Hz `MediaStatsSummary` extraction
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::StreamExt;
+use libwebrtc::audio_source::native::NativeAudioSource;
+use libwebrtc::audio_stream::native::NativeAudioStream;
 use libwebrtc::data_channel::{DataChannel, DataChannelInit, DataChannelState};
 use libwebrtc::ice_candidate::IceCandidate;
 use libwebrtc::media_stream_track::MediaStreamTrack;
 use libwebrtc::peer_connection::{
     AnswerOptions, BitrateSettings, OfferOptions, PeerConnection, PeerConnectionState,
-    SignalingState,
+    SignalingState, TrackEvent,
 };
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::peer_connection_factory::{PeerConnectionFactory, RtcConfiguration};
@@ -151,12 +154,17 @@ fn negotiated_dc_init(id: i32, ordered: bool, max_retransmits: Option<i32>) -> D
     }
 }
 
+/// Callback invoked with decoded remote 48 kHz mono `i16` PCM audio frames from a peer.
+pub type RemoteAudioCallback = Arc<dyn Fn(&PeerId, &[i16], u32, u32) + Send + Sync>;
+
 /// Parameters for creating a [`PeerSession`].
 pub struct PeerSessionParams {
     pub rtc_config: RtcConfiguration,
     pub peer_id: PeerId,
     pub polite: bool,
     pub media_epoch: MediaEpoch,
+    pub audio_source: NativeAudioSource,
+    pub remote_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     pub chat_session: Arc<Mutex<ChatDcSession>>,
     pub bitrate_controller: Arc<Mutex<MultiViewerBitrateController>>,
     pub share_epoch: Arc<AtomicU32>,
@@ -171,6 +179,7 @@ pub struct PeerSession {
     pub polite: bool,
     pub media_epoch: MediaEpoch,
     pc: PeerConnection,
+    closed: Arc<AtomicBool>,
     dc_chat: DataChannel,
     dc_ctrl_reliable: DataChannel,
     dc_ctrl_realtime: DataChannel,
@@ -193,6 +202,8 @@ impl PeerSession {
             peer_id,
             polite,
             media_epoch,
+            audio_source,
+            remote_audio_cb,
             chat_session,
             bitrate_controller,
             share_epoch,
@@ -203,6 +214,50 @@ impl PeerSession {
         let pc = factory.create_peer_connection(rtc_config).map_err(|e| {
             LlError::with_detail(ErrorCode::Internal, format!("create_peer_connection: {e}"))
         })?;
+        let closed = Arc::new(AtomicBool::new(false));
+
+        // Attach local Opus voice track upfront so initial SDP negotiates bidirectional audio.
+        let local_voice = factory.create_audio_track("voice", audio_source);
+        if let Err(err) = pc.add_track(MediaStreamTrack::Audio(local_voice), &["voice-stream"]) {
+            warn!(peer = %peer_id, error = %err, "add local voice track failed");
+        }
+
+        // Subscribe to inbound remote Opus audio tracks and pump decoded 48 kHz mono PCM.
+        let track_peer = peer_id.clone();
+        let track_cb = remote_audio_cb;
+        let track_closed = Arc::clone(&closed);
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        pc.on_track(Some(Box::new(move |ev: TrackEvent| {
+            if let MediaStreamTrack::Audio(remote_track) = ev.track {
+                let Some(handle) = rt_handle.clone() else {
+                    return;
+                };
+                let peer_for_task = track_peer.clone();
+                let cb_for_task = Arc::clone(&track_cb);
+                let closed_for_task = Arc::clone(&track_closed);
+                handle.spawn(async move {
+                    let mut stream = NativeAudioStream::new(remote_track, 48_000, 1);
+                    while !closed_for_task.load(Ordering::Acquire) {
+                        let Some(frame) = stream.next().await else {
+                            break;
+                        };
+                        if closed_for_task.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let cb_opt = cb_for_task.read().ok().and_then(|g| g.clone());
+                        if let Some(cb) = cb_opt {
+                            cb(
+                                &peer_for_task,
+                                frame.data.as_ref(),
+                                frame.sample_rate,
+                                frame.num_channels,
+                            );
+                        }
+                    }
+                    stream.close();
+                });
+            }
+        })));
 
         // Wire ICE candidates -> outbound signaling
         let ice_peer = peer_id.clone();
@@ -289,6 +344,7 @@ impl PeerSession {
             polite,
             media_epoch,
             pc,
+            closed,
             dc_chat,
             dc_ctrl_reliable,
             dc_ctrl_realtime,
@@ -1028,6 +1084,7 @@ impl PeerSession {
     }
 
     pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         self.dc_chat.close();
         self.dc_ctrl_reliable.close();
         self.dc_ctrl_realtime.close();

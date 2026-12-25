@@ -219,11 +219,20 @@ export function WebCodecsCanvas({
         fn();
       } else {
         unlisten = fn;
+        // Request an immediate keyframe on attach in case the initial IDR arrived before mount.
+        void ipcClient.videoRequestKeyframe(expectedEpochRef.current);
       }
     });
 
-    // 2,000 ms decoder stall detector for active control focus
+    // Periodic keyframe nudge while awaiting first IDR, plus 2,000 ms decoder stall detector
     const stallTimer = setInterval(() => {
+      if (decoderRef.awaitingKeyframe) {
+        const now = Date.now();
+        if (now - decoderRef.lastPliAtMs >= 1_200) {
+          decoderRef.lastPliAtMs = now;
+          void ipcClient.videoRequestKeyframe(expectedEpochRef.current);
+        }
+      }
       if (!isControlFocusedRef.current) {
         decoderRef.stallReported = false;
         return;

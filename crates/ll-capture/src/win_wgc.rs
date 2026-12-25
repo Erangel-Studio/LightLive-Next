@@ -22,12 +22,43 @@ const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
+const SRCCOPY: u32 = 0x00CC_0020;
+const CAPTUREBLT: u32 = 0x4000_0000;
+const HALFTONE: i32 = 4;
+const DIB_RGB_COLORS: u32 = 0;
+const BI_RGB: u32 = 0;
+const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
 type Bool = i32;
 type Hmonitor = *mut c_void;
 type Hdc = *mut c_void;
 type Hwnd = *mut c_void;
+type Hbitmap = *mut c_void;
+type Hgdiobj = *mut c_void;
 type Lparam = isize;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -66,6 +97,189 @@ extern "system" {
     fn GetWindowRect(h_wnd: Hwnd, lp_rect: *mut Rect) -> Bool;
     fn GetWindowTextLengthW(h_wnd: Hwnd) -> i32;
     fn GetWindowTextW(h_wnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn GetDC(h_wnd: Hwnd) -> Hdc;
+    fn ReleaseDC(h_wnd: Hwnd, h_dc: Hdc) -> i32;
+    fn PrintWindow(h_wnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> Bool;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+    fn DeleteDC(hdc: Hdc) -> Bool;
+    fn CreateCompatibleBitmap(hdc: Hdc, cx: i32, cy: i32) -> Hbitmap;
+    fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
+    fn DeleteObject(ho: Hgdiobj) -> Bool;
+    fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
+    fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, lppt: *mut c_void) -> Bool;
+    fn StretchBlt(
+        hdc_dest: Hdc,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: Hdc,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        rop: u32,
+    ) -> Bool;
+    fn GetDIBits(
+        hdc: Hdc,
+        hbm: Hbitmap,
+        start: u32,
+        c_lines: u32,
+        lpv_bits: *mut c_void,
+        lpbmi: *mut BitmapInfo,
+        usage: u32,
+    ) -> i32;
+}
+
+/// Captures a real Windows display or window region into a top-down 32-bit BGRA buffer
+/// scaled cleanly to `(dst_w, dst_h)` using Win32 GDI.
+fn capture_gdi_bgra(source: &CaptureSourceInfo, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
+    if dst_w < 2 || dst_h < 2 {
+        return None;
+    }
+
+    // Refresh live window bounds if capturing a window (it may have moved or resized).
+    let (src_x, src_y, src_w, src_h, window_hwnd) = match source.kind {
+        ShareSourceKind::Display => (
+            source.bounds.x,
+            source.bounds.y,
+            source.bounds.width.max(2),
+            source.bounds.height.max(2),
+            None,
+        ),
+        ShareSourceKind::Window => {
+            let hwnd = source
+                .id
+                .strip_prefix("window:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|raw| raw as Hwnd)?;
+            let mut rect = Rect::default();
+            if unsafe { GetWindowRect(hwnd, std::ptr::addr_of_mut!(rect)) } == 0 {
+                return None;
+            }
+            let b = rect_to_win_bounds(rect);
+            if b.width < 2 || b.height < 2 {
+                return None;
+            }
+            (b.x, b.y, b.width, b.height, Some(hwnd))
+        }
+    };
+
+    unsafe {
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return None;
+        }
+        let dst_dc = CreateCompatibleDC(screen_dc);
+        if dst_dc.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
+        let dst_bmp = CreateCompatibleBitmap(screen_dc, dst_w as i32, dst_h as i32);
+        if dst_bmp.is_null() {
+            DeleteDC(dst_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
+        let old_dst = SelectObject(dst_dc, dst_bmp);
+        SetStretchBltMode(dst_dc, HALFTONE);
+        SetBrushOrgEx(dst_dc, 0, 0, std::ptr::null_mut());
+
+        let mut blt_ok = false;
+        if let Some(hwnd) = window_hwnd {
+            // Try direct PrintWindow (captures occluded/DWM windows cleanly).
+            let win_dc = CreateCompatibleDC(screen_dc);
+            if !win_dc.is_null() {
+                let win_bmp = CreateCompatibleBitmap(screen_dc, src_w, src_h);
+                if !win_bmp.is_null() {
+                    let old_win = SelectObject(win_dc, win_bmp);
+                    if PrintWindow(hwnd, win_dc, PW_RENDERFULLCONTENT) != 0 {
+                        blt_ok = StretchBlt(
+                            dst_dc,
+                            0,
+                            0,
+                            dst_w as i32,
+                            dst_h as i32,
+                            win_dc,
+                            0,
+                            0,
+                            src_w,
+                            src_h,
+                            SRCCOPY,
+                        ) != 0;
+                    }
+                    SelectObject(win_dc, old_win);
+                    DeleteObject(win_bmp);
+                }
+                DeleteDC(win_dc);
+            }
+        }
+
+        if !blt_ok {
+            blt_ok = StretchBlt(
+                dst_dc,
+                0,
+                0,
+                dst_w as i32,
+                dst_h as i32,
+                screen_dc,
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                SRCCOPY | CAPTUREBLT,
+            ) != 0;
+        }
+
+        let mut out = if blt_ok {
+            let mut buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+            let mut bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: dst_w as i32,
+                    bi_height: -(dst_h as i32), // Negative height = top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    ..BitmapInfoHeader::default()
+                },
+                bmi_colors: [0],
+            };
+            let lines = GetDIBits(
+                dst_dc,
+                dst_bmp,
+                0,
+                dst_h,
+                buf.as_mut_ptr() as *mut c_void,
+                std::ptr::addr_of_mut!(bmi),
+                DIB_RGB_COLORS,
+            );
+            if lines > 0 {
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Ensure opaque alpha byte (0xFF) for downstream converters.
+        if let Some(ref mut pixels) = out {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+        }
+
+        SelectObject(dst_dc, old_dst);
+        DeleteObject(dst_bmp);
+        DeleteDC(dst_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+        out
+    }
 }
 
 fn rect_to_win_bounds(rect: Rect) -> DisplayBounds {
@@ -346,12 +560,14 @@ impl CaptureOsBackend for WinWgcBackend {
                 let src_w = u32::try_from(target_source.bounds.width.max(2)).unwrap_or(2);
                 let src_h = u32::try_from(target_source.bounds.height.max(2)).unwrap_or(2);
                 let (w, h) = fit_dimensions_to_preset(src_w, src_h, preset);
+                let bgra = capture_gdi_bgra(&target_source, w, h)
+                    .unwrap_or_else(|| vec![0u8; (w as usize) * (h as usize) * 4]);
                 on_frame(CapturedRawFrame {
                     width: w,
                     height: h,
                     timestamp_us,
                     format: RawFrameFormat::Bgra,
-                    i420_or_bgra: vec![0u8; (w as usize) * (h as usize) * 4],
+                    i420_or_bgra: bgra,
                 });
             }
         });
