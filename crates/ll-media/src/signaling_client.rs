@@ -34,9 +34,10 @@ pub const SIGNALING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Maximum wait for WebSocket handshake & initial `welcome` response.
 pub const SIGNALING_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ENTRY_APPROVAL_TIMEOUT: Duration = Duration::from_secs(65);
 
 /// Parameters required to join a room over the real WebSocket signaling server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SignalingConnectParams {
     pub base_url: String,
     pub room_id: String,
@@ -139,10 +140,7 @@ pub fn build_room_ws_url(base_url: &str, room_id: &str) -> Result<String, LlErro
 
 /// Parses `/v1/turn-credentials` JSON response into `libwebrtc::IceServer` entries and expiry.
 pub fn parse_turn_credentials_json(val: &Value) -> (Vec<IceServer>, u64) {
-    let expires_at_ms = val
-        .get("expiresAtMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let expires_at_ms = val.get("expiresAtMs").and_then(Value::as_u64).unwrap_or(0);
     let mut servers = Vec::new();
     if let Some(arr) = val.get("iceServers").and_then(Value::as_array) {
         for item in arr {
@@ -184,6 +182,8 @@ pub fn parse_turn_credentials_json(val: &Value) -> (Vec<IceServer>, u64) {
 pub async fn fetch_turn_credentials(
     base_url: &str,
     room_id: &str,
+    peer_id: &str,
+    resume_token: &str,
 ) -> Result<(Vec<IceServer>, u64), LlError> {
     let http_base = normalize_http_base_url(base_url)?;
     let url = format!("{http_base}/v1/turn-credentials");
@@ -194,10 +194,13 @@ pub async fn fetch_turn_credentials(
 
     let resp = client
         .post(&url)
-        .json(&json!({ "roomId": room_id }))
+        .bearer_auth(resume_token)
+        .json(&json!({ "roomId": room_id, "peerId": peer_id }))
         .send()
         .await
-        .map_err(|e| LlError::with_detail(ErrorCode::SignalingTimeout, format!("turn fetch: {e}")))?;
+        .map_err(|e| {
+            LlError::with_detail(ErrorCode::SignalingTimeout, format!("turn fetch: {e}"))
+        })?;
 
     if !resp.status().is_success() {
         return Err(LlError::with_detail(
@@ -206,9 +209,10 @@ pub async fn fetch_turn_credentials(
         ));
     }
 
-    let body: Value = resp.json().await.map_err(|e| {
-        LlError::with_detail(ErrorCode::Internal, format!("parse turn json: {e}"))
-    })?;
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("parse turn json: {e}")))?;
     Ok(parse_turn_credentials_json(&body))
 }
 
@@ -339,7 +343,10 @@ async fn reconcile_mesh_peers(
     connected_peers: &mut HashSet<PeerId>,
     snapshot: &RoomCoordSnapshot,
 ) {
-    media.set_share_epoch(snapshot.share.share_epoch);
+    media.set_share_owner(
+        snapshot.share.share_epoch,
+        snapshot.share.sharer_peer_id.as_ref(),
+    );
 
     let desired: HashSet<PeerId> = snapshot
         .peers
@@ -348,10 +355,7 @@ async fn reconcile_mesh_peers(
         .map(|p| p.peer_id.clone())
         .collect();
 
-    let departed: Vec<PeerId> = connected_peers
-        .difference(&desired)
-        .cloned()
-        .collect();
+    let departed: Vec<PeerId> = connected_peers.difference(&desired).cloned().collect();
     for peer_id in departed {
         let _ = media.disconnect_peer(&peer_id).await;
         connected_peers.remove(&peer_id);
@@ -380,17 +384,16 @@ pub async fn connect_and_drive_signaling(
     outbound_sig_rx: Arc<Mutex<mpsc::UnboundedReceiver<OutboundSignal>>>,
     event_tx: mpsc::UnboundedSender<SignalingEvent>,
 ) -> Result<SignalingHandle, LlError> {
-    // 1. Best-effort short-lived Cloudflare Calls TURN fetch (falls back to direct/STUN if offline)
-    match fetch_turn_credentials(&params.base_url, &params.room_id).await {
-        Ok((servers, expires_at_ms)) if !servers.is_empty() => {
-            media.update_turn_credentials(servers, expires_at_ms).await;
-        }
-        Ok(_) => {}
-        Err(err) => {
-            warn!(error = ?err, "TURN credential fetch failed; continuing with direct ICE");
-        }
-    }
+    connect_and_drive_signaling_with_resume(params, media, outbound_sig_rx, event_tx, None).await
+}
 
+pub async fn connect_and_drive_signaling_with_resume(
+    params: SignalingConnectParams,
+    media: Arc<MediaEngine>,
+    outbound_sig_rx: Arc<Mutex<mpsc::UnboundedReceiver<OutboundSignal>>>,
+    event_tx: mpsc::UnboundedSender<SignalingEvent>,
+    resume: Option<(&str, &str)>,
+) -> Result<SignalingHandle, LlError> {
     // 2. Connect WebSocket to `/v1/rooms/{room_id}/ws`
     let ws_url = build_room_ws_url(&params.base_url, &params.room_id)?;
     let (mut ws, _) = tokio::time::timeout(
@@ -412,8 +415,16 @@ pub async fn connect_and_drive_signaling(
         "platform": params.platform,
         "capabilities": params.capabilities,
     });
-    if let Some(code) = params.invite_code.as_deref().filter(|c| !c.trim().is_empty()) {
+    if let Some(code) = params
+        .invite_code
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+    {
         hello_payload["inviteCode"] = json!(code.trim());
+    }
+    if let Some((peer_id, token)) = resume {
+        hello_payload["resumePeerId"] = json!(peer_id);
+        hello_payload["resumeToken"] = json!(token);
     }
     let hello_env = WsEnvelope {
         v: 1,
@@ -422,16 +433,22 @@ pub async fn connect_and_drive_signaling(
         state_epoch: None,
         payload: hello_payload,
     };
-    let hello_txt = serde_json::to_string(&hello_env).map_err(|e| {
-        LlError::with_detail(ErrorCode::Internal, format!("serialize hello: {e}"))
-    })?;
-    ws.send(Message::Text(hello_txt.into())).await.map_err(|e| {
-        LlError::with_detail(ErrorCode::SignalingTimeout, format!("send hello: {e}"))
-    })?;
+    let hello_txt = serde_json::to_string(&hello_env)
+        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("serialize hello: {e}")))?;
+    ws.send(Message::Text(hello_txt.into()))
+        .await
+        .map_err(|e| {
+            LlError::with_detail(ErrorCode::SignalingTimeout, format!("send hello: {e}"))
+        })?;
 
     // 4. Wait for authoritative `welcome` (or server `error` such as `LL_E_ROOM_FULL`)
-    let welcome_env = tokio::time::timeout(SIGNALING_CONNECT_TIMEOUT, async {
-        while let Some(frame) = ws.next().await {
+    let welcome_env = async {
+        let mut deadline = tokio::time::Instant::now() + SIGNALING_CONNECT_TIMEOUT;
+        let mut waiting = false;
+        while let Some(frame) = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .map_err(|_| LlError::with_detail(ErrorCode::SignalingTimeout, "welcome timeout"))?
+        {
             let msg = frame.map_err(|e| {
                 LlError::with_detail(ErrorCode::SignalingTimeout, format!("ws read: {e}"))
             })?;
@@ -450,14 +467,21 @@ pub async fn connect_and_drive_signaling(
                         "welcome" => return Ok(env),
                         "error" => return Err(parse_server_error(&env.payload)),
                         "entry_waiting" => {
+                            if !waiting {
+                                deadline = tokio::time::Instant::now() + ENTRY_APPROVAL_TIMEOUT;
+                                waiting = true;
+                            }
                             let _ = event_tx.send(SignalingEvent::EntryWaiting(env.payload));
                         }
                         "entry_rejected" => {
+                            let reason = env
+                                .payload
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("entry rejected")
+                                .to_owned();
                             let _ = event_tx.send(SignalingEvent::EntryRejected(env.payload));
-                            return Err(LlError::with_detail(
-                                ErrorCode::InvalidState,
-                                "entry rejected",
-                            ));
+                            return Err(LlError::with_detail(ErrorCode::InvalidState, reason));
                         }
                         _ => {}
                     }
@@ -478,9 +502,8 @@ pub async fn connect_and_drive_signaling(
             ErrorCode::SignalingTimeout,
             "signaling stream ended before welcome",
         ))
-    })
-    .await
-    .map_err(|_| LlError::with_detail(ErrorCode::SignalingTimeout, "welcome timeout"))??;
+    }
+    .await?;
 
     let self_peer_id = welcome_env
         .payload
@@ -492,8 +515,35 @@ pub async fn connect_and_drive_signaling(
         .payload
         .get("resumeToken")
         .and_then(Value::as_str)
-        .unwrap_or("")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            LlError::with_detail(ErrorCode::InvalidState, "welcome missing resumeToken")
+        })?
         .to_owned();
+    // Hold the receiver ownership across setup and pump, serializing teardown of the old
+    // connection with new room media configuration.
+    let mut sig_rx = Arc::clone(&outbound_sig_rx).lock_owned().await;
+    // TURN credentials are authorized only after authoritative welcome. Discard old room
+    // credentials on failure so a previous session is never silently reused.
+    match fetch_turn_credentials(
+        &params.base_url,
+        &params.room_id,
+        &self_peer_id,
+        &resume_token,
+    )
+    .await
+    {
+        Ok((servers, expires)) if !servers.is_empty() => {
+            media.update_turn_credentials(servers, expires).await
+        }
+        _ => {
+            media.update_turn_credentials(Vec::new(), 0).await;
+            let _ = event_tx.send(SignalingEvent::ServerError(LlError::with_detail(
+                ErrorCode::SignalingTimeout,
+                "TURN unavailable; attempting direct ICE",
+            )));
+        }
+    }
     let initial_snapshot: RoomCoordSnapshot = serde_json::from_value(
         welcome_env
             .payload
@@ -501,7 +551,9 @@ pub async fn connect_and_drive_signaling(
             .cloned()
             .unwrap_or(Value::Null),
     )
-    .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("parse welcome snapshot: {e}")))?;
+    .map_err(|e| {
+        LlError::with_detail(ErrorCode::Internal, format!("parse welcome snapshot: {e}"))
+    })?;
 
     // 5. Configure room media auth and clear any stale outbound signals from a prior session
     media.set_room_auth(Some(RoomMediaAuth {
@@ -509,23 +561,28 @@ pub async fn connect_and_drive_signaling(
         self_peer_id: self_peer_id.clone(),
         room_auth_key: params.room_auth_key,
     }));
-    {
-        let mut sig_rx = outbound_sig_rx.lock().await;
-        while sig_rx.try_recv().is_ok() {}
-    }
+    while sig_rx.try_recv().is_ok() {}
 
     // 6. Connect WebRTC peers already in the room
     let mut connected_peers = HashSet::new();
-    reconcile_mesh_peers(&media, &self_peer_id, &mut connected_peers, &initial_snapshot).await;
+    reconcile_mesh_peers(
+        &media,
+        &self_peer_id,
+        &mut connected_peers,
+        &initial_snapshot,
+    )
+    .await;
 
     // 7. Spawn background WebSocket + MediaEngine signal pump
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
     let driver_self_id = self_peer_id.clone();
+    let driver_token = resume_token.clone();
+    let driver_base = params.base_url.clone();
+    let driver_room = params.room_id.clone();
     let driver_media = Arc::clone(&media);
     tokio::spawn(async move {
-        let mut sig_rx = outbound_sig_rx.lock().await;
         let mut heartbeat = tokio::time::interval(SIGNALING_HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Skip immediate tick at t=0
@@ -535,7 +592,7 @@ pub async fn connect_and_drive_signaling(
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        let _ = ws.close(None).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
                         break;
                     }
                 }
@@ -563,6 +620,14 @@ pub async fn connect_and_drive_signaling(
                     }
                 }
                 _ = heartbeat.tick() => {
+                    if driver_media.needs_turn_refresh(crate::peer::now_unix_ms()) {
+                        match fetch_turn_credentials(&driver_base, &driver_room, &driver_self_id, &driver_token).await {
+                            Ok((servers, expires)) if !servers.is_empty() => driver_media.update_turn_credentials(servers, expires).await,
+                            _ => {
+                                let _ = event_tx.send(SignalingEvent::ServerError(LlError::with_detail(ErrorCode::SignalingTimeout, "TURN credential refresh failed")));
+                            }
+                        }
+                    }
                     if let Err(err) = ws.send(Message::Text("ping".into())).await {
                         let _ = event_tx.send(SignalingEvent::Disconnected {
                             reason: format!("ws heartbeat failed: {err}"),
@@ -662,6 +727,14 @@ pub async fn connect_and_drive_signaling(
                 }
             }
         }
+        // Stop transport and drop stale peer sessions before another driver can acquire
+        // the outbound receiver. Never leave old screen senders alive across disconnect.
+        driver_media.set_share_owner(0, None);
+        for peer_id in connected_peers {
+            let _ = driver_media.disconnect_peer(&peer_id).await;
+        }
+        let _ = driver_media.stop_screen_video().await;
+        driver_media.set_room_auth(None);
     });
 
     Ok(SignalingHandle {

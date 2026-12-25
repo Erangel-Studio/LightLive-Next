@@ -7,11 +7,12 @@ pub mod ffi {
 
         /// Enable passthrough compressed-frame tap on VideoDecoderFactory.
         /// Callback args: (codec: 1=H264|2=HEVC, is_keyframe, width, height, timestamp_us, payload).
-        fn set_encoded_video_tap(
-            enabled: bool,
-            cb: fn(u8, bool, u16, u16, u64, &[u8]),
-        );
+        fn set_encoded_video_tap(enabled: bool, cb: fn(u8, bool, u16, u16, u64, &[u8]));
 
+        fn set_bound_encoded_video_tap(cb: fn(u64, u8, bool, u16, u16, u64, &[u8]));
+        fn set_next_decoder_tap_source(source: u64);
+        fn request_decoder_keyframe(source: u64);
+        fn forget_decoder_source(source: u64);
         fn clear_encoded_video_tap();
         fn is_encoded_video_tap_enabled() -> bool;
     }
