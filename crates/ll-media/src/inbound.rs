@@ -56,6 +56,9 @@ impl InboundStamp {
     pub fn host_generation(&self) -> u64 {
         self.host
     }
+    pub fn transport_generation(&self) -> u64 {
+        self.transport
+    }
     pub fn peer_id(&self) -> &str {
         &self.peer_id
     }

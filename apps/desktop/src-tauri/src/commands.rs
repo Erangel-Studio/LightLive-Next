@@ -471,7 +471,7 @@ async fn join_room_locked(
                     biased;
                     _ = generation.changed() => break,
                     _ = rt_bg.room_reset.notified() => {
-                        if rt_bg.room_reset_generation.load(Ordering::Acquire) != expected_generation { continue; }
+                        if !rt_bg.room_reset_matches(expected_generation) { continue; }
                         SignalingEvent::Disconnected { reason: "local reset".into() }
                     },
                     ev = sig_event_rx.recv() => ev.unwrap_or(SignalingEvent::Disconnected { reason: "driver ended".into() }),

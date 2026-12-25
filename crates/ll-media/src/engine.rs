@@ -180,6 +180,9 @@ impl MediaEngine {
     pub fn set_inbound_host_generation(&self, generation: u64) {
         self.inbound_queue.set_host_generation(generation);
     }
+    pub fn inbound_transport_generation(&self) -> u64 {
+        self.inbound_queue.generation().1
+    }
 
     pub fn set_room_auth(&self, auth: Option<RoomMediaAuth>) {
         if let Ok(mut rt) = self.runtime.write() {

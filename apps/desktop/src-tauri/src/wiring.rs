@@ -480,6 +480,7 @@ pub struct AppRuntime {
     pub room_generation: tokio::sync::watch::Sender<u64>,
     pub room_reset: tokio::sync::Notify,
     pub room_reset_generation: AtomicU64,
+    room_reset_transport: AtomicU64,
     pub video_channel_op: Mutex<()>,
     pub video_channel_generation: AtomicU32,
     pub video_channel_sent: AtomicU64,
@@ -695,6 +696,7 @@ impl AppRuntime {
             room_generation: tokio::sync::watch::channel(0).0,
             room_reset: tokio::sync::Notify::new(),
             room_reset_generation: AtomicU64::new(0),
+            room_reset_transport: AtomicU64::new(0),
             video_channel_op: Mutex::new(()),
             video_channel_generation: AtomicU32::new(0),
             video_channel_sent: AtomicU64::new(0),
@@ -916,11 +918,32 @@ impl AppRuntime {
     /// Reconnect only the room whose current transport failed. A stale Notify
     /// permit from a departed room must not reset a newly joined room.
     pub fn request_room_reset(&self, generation: u64) -> bool {
-        self.with_current_room_sync(generation, || {
-            if self.ui_snapshot().phase != RoomPhase::Active { return false; }
-            self.room_reset_generation.store(generation, Ordering::Release);
+        self.request_room_reset_impl(generation, 0, false, || true)
+    }
+
+    fn request_room_reset_impl(&self, generation:u64, transport:u64, allow_pending:bool, still_current:impl FnOnce()->bool) -> bool {
+        self.with_current_room_sync(generation,|| {
+            let phase=self.ui_snapshot().phase;
+            if !still_current() || !(phase==RoomPhase::Active || (allow_pending && matches!(phase,RoomPhase::Connecting|RoomPhase::Reconnecting))) {return false;}
+            self.room_reset_generation.store(generation,Ordering::Release);
+            self.room_reset_transport.store(transport,Ordering::Release);
+            // Notify retains a permit even if the signaling driver has not been installed.
             self.room_reset.notify_one();
             true
+        }).unwrap_or(false)
+    }
+
+    fn request_overload_reset(&self,stamp:&ll_media::inbound::InboundStamp) -> bool {
+        self.request_room_reset_impl(stamp.host_generation(),stamp.transport_generation(),true,||stamp.is_current())
+    }
+
+    /// Driver consumes only a reset for its exact room and (for ingress overloads)
+    /// its current transport. A normal/manual reset is not transport-specific.
+    pub fn room_reset_matches(&self,generation:u64)->bool {
+        self.with_current_room_sync(generation,|| {
+            if self.room_reset_generation.load(Ordering::Acquire)!=generation{return false;}
+            let transport=self.room_reset_transport.load(Ordering::Acquire);
+            transport==0 || self.real_media.as_ref().is_some_and(|media|media.inbound_transport_generation()==transport)
         }).unwrap_or(false)
     }
 
@@ -1527,16 +1550,21 @@ impl AppRuntime {
                 let mut pong=None;
                 let mut reset=false;
                 let _=rt.with_current_room_sync(generation,|| {
+                    // Faults originate from an authenticated native peer instance, possibly
+                    // before its welcome/StateSync is applied. Never lose that one-shot fault
+                    // because the desktop snapshot has not exposed the peer yet.
+                    if let InboundMediaEvent::QueueOverload{peer_id}= &event {
+                        if !stamp.is_current() || rt.ui_snapshot().phase==RoomPhase::Lobby {return;}
+                        rt.emergency_remote_stop();
+                        crate::v3::departed(&rt,peer_id);
+                        rt.record_event("warn","rtc.inbound_overload",None);
+                        rt.emit_custom_event("ll://signaling_error",LlError::with_detail(ErrorCode::SignalingTimeout,"Inbound media queue overloaded; reconnecting safely. Unacknowledged messages can be retried."));
+                        reset=true;
+                        return;
+                    }
                     let valid=rt.session.read().is_ok_and(|s|Self::current_inbound_member(&s,&stamp));
                     if !valid{return;}
                     match event {
-                        InboundMediaEvent::QueueOverload{peer_id}=>{
-                            rt.emergency_remote_stop();
-                            crate::v3::departed(&rt,&peer_id);
-                            rt.record_event("warn","rtc.inbound_overload",None);
-                            rt.emit_custom_event("ll://signaling_error",LlError::with_detail(ErrorCode::SignalingTimeout,"Inbound media queue overloaded; reconnecting safely. Unacknowledged messages can be retried."));
-                            reset=true;
-                        }
                         InboundMediaEvent::CtrlReliable{peer_id,msg}=>{
                             // Viewer quality is applied once at the authenticated native channel.
                             if matches!(msg,CtrlReliableMsg::ViewerQualityPref{..}){return;}
@@ -1562,7 +1590,7 @@ impl AppRuntime {
                         _=>{}
                     }
                 });
-                if reset {rt.request_room_reset(generation);}
+                if reset {rt.request_overload_reset(&stamp);}
                 if let Some((peer,packet))=pong {
                     // A pong must never hold the release worker across an await.
                     // Probe replies are explicitly unreliable; dropping a pong on
@@ -2041,6 +2069,29 @@ mod wake_and_diagnostic_tests {
 mod pcm_gate_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn overload_before_welcome_keeps_reset_permit_for_exact_room() {
+        let dir=std::env::temp_dir().join(format!("ll-ingress-reset-{}",uuid::Uuid::now_v7()));
+        let rt=AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
+        let generation=rt.begin_room_operation();
+        rt.session.write().unwrap().phase=RoomPhase::Connecting;
+        assert!(!rt.request_room_reset(generation));
+        assert!(rt.request_room_reset_impl(generation,23,true,||true));
+        assert_eq!(rt.room_reset_generation.load(Ordering::Acquire),generation);
+        assert_eq!(rt.room_reset_transport.load(Ordering::Acquire),23);
+        tokio::time::timeout(std::time::Duration::from_millis(100),rt.room_reset.notified()).await.unwrap();
+        // If that transport vanished or a newer room started it cannot reset a later app.
+        assert!(!rt.room_reset_matches(generation));
+        rt.invalidate_room_operation();
+        let next=rt.begin_room_operation();
+        rt.session.write().unwrap().phase=RoomPhase::Active;
+        assert!(!rt.request_room_reset_impl(generation,23,true,||true));
+        assert!(!rt.request_room_reset_impl(next,24,true,||false));
+        assert!(rt.request_room_reset(next));
+        assert!(rt.room_reset_matches(next));
+        let _=std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn native_pcm_gate_delivers_current_generation_only_and_stops_before_cleanup() {
