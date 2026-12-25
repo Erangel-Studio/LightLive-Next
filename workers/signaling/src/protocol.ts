@@ -17,6 +17,16 @@ import {
 export const PROTO_VERSION = 1 as const;
 export const MAX_ROOM_PEERS = 3;
 export const MAX_NICKNAME_CHARS = 24;
+// One native SDP/ICE signaling frame is far smaller than media/chat data, which
+// travels on SCTP. Bound UTF-8 bytes before parsing, including escapes/unicode.
+export const MAX_SIGNALING_FRAME_BYTES = 256 * 1024;
+export const MAX_HELLO_FRAME_BYTES = 4 * 1024;
+export const MAX_RTC_SDP_BYTES = 64 * 1024;
+export const MAX_RTC_ICE_BYTES = 8 * 1024;
+export function fitsUtf8Bytes(value: string, max: number): boolean {
+  // Avoid allocating an encoded copy of obviously oversized strings.
+  return value.length <= max && new TextEncoder().encode(value).byteLength <= max;
+}
 export const REQUEST_TTL_MS = 30_000;
 export const CTRL_COOLDOWN_MS = 60_000;
 export const TURN_TTL_SECONDS = 3600;
@@ -594,6 +604,7 @@ const VALID_CLIENT_TYPES: ReadonlySet<string> = new Set<ClientMessageType>([
 ]);
 
 export function parseWsEnvelope(raw: string): WsEnvelope | null {
+  if (!fitsUtf8Bytes(raw, MAX_SIGNALING_FRAME_BYTES)) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -603,7 +614,7 @@ export function parseWsEnvelope(raw: string): WsEnvelope | null {
   if (!isRecord(parsed)) return null;
   if (parsed.v !== PROTO_VERSION) return null;
   if (typeof parsed.type !== "string" || !VALID_CLIENT_TYPES.has(parsed.type)) return null;
-  if (parsed.reqId !== undefined && typeof parsed.reqId !== "string") return null;
+  if (parsed.reqId !== undefined && (typeof parsed.reqId !== "string" || !fitsUtf8Bytes(parsed.reqId, 128))) return null;
   if (parsed.stateEpoch !== undefined && !isNonNegativeInt(parsed.stateEpoch)) return null;
   if (!("payload" in parsed)) return null;
 
@@ -642,7 +653,7 @@ export function validateHelloPayload(value: unknown): HelloPayload | null {
   if (!isPlatform(value.platform)) return null;
   const capabilities = validatePeerCapabilities(value.capabilities);
   if (!capabilities) return null;
-  if (value.nickname !== undefined && typeof value.nickname !== "string") return null;
+  if (value.nickname !== undefined && (typeof value.nickname !== "string" || !fitsUtf8Bytes(value.nickname, 1024))) return null;
   if ((value.resumePeerId === undefined) !== (value.resumeToken === undefined)) return null;
   if (value.resumePeerId !== undefined && (typeof value.resumePeerId !== "string" || !/^[A-Za-z0-9_-]{12,16}$/.test(value.resumePeerId))) return null;
   if (value.resumeToken !== undefined && (typeof value.resumeToken !== "string" || !/^[0-9a-f]{32}$/.test(value.resumeToken))) return null;
@@ -664,14 +675,22 @@ export function validateHelloPayload(value: unknown): HelloPayload | null {
 
 export function validateRtcSignalPayload(value: unknown): RtcSignalPayload | null {
   if (!isRecord(value)) return null;
-  if (!isNonEmptyString(value.toPeerId)) return null;
+  if (!isNonEmptyString(value.toPeerId) || !fitsUtf8Bytes(value.toPeerId, 64)) return null;
   if (!isNonNegativeInt(value.mediaEpoch)) return null;
   if (value.kind !== "offer" && value.kind !== "answer" && value.kind !== "ice") return null;
   if (!("data" in value)) return null;
+  // Keep the existing opaque SDP/ICE payload contract, but reject oversized or
+  // excessively nested data before relaying/serializing it to another peer.
+  try {
+    const serialized = JSON.stringify(value.data);
+    if (typeof serialized !== "string" || !fitsUtf8Bytes(serialized, value.kind === "ice" ? MAX_RTC_ICE_BYTES : MAX_RTC_SDP_BYTES)) return null;
+  } catch {
+    return null;
+  }
   // ICE carries no SDP fingerprint, and Rust Option can serialize absence as null.
   // Never turn a missing SDP proof into an authenticated offer or answer.
   const proof = value.dtlsProof ?? undefined;
-  if (proof !== undefined && (typeof proof !== "string" || proof.trim().length === 0)) return null;
+  if (proof !== undefined && (typeof proof !== "string" || proof.trim().length === 0 || !fitsUtf8Bytes(proof, 256))) return null;
   if (value.kind !== "ice" && proof === undefined) return null;
   return {
     toPeerId: value.toPeerId,

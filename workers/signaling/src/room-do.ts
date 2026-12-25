@@ -26,6 +26,9 @@ import {
   type ErrorCode,
   type InviteStatePayload,
   MAX_NICKNAME_CHARS,
+  MAX_HELLO_FRAME_BYTES,
+  MAX_SIGNALING_FRAME_BYTES,
+  fitsUtf8Bytes,
   MAX_ROOM_PEERS,
   PROTO_VERSION,
   type PeerAttachment,
@@ -72,6 +75,14 @@ import {
 
 const ROOM_STATE_KEY = "room_state";
 export const PEER_RESUME_GRACE_MS = 45_000;
+// Distinct from active member and approval-waiting caps. Pending upgrades carry
+// an absolute deadline in the hibernating socket attachment, not an idle timer.
+export const MAX_PENDING_HELLO_SOCKETS = 8;
+export const HELLO_DEADLINE_MS = 10_000;
+interface PendingHelloAttachment {
+  kind: "pending_hello";
+  expiresAtMs: number;
+}
 const EXPLICIT_LEAVE_CODE = 4000;
 interface ResumeReservation {
   peerId: string;
@@ -168,19 +179,58 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       });
     }
 
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
-    this.ctx.acceptWebSocket(server);
-    server.serializeAttachment(null);
-
-    return new Response(null, {
-      status: 101,
-      webSocket: client,
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const now = Date.now();
+      this.pruneExpiredHelloSockets(now);
+      const pending = this.getPendingHelloSockets();
+      if (pending.length >= MAX_PENDING_HELLO_SOCKETS) {
+        const earliest = Math.min(...pending.map(({ att }) => att.expiresAtMs));
+        const retryAfter = Math.max(1, Math.ceil((earliest - now) / 1000));
+        return new Response(JSON.stringify({ error: "HELLO_CAPACITY" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": String(retryAfter) },
+        });
+      }
+      const pair = new WebSocketPair();
+      const client = pair[0];
+      const server = pair[1];
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ kind: "pending_hello", expiresAtMs: now + HELLO_DEADLINE_MS } satisfies PendingHelloAttachment);
+      await this.syncAlarm(await this.loadState());
+      return new Response(null, { status: 101, webSocket: client });
     });
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const pending = this.getPendingHelloAttachment(ws);
+    if (!pending && !this.getAttachment(ws) && !this.getWaitingAttachment(ws)) {
+      // A stale event, or an unfinished legacy upgrade after a code deployment,
+      // must not authenticate without a bounded pending-hello attachment.
+      this.closeHelloSocket(ws, 4008, "HELLO_REQUIRED");
+      return;
+    }
+    if (pending && pending.expiresAtMs <= Date.now()) {
+      this.closeHelloSocket(ws, 4008, "HELLO_TIMEOUT");
+      await this.syncAlarm(await this.loadState());
+      return;
+    }
+    const limit = pending ? MAX_HELLO_FRAME_BYTES : MAX_SIGNALING_FRAME_BYTES;
+    if (typeof message === "string" ? !fitsUtf8Bytes(message, limit) : message.byteLength > limit) {
+      this.sendError(ws, "LL_E_INVALID_STATE", undefined, "Signaling frame too large");
+      if (pending) {
+        this.closeHelloSocket(ws, 1009, "Signaling frame too large");
+        await this.syncAlarm(await this.loadState());
+      } else {
+        // Remove authenticated/waiting membership synchronously with a policy
+        // close. A malicious client need not complete the close handshake.
+        try {
+          await this.ctx.blockConcurrencyWhile(() => this.handleSocketGone(ws, true));
+        } finally {
+          try { ws.close(1009, "Signaling frame too large"); } catch { /* already closed */ }
+        }
+      }
+      return;
+    }
     if (typeof message !== "string") {
       this.sendError(ws, "LL_E_INVALID_STATE", undefined, "Expected JSON text frame");
       return;
@@ -338,16 +388,20 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       await this.syncAlarm(stored);
       return;
     }
+    this.pruneExpiredHelloSockets(now);
     const expiredReasons = this.pruneExpiredPending(stored, now);
     const expiredWaiting = this.pruneExpiredWaitingGuests(stored, now);
     const expiredReservations = this.pruneExpiredReservations(stored, now);
     if (this.getActivePeerEntries().length === 0 && Object.keys(stored.resumeReservations).length === 0) {
       this.rejectAllWaitingSockets("room_closed", 4004);
       await this.ctx.storage.deleteAll();
-      await this.ctx.storage.deleteAlarm();
+      await this.syncAlarm(createInitialRoomState());
       return;
     }
-    if (expiredReasons.length === 0 && expiredWaiting.length === 0 && !expiredReservations) return;
+    if (expiredReasons.length === 0 && expiredWaiting.length === 0 && !expiredReservations) {
+      await this.syncAlarm(stored);
+      return;
+    }
 
     if (expiredReasons.length > 0) {
       stored.stateEpoch += 1;
@@ -367,6 +421,12 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       return;
     }
 
+    const pending = this.getPendingHelloAttachment(ws);
+    if (!pending || pending.expiresAtMs <= Date.now()) {
+      this.closeHelloSocket(ws, 4008, "HELLO_TIMEOUT");
+      await this.syncAlarm(await this.loadState());
+      return;
+    }
     const payload = validateHelloPayload(envelope.payload);
     if (!payload) {
       this.sendError(ws, "LL_E_INVALID_STATE", envelope.reqId, "Invalid hello payload");
@@ -389,8 +449,8 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     // An expired, entirely empty room is a new room even if its alarm has not run yet.
     if (!activeEntries.length && !Object.keys(state.resumeReservations).length) {
       await this.ctx.storage.deleteAll();
-      await this.ctx.storage.deleteAlarm();
       state = createInitialRoomState();
+      await this.syncAlarm(state);
     }
     // Check valid resumeToken takeover against an existing live peer slot.
     let resumedEntry: { ws: WebSocket; att: PeerAttachment } | null = null;
@@ -414,6 +474,13 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       }
     }
 
+    // Loading/pruning persistent state or resume-token hashing may have taken
+    // time. Check the original deadline again immediately before promotion.
+    if (pending.expiresAtMs <= Date.now()) {
+      this.closeHelloSocket(ws, 4008, "HELLO_TIMEOUT");
+      await this.syncAlarm(state);
+      return;
+    }
     let attachment: PeerAttachment;
     let syncReason: string;
     let usedInviteCode: string | null = null;
@@ -600,6 +667,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
   }
 
   private async handleSocketGone(ws: WebSocket, allowResume: boolean): Promise<void> {
+    const leavingPending = this.getPendingHelloAttachment(ws);
     const leaving = this.getAttachment(ws);
     const leavingWaiting = this.getWaitingAttachment(ws);
     // Clear attachment immediately so this socket is excluded even if still in ctx.getWebSockets().
@@ -623,7 +691,10 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       return;
     }
 
-    if (!leaving) return;
+    if (!leaving) {
+      if (leavingPending) await this.syncAlarm(await this.loadState());
+      return;
+    }
 
     const remainingPeers = this.getActivePeerEntries(ws);
     const state = await this.loadState();
@@ -679,7 +750,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     this.ensureCoordinator(state, ws);
     if (!remainingPeers.length && !Object.keys(state.resumeReservations).length) {
       await this.ctx.storage.deleteAll();
-      await this.ctx.storage.deleteAlarm();
+      await this.syncAlarm(createInitialRoomState());
       return;
     }
     state.stateEpoch += 1;
@@ -1848,6 +1919,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       consider(guest.expiresAtMs);
     }
     for (const reservation of Object.values(state.resumeReservations)) consider(reservation.expiresAtMs);
+    for (const { att } of this.getPendingHelloSockets()) consider(att.expiresAtMs);
     return earliest;
   }
 
@@ -1876,6 +1948,34 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
 
   private async saveState(state: StoredRoomState): Promise<void> {
     await this.ctx.storage.put(ROOM_STATE_KEY, state);
+  }
+
+  private getPendingHelloAttachment(ws: WebSocket): PendingHelloAttachment | null {
+    const raw = ws.deserializeAttachment() as PendingHelloAttachment | null | undefined;
+    return raw && raw.kind === "pending_hello" && Number.isFinite(raw.expiresAtMs) ? raw : null;
+  }
+
+  private getPendingHelloSockets(): Array<{ ws: WebSocket; att: PendingHelloAttachment }> {
+    const entries: Array<{ ws: WebSocket; att: PendingHelloAttachment }> = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const att = this.getPendingHelloAttachment(ws);
+      if (att) entries.push({ ws, att });
+    }
+    return entries;
+  }
+
+  private closeHelloSocket(ws: WebSocket, code: number, reason: string): void {
+    try { ws.serializeAttachment(null); } catch { /* already closed */ }
+    try { ws.close(code, reason); } catch { /* already closed */ }
+  }
+
+  private pruneExpiredHelloSockets(now: number): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== WebSocket.OPEN || this.getAttachment(ws) || this.getWaitingAttachment(ws)) continue;
+      const pending = this.getPendingHelloAttachment(ws);
+      if (!pending || pending.expiresAtMs <= now) this.closeHelloSocket(ws, 4008, "HELLO_TIMEOUT");
+    }
   }
 
   private getAttachment(ws: WebSocket): PeerAttachment | null {

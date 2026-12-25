@@ -3,6 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   isValidScopeMask,
   validateRtcSignalPayload,
+  MAX_HELLO_FRAME_BYTES,
+  MAX_SIGNALING_FRAME_BYTES,
+  MAX_RTC_SDP_BYTES,
+  MAX_RTC_ICE_BYTES,
+  parseWsEnvelope,
   type ErrorPayload,
   type PeerCapabilities,
   type RoomCoordSnapshot,
@@ -13,6 +18,7 @@ import {
   type WelcomePayload,
   type WsEnvelope,
 } from "../protocol";
+import { HELLO_DEADLINE_MS, MAX_PENDING_HELLO_SOCKETS } from "../room-do";
 
 const DEFAULT_CAPS: PeerCapabilities = {
   canShareAudio: true,
@@ -255,6 +261,123 @@ describe("Signaling Worker HTTP routes & rate limiting (W1-A1)", () => {
 });
 
 describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () => {
+  it("bounds pre-hello sockets separately from legitimate members and frees a slot on close", async () => {
+    const roomId = makeRoomId("pending_cap");
+    const idle = await Promise.all(Array.from({ length: MAX_PENDING_HELLO_SOCKETS - 1 }, () => connectClient(roomId)));
+    const a = await joinPeer(roomId, { nickname: "A" });
+    const b = await joinPeer(roomId, { nickname: "B" });
+    await a.client.nextOfType("state_sync");
+    const c = await joinPeer(roomId, { nickname: "C" });
+    expect(c.snapshot.peers.map(peer => peer.nickname)).toEqual(["A", "B", "C"]);
+    idle.push(await connectClient(roomId));
+    const overflow = await SELF.fetch(`https://signaling.test/v1/rooms/${roomId}/ws`, { headers: { Upgrade: "websocket" } });
+    expect(overflow.status).toBe(429);
+    expect(overflow.headers.get("Retry-After")).toBeTruthy();
+    expect(await overflow.json()).toEqual({ error: "HELLO_CAPACITY" });
+    const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    await runInDurableObject(stub, async (_instance, state) => {
+      const pending = state.getWebSockets().map(ws=>ws.deserializeAttachment()).filter(att=>att?.kind === "pending_hello");
+      expect(pending).toHaveLength(MAX_PENDING_HELLO_SOCKETS);
+      expect(pending.every(att=>att.expiresAtMs <= Date.now()+HELLO_DEADLINE_MS)).toBe(true);
+    });
+    idle[0]!.close();
+    // The DO close handler releases only the pending slot, not a member slot.
+    await expect.poll(() => runInDurableObject(stub, async (_instance,state) =>
+      state.getWebSockets().filter(ws=>ws.deserializeAttachment()?.kind === "pending_hello").length)).toBe(MAX_PENDING_HELLO_SOCKETS-1);
+    const extra = await connectClient(roomId);
+    extra.send("hello", { platform: "macos", capabilities: DEFAULT_CAPS });
+    expect((await extra.nextOfType<ErrorPayload>("error")).payload.code).toBe("LL_E_ROOM_FULL");
+    for (const client of idle) client.close();
+    a.client.close(); b.client.close(); c.client.close(); extra.close();
+  });
+
+  it("expires silent and pinging pending sockets by durable alarm, preserving the next deadline and active members", async () => {
+    const roomId = makeRoomId("pending_timeout");
+    const a = await joinPeer(roomId);
+    const first = await connectClient(roomId);
+    const second = await connectClient(roomId);
+    const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    const deadlines = () => runInDurableObject(stub, async (_instance,state) => state.getWebSockets().map(ws=>ws.deserializeAttachment()).filter(att=>att?.kind === "pending_hello").map(att=>att.expiresAtMs).sort());
+    const originalDeadlines = await deadlines();
+    first.sendRaw("ping");
+    expect(await first.nextRaw()).toBe("pong");
+    expect(await deadlines()).toEqual(originalDeadlines);
+    let nextDeadline = 0;
+    await runInDurableObject(stub, async (_instance, state) => {
+      const sockets = state.getWebSockets().filter(ws=>ws.deserializeAttachment()?.kind === "pending_hello");
+      expect(sockets).toHaveLength(2);
+      const old = sockets[0]!.deserializeAttachment();
+      const later = sockets[1]!.deserializeAttachment();
+      nextDeadline = Date.now()+HELLO_DEADLINE_MS;
+      sockets[0]!.serializeAttachment({...old, expiresAtMs:Date.now()-1});
+      sockets[1]!.serializeAttachment({...later, expiresAtMs:nextDeadline});
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    // getWebSockets order is not a client identity contract, so accept either.
+    const expired = await Promise.race([first.waitForClose().then(()=>first),second.waitForClose().then(()=>second)]);
+    expect(expired.closeCode).toBe(4008);
+    const remaining = expired===first ? second : first;
+    await runInDurableObject(stub, async (_instance,state)=>expect(await state.storage.getAlarm()).toBe(nextDeadline));
+    a.client.close(4000);
+    await expect.poll(() => runInDurableObject(stub, async (_instance,state) => (await state.storage.list()).size)).toBe(0);
+    await runInDurableObject(stub, async (_instance,state)=>{
+      expect((await state.storage.list()).size).toBe(0);
+      expect(await state.storage.getAlarm()).toBe(nextDeadline);
+      const pending=state.getWebSockets().find(ws=>ws.deserializeAttachment()?.kind === "pending_hello");
+      expect(pending).toBeDefined();
+      pending!.serializeAttachment({...pending!.deserializeAttachment(),expiresAtMs:Date.now()-1});
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    expect(await remaining.waitForClose()).toBe(4008);
+    await runInDurableObject(stub, async (_instance,state)=>expect(await state.storage.getAlarm()).toBeNull());
+    const replacement=await joinPeer(roomId); expect(replacement.snapshot.peers).toHaveLength(1); replacement.client.close();
+  });
+
+  it("rejects expired queued hello without promotion even before the alarm runs", async () => {
+    const roomId = makeRoomId("expired_hello");
+    const client=await connectClient(roomId);
+    const stub=env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    await runInDurableObject(stub,async (_instance,state)=>{
+      const pending=state.getWebSockets().find(ws=>ws.deserializeAttachment()?.kind === "pending_hello");
+      pending!.serializeAttachment({...pending!.deserializeAttachment(),expiresAtMs:Date.now()-1});
+      // Don't run an alarm: exercise the message-side deadline check directly.
+    });
+    client.send("hello",{platform:"macos",capabilities:DEFAULT_CAPS});
+    expect(await client.waitForClose()).toBe(4008);
+    const replacement=await joinPeer(roomId); expect(replacement.snapshot.peers).toHaveLength(1); replacement.client.close();
+  });
+
+  it("enforces raw UTF-8 envelope and relay payload bounds while valid SDP and ICE continue", async () => {
+    const roomId=makeRoomId("byte_caps");
+    const oversizedHello=await connectClient(roomId);
+    oversizedHello.send("hello",{platform:"macos",capabilities:DEFAULT_CAPS,nickname:"中".repeat(MAX_HELLO_FRAME_BYTES/3+1)});
+    expect((await oversizedHello.nextOfType<ErrorPayload>("error")).payload.detail).toBe("Signaling frame too large");
+    expect(await oversizedHello.waitForClose()).toBe(1009);
+    const oversizedBinary = await connectClient(roomId);
+    oversizedBinary.ws.send(new Uint8Array(MAX_HELLO_FRAME_BYTES + 1));
+    expect((await oversizedBinary.nextOfType<ErrorPayload>("error")).payload.detail).toBe("Signaling frame too large");
+    expect(await oversizedBinary.waitForClose()).toBe(1009);
+    const a=await joinPeer(roomId); const b=await joinPeer(roomId);
+    await a.client.nextOfType("state_sync");
+    const base={toPeerId:b.peerId,mediaEpoch:1,dtlsProof:"fixture-proof"};
+    a.client.send("rtc_signal",{...base,kind:"offer",data:{sdp:"x".repeat(MAX_RTC_SDP_BYTES)}});
+    expect((await a.client.nextOfType<ErrorPayload>("error")).payload.detail).toBe("Invalid rtc_signal payload");
+    a.client.send("rtc_signal",{...base,kind:"ice",data:{candidate:"x".repeat(MAX_RTC_ICE_BYTES)}});
+    expect((await a.client.nextOfType<ErrorPayload>("error")).payload.detail).toBe("Invalid rtc_signal payload");
+    a.client.send("rtc_signal",{...base,kind:"offer",data:{sdp:"v=0\r\n"}});
+    expect((await b.client.nextOfType<{data:{sdp:string}}>("rtc_signal")).payload.data.sdp).toBe("v=0\r\n");
+    a.client.send("rtc_signal",{toPeerId:b.peerId,mediaEpoch:1,kind:"ice",data:{candidate:"candidate:fixture",sdpMid:"0",sdpMlineIndex:0}});
+    expect((await b.client.nextOfType<{data:{candidate:string}}>("rtc_signal")).payload.data.candidate).toBe("candidate:fixture");
+    a.client.sendRaw(JSON.stringify({v:1,type:"voice_state",payload:{muted:false,extra:"中".repeat(Math.ceil(MAX_SIGNALING_FRAME_BYTES/3))}}));
+    expect((await a.client.nextOfType<ErrorPayload>("error")).payload.detail).toBe("Signaling frame too large");
+    expect(await a.client.waitForClose()).toBe(1009);
+    expect((await b.client.nextOfType<StateSyncPayload>("state_sync")).payload.snapshot.peers).toHaveLength(1);
+    b.client.close();
+    expect(parseWsEnvelope("x".repeat(MAX_SIGNALING_FRAME_BYTES+1))).toBeNull();
+  });
+
   it("supports edge ping/pong, 3-peer join, rejects 4th with LL_E_ROOM_FULL, and never leaks resumeToken", async () => {
     const roomId = makeRoomId("max_peers");
     const p1 = await joinPeer(roomId, { nickname: "" });
