@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ll_proto::ports::CaptureSourceInfo;
-use ll_proto::{DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, QualityPresetId, ShareSourceKind};
+use ll_proto::{
+    DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, QualityPresetId, ShareSourceKind,
+};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -90,6 +92,7 @@ extern "system" {
         dw_data: Lparam,
     ) -> Bool;
     fn GetMonitorInfoW(hmonitor: Hmonitor, lpmi: *mut MonitorInfoExW) -> Bool;
+    fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hmonitor;
     fn GetSystemMetrics(n_index: i32) -> i32;
     fn EnumWindows(lp_enum_func: WndEnumProc, l_param: Lparam) -> Bool;
     fn IsWindow(h_wnd: Hwnd) -> Bool;
@@ -100,6 +103,22 @@ extern "system" {
     fn GetDC(h_wnd: Hwnd) -> Hdc;
     fn ReleaseDC(h_wnd: Hwnd, h_dc: Hdc) -> i32;
     fn PrintWindow(h_wnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> Bool;
+}
+
+#[link(name = "Shcore")]
+extern "system" {
+    fn GetDpiForMonitor(hmonitor: Hmonitor, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32)
+        -> i32;
+}
+
+fn monitor_scale(hmonitor: Hmonitor) -> u16 {
+    let (mut x, mut y) = (96u32, 96u32);
+    let status = unsafe { GetDpiForMonitor(hmonitor, 0, &mut x, &mut y) };
+    if status < 0 {
+        100
+    } else {
+        ((x.saturating_mul(100).saturating_add(48) / 96).clamp(50, 400)) as u16
+    }
 }
 
 #[link(name = "gdi32")]
@@ -219,7 +238,9 @@ fn capture_gdi_bgra(source: &CaptureSourceInfo, dst_w: u32, dst_h: u32) -> Optio
             }
         }
 
-        if !blt_ok {
+        // Never capture the desktop rectangle as a fallback for window capture: it
+        // would leak any unrelated window overlaying the chosen application.
+        if !blt_ok && window_hwnd.is_none() {
             blt_ok = StretchBlt(
                 dst_dc,
                 0,
@@ -332,7 +353,7 @@ unsafe extern "system" fn enum_monitor_cb(
             kind: ShareSourceKind::Display,
             is_primary,
             bounds: rect_to_win_bounds(info.rc_monitor),
-            scale_factor_pct: 100,
+            scale_factor_pct: monitor_scale(hmonitor),
             thumb_data_url: None,
         });
     }
@@ -372,7 +393,7 @@ unsafe extern "system" fn enum_window_cb(hwnd: Hwnd, lparam: Lparam) -> Bool {
         kind: ShareSourceKind::Window,
         is_primary: false,
         bounds,
-        scale_factor_pct: 100,
+        scale_factor_pct: monitor_scale(unsafe { MonitorFromWindow(hwnd, 2) }),
         thumb_data_url: None,
     });
     1
@@ -453,7 +474,9 @@ impl WinWgcBackend {
 
     fn is_source_alive(source: &CaptureSourceInfo) -> bool {
         match source.kind {
-            ShareSourceKind::Display => Self::enumerate_displays().iter().any(|d| d.id == source.id),
+            ShareSourceKind::Display => {
+                Self::enumerate_displays().iter().any(|d| d.id == source.id)
+            }
             ShareSourceKind::Window => {
                 let Some(raw) = source
                     .id
@@ -521,22 +544,49 @@ impl CaptureOsBackend for WinWgcBackend {
             ));
         };
 
+        let tap = self.frame_tap.lock().ok().and_then(|g| g.clone());
+        let first_source = source.clone();
+        let first_tap = tap.clone();
+        let first = tokio::task::spawn_blocking(move || {
+            if let Some(frame) = first_tap.as_ref().and_then(|t| t(&first_source, preset, 0)) {
+                return Some(frame);
+            }
+            let (w, h) = fit_dimensions_to_preset(
+                first_source.bounds.width.max(2) as u32,
+                first_source.bounds.height.max(2) as u32,
+                preset,
+            );
+            capture_gdi_bgra(&first_source, w, h).map(|buf| CapturedRawFrame {
+                width: w,
+                height: h,
+                timestamp_us: 0,
+                format: RawFrameFormat::Bgra,
+                i420_or_bgra: buf,
+            })
+        })
+        .await
+        .map_err(|_| LlError::with_detail(ErrorCode::Internal, "Windows capture worker stopped"))?;
+        if first.is_none() {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "Windows capture source did not provide a frame",
+            ));
+        }
         self.stop_active_sync();
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop_flag);
         let target_source = source.clone();
-        let tap = self.frame_tap.lock().ok().and_then(|g| g.clone());
         let fps = u64::from(preset.spec().fps.max(1));
         let frame_interval = Duration::from_micros(1_000_000 / fps);
 
-        let handle = tokio::spawn(async move {
+        let handle = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let mut interval = tokio::time::interval(frame_interval);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+            let mut failed = 0u32;
+            let mut next = Instant::now();
             while !loop_stop.load(Ordering::SeqCst) {
-                interval.tick().await;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                next = Instant::now() + frame_interval;
                 if loop_stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -553,6 +603,7 @@ impl CaptureOsBackend for WinWgcBackend {
                     .as_ref()
                     .and_then(|frame_tap| frame_tap(&target_source, preset, timestamp_us))
                 {
+                    failed = 0;
                     on_frame(frame);
                     continue;
                 }
@@ -560,8 +611,20 @@ impl CaptureOsBackend for WinWgcBackend {
                 let src_w = u32::try_from(target_source.bounds.width.max(2)).unwrap_or(2);
                 let src_h = u32::try_from(target_source.bounds.height.max(2)).unwrap_or(2);
                 let (w, h) = fit_dimensions_to_preset(src_w, src_h, preset);
-                let bgra = capture_gdi_bgra(&target_source, w, h)
-                    .unwrap_or_else(|| vec![0u8; (w as usize) * (h as usize) * 4]);
+                let Some(bgra) = capture_gdi_bgra(&target_source, w, h) else {
+                    failed += 1;
+                    if failed >= 3 {
+                        on_event(CaptureEvent::SourceClosed {
+                            source_id: target_source.id.clone(),
+                        });
+                        break;
+                    }
+                    continue;
+                };
+                failed = 0;
+                if loop_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 on_frame(CapturedRawFrame {
                     width: w,
                     height: h,

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "api/video_codecs/video_decoder.h"
 #include "api/video_codecs/video_decoder_factory.h"
 #include "absl/strings/match.h"
@@ -36,5 +37,6 @@ class VideoDecoderFactory : public webrtc::VideoDecoderFactory {
  private:
   std::vector<std::unique_ptr<webrtc::VideoDecoderFactory>> factories_;
   const bool internal_h264_decoder_works_;
+  const uint64_t tap_source_;
 };
 }  // namespace livekit_ffi

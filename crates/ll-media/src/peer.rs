@@ -23,13 +23,15 @@ use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::peer_connection_factory::{PeerConnectionFactory, RtcConfiguration};
 use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
-use libwebrtc::stats::{IceCandidatePairState, IceCandidateType, QualityLimitationReason, RtcStats};
+use libwebrtc::stats::{
+    IceCandidatePairState, IceCandidateType, QualityLimitationReason, RtcStats,
+};
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::MediaType;
 use ll_proto::{
-    CtrlRealtimePacket, CtrlReliableMsg, ErrorCode, LlError, MediaEpoch, MediaStatsSummary,
-    PeerId, QualityPresetId,
+    CtrlRealtimePacket, CtrlReliableMsg, ErrorCode, LlError, MediaEpoch, MediaStatsSummary, PeerId,
+    QualityPresetId,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -164,6 +166,9 @@ pub struct PeerSessionParams {
     pub polite: bool,
     pub media_epoch: MediaEpoch,
     pub audio_source: NativeAudioSource,
+    pub share_audio_source: NativeAudioSource,
+    pub share_owner: Arc<RwLock<Option<PeerId>>>,
+    pub remote_share_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     pub remote_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     pub chat_session: Arc<Mutex<ChatDcSession>>,
     pub bitrate_controller: Arc<Mutex<MultiViewerBitrateController>>,
@@ -179,6 +184,7 @@ pub struct PeerSession {
     pub polite: bool,
     pub media_epoch: MediaEpoch,
     pc: PeerConnection,
+    _factory: PeerConnectionFactory,
     closed: Arc<AtomicBool>,
     dc_chat: DataChannel,
     dc_ctrl_reliable: DataChannel,
@@ -203,6 +209,9 @@ impl PeerSession {
             polite,
             media_epoch,
             audio_source,
+            share_audio_source,
+            share_owner,
+            remote_share_audio_cb,
             remote_audio_cb,
             chat_session,
             bitrate_controller,
@@ -222,6 +231,15 @@ impl PeerSession {
             warn!(peer = %peer_id, error = %err, "add local voice track failed");
         }
 
+        let share_track = factory.create_audio_track("share-audio", share_audio_source);
+        pc.add_track(
+            MediaStreamTrack::Audio(share_track),
+            &["share-audio-stream"],
+        )
+        .map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("add share audio track: {e}"))
+        })?;
+
         // Subscribe to inbound remote Opus audio tracks and pump decoded 48 kHz mono PCM.
         let track_peer = peer_id.clone();
         let track_cb = remote_audio_cb;
@@ -229,11 +247,22 @@ impl PeerSession {
         let rt_handle = tokio::runtime::Handle::try_current().ok();
         pc.on_track(Some(Box::new(move |ev: TrackEvent| {
             if let MediaStreamTrack::Audio(remote_track) = ev.track {
+                let track_id = MediaStreamTrack::Audio(remote_track.clone()).id();
+                let is_share = track_id == "share-audio";
+                // Ignore unknown track labels rather than route unsanctioned audio as voice.
+                if !is_share && track_id != "voice" {
+                    return;
+                }
                 let Some(handle) = rt_handle.clone() else {
                     return;
                 };
                 let peer_for_task = track_peer.clone();
-                let cb_for_task = Arc::clone(&track_cb);
+                let cb_for_task = if is_share {
+                    Arc::clone(&remote_share_audio_cb)
+                } else {
+                    Arc::clone(&track_cb)
+                };
+                let owner_for_task = Arc::clone(&share_owner);
                 let closed_for_task = Arc::clone(&track_closed);
                 handle.spawn(async move {
                     let mut stream = NativeAudioStream::new(remote_track, 48_000, 1);
@@ -243,6 +272,16 @@ impl PeerSession {
                         };
                         if closed_for_task.load(Ordering::Acquire) {
                             break;
+                        }
+                        if is_share
+                            && owner_for_task
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone())
+                                .as_deref()
+                                != Some(&peer_for_task)
+                        {
+                            continue;
                         }
                         let cb_opt = cb_for_task.read().ok().and_then(|g| g.clone());
                         if let Some(cb) = cb_opt {
@@ -295,7 +334,9 @@ impl PeerSession {
         // Pre-create all 4 negotiated SCTP DataChannels (zero DCEP handshake latency)
         let dc_chat = pc
             .create_data_channel(DC_LABEL_CHAT, negotiated_dc_init(DC_ID_CHAT, true, None))
-            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("create dc chat: {e}")))?;
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("create dc chat: {e}"))
+            })?;
 
         let dc_ctrl_reliable = pc
             .create_data_channel(
@@ -317,7 +358,9 @@ impl PeerSession {
 
         let dc_file = pc
             .create_data_channel(DC_LABEL_FILE, negotiated_dc_init(DC_ID_FILE, true, None))
-            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("create dc file: {e}")))?;
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("create dc file: {e}"))
+            })?;
 
         let video_sender: Arc<Mutex<Option<RtpSender>>> = Arc::new(Mutex::new(None));
         let viewer_max_preset: Arc<Mutex<Option<QualityPresetId>>> = Arc::new(Mutex::new(None));
@@ -344,6 +387,7 @@ impl PeerSession {
             polite,
             media_epoch,
             pc,
+            _factory: factory.clone(),
             closed,
             dc_chat,
             dc_ctrl_reliable,
@@ -457,7 +501,7 @@ impl PeerSession {
                 } = msg
                 {
                     let current_epoch = share_epoch.load(Ordering::Acquire);
-                    if current_epoch == 0 || msg_epoch == current_epoch {
+                    if current_epoch != 0 && msg_epoch == current_epoch {
                         if let Ok(mut max_guard) = viewer_max_preset.lock() {
                             *max_guard = Some(max_preset_id);
                         }
@@ -474,10 +518,7 @@ impl PeerSession {
                             if let Ok(sender_guard) = video_sender.lock() {
                                 if let Some(sender) = sender_guard.as_ref() {
                                     if let Err(err) = apply_allocation_to_sender(
-                                        sender,
-                                        &alloc,
-                                        eff_preset,
-                                        src_res,
+                                        sender, &alloc, eff_preset, src_res,
                                     ) {
                                         warn!(
                                             peer = %peer,
@@ -522,14 +563,17 @@ impl PeerSession {
         })));
     }
 
-    fn wire_file_dc(
-        dc: &DataChannel,
-        peer_id: &str,
-        tx: mpsc::UnboundedSender<InboundMediaEvent>,
-    ) {
+    fn wire_file_dc(dc: &DataChannel, peer_id: &str, tx: mpsc::UnboundedSender<InboundMediaEvent>) {
         Self::wire_open_event(dc, peer_id, DC_LABEL_FILE, tx.clone());
         let peer = peer_id.to_owned();
         dc.on_message(Some(Box::new(move |buf| {
+            if buf.data.is_empty()
+                || buf.data.len()
+                    > crate::file_transfer::FILE_CHUNK_SIZE
+                        + crate::file_transfer::FILE_CHUNK_HEADER_LEN
+            {
+                return;
+            }
             let _ = tx.send(InboundMediaEvent::FileChunk {
                 peer_id: peer.clone(),
                 bytes: buf.data.to_vec(),
@@ -568,6 +612,22 @@ impl PeerSession {
             .map(|g| g.is_some())
             .unwrap_or(false);
         if already_attached {
+            let track = factory.create_video_track("screen", source.clone());
+            let guard = self
+                .video_sender
+                .lock()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?;
+            if let Some(sender) = guard.as_ref() {
+                sender
+                    .set_track(Some(MediaStreamTrack::Video(track)))
+                    .map_err(|e| {
+                        LlError::with_detail(
+                            ErrorCode::Internal,
+                            format!("replace video track: {e}"),
+                        )
+                    })?;
+            }
+            drop(guard);
             return self.apply_video_preset(share_preset, Some(source.video_resolution()));
         }
 
@@ -697,6 +757,9 @@ impl PeerSession {
         auth: Option<&RoomMediaAuth>,
         ice_restart: bool,
     ) -> Result<OutboundSignal, LlError> {
+        if auth.is_none() {
+            return Err(LlError::new(ErrorCode::PeerDtlsAuthFail));
+        }
         self.making_offer = true;
         let opts = OfferOptions {
             ice_restart,
@@ -716,15 +779,16 @@ impl PeerSession {
         };
 
         let raw_sdp = offer.to_string();
-        let (final_offer, sdp_str) = if raw_sdp.contains("m=video ") && !verify_zero_playout_delay(&raw_sdp) {
-            let munged = inject_playout_delay_ext(&raw_sdp);
-            match SessionDescription::parse(&munged, SdpType::Offer) {
-                Ok(parsed) => (parsed, munged),
-                Err(_) => (offer, raw_sdp),
-            }
-        } else {
-            (offer, raw_sdp)
-        };
+        let (final_offer, sdp_str) =
+            if raw_sdp.contains("m=video ") && !verify_zero_playout_delay(&raw_sdp) {
+                let munged = inject_playout_delay_ext(&raw_sdp);
+                match SessionDescription::parse(&munged, SdpType::Offer) {
+                    Ok(parsed) => (parsed, munged),
+                    Err(_) => (offer, raw_sdp),
+                }
+            } else {
+                (offer, raw_sdp)
+            };
         let set_res = self.pc.set_local_description(final_offer).await;
         self.making_offer = false;
         set_res.map_err(|e| {
@@ -755,7 +819,8 @@ impl PeerSession {
         auth: Option<&RoomMediaAuth>,
     ) -> Result<Option<OutboundSignal>, LlError> {
         // Hard security gate: verify DTLS fingerprint HMAC BEFORE touching libwebrtc.
-        if let Some(auth_ctx) = auth {
+        {
+            let auth_ctx = auth.ok_or_else(|| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
             let proof = dtls_proof.ok_or_else(|| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
             let remote_fp = extract_sdp_dtls_fingerprint(sdp)
                 .ok_or_else(|| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
@@ -780,8 +845,8 @@ impl PeerSession {
         })?;
 
         let is_offer = sdp_type == SdpType::Offer;
-        let offer_collision = is_offer
-            && (self.making_offer || self.pc.signaling_state() != SignalingState::Stable);
+        let offer_collision =
+            is_offer && (self.making_offer || self.pc.signaling_state() != SignalingState::Stable);
 
         if offer_collision {
             if !self.polite {
@@ -829,12 +894,15 @@ impl PeerSession {
             } else {
                 (answer, raw_answer_sdp)
             };
-            self.pc.set_local_description(final_answer).await.map_err(|e| {
-                LlError::with_detail(
-                    ErrorCode::Internal,
-                    format!("set_local_description(answer): {e}"),
-                )
-            })?;
+            self.pc
+                .set_local_description(final_answer)
+                .await
+                .map_err(|e| {
+                    LlError::with_detail(
+                        ErrorCode::Internal,
+                        format!("set_local_description(answer): {e}"),
+                    )
+                })?;
             let proof = Self::compute_local_proof(&answer_sdp, auth)?;
             return Ok(Some(OutboundSignal::Sdp {
                 to_peer_id: self.peer_id.clone(),
@@ -852,9 +920,7 @@ impl PeerSession {
         sdp: &str,
         auth: Option<&RoomMediaAuth>,
     ) -> Result<Option<String>, LlError> {
-        let Some(auth_ctx) = auth else {
-            return Ok(None);
-        };
+        let auth_ctx = auth.ok_or_else(|| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
         let local_fp = extract_sdp_dtls_fingerprint(sdp).ok_or_else(|| {
             LlError::with_detail(ErrorCode::Internal, "local SDP missing DTLS fingerprint")
         })?;
@@ -871,6 +937,12 @@ impl PeerSession {
         candidate: IceCandidatePayload,
     ) -> Result<(), LlError> {
         if !self.remote_description_set {
+            if self.pending_remote_ice.len() >= 256 {
+                return Err(LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    "too many queued ICE candidates",
+                ));
+            }
             self.pending_remote_ice.push(candidate);
             return Ok(());
         }
@@ -901,36 +973,51 @@ impl PeerSession {
                 format!("chat DataChannel not open for peer {}", self.peer_id),
             ));
         }
-        self.dc_chat.send(json.as_bytes(), false).map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("send chat text: {e}"))
-        })
+        self.dc_chat
+            .send(json.as_bytes(), false)
+            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("send chat text: {e}")))
     }
 
     /// Sends one binary image chunk over `chat` DC, applying gentle SCTP backpressure
     /// so large (up to 10 MiB) image transfers never overflow the SCTP send buffer.
+    pub fn chat_channel(&self) -> DataChannel {
+        self.dc_chat.clone()
+    }
+    pub fn file_channel(&self) -> DataChannel {
+        self.dc_file.clone()
+    }
     pub async fn send_chat_binary_chunk(&self, chunk: &[u8]) -> Result<(), LlError> {
-        if self.dc_chat.state() != DataChannelState::Open {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                format!("chat DataChannel not open for peer {}", self.peer_id),
-            ));
-        }
+        Self::send_binary_channel(&self.dc_chat, chunk).await
+    }
+    pub(crate) async fn send_binary_channel(dc: &DataChannel, chunk: &[u8]) -> Result<(), LlError> {
         for _ in 0..SCTP_BACKPRESSURE_MAX_WAIT_ITERS {
-            if self.dc_chat.buffered_amount() <= SCTP_BACKPRESSURE_THRESHOLD_BYTES {
-                break;
+            if dc.state() != DataChannelState::Open {
+                return Err(LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    "data channel closed",
+                ));
+            }
+            if dc.buffered_amount() <= SCTP_BACKPRESSURE_THRESHOLD_BYTES {
+                return dc.send(chunk, true).map_err(|e| {
+                    LlError::with_detail(ErrorCode::Internal, format!("send binary chunk: {e}"))
+                });
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        self.dc_chat.send(chunk, true).map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("send chat chunk: {e}"))
-        })
+        Err(LlError::with_detail(
+            ErrorCode::InvalidState,
+            "data channel backpressure timeout",
+        ))
     }
 
     pub fn send_ctrl_reliable(&self, msg: &CtrlReliableMsg) -> Result<(), LlError> {
         if self.dc_ctrl_reliable.state() != DataChannelState::Open {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
-                format!("ctrl-reliable DataChannel not open for peer {}", self.peer_id),
+                format!(
+                    "ctrl-reliable DataChannel not open for peer {}",
+                    self.peer_id
+                ),
             ));
         }
         let json = serde_json::to_string(msg).map_err(|e| {
@@ -947,7 +1034,10 @@ impl PeerSession {
         if self.dc_ctrl_realtime.state() != DataChannelState::Open {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
-                format!("ctrl-realtime DataChannel not open for peer {}", self.peer_id),
+                format!(
+                    "ctrl-realtime DataChannel not open for peer {}",
+                    self.peer_id
+                ),
             ));
         }
         let encoded = pkt.encode();
@@ -963,9 +1053,9 @@ impl PeerSession {
                 format!("file DataChannel not open for peer {}", self.peer_id),
             ));
         }
-        self.dc_file.send(bytes, true).map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("send file bytes: {e}"))
-        })
+        self.dc_file
+            .send(bytes, true)
+            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("send file bytes: {e}")))
     }
 
     pub fn connection_state(&self) -> PeerConnectionState {
@@ -1019,7 +1109,8 @@ impl PeerSession {
                         connection_type = "relay".to_owned();
                     }
                     if cp.candidate_pair.current_round_trip_time > 0.0 {
-                        rtt_ms = (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32;
+                        rtt_ms =
+                            (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32;
                     }
                 }
                 RtcStats::OutboundRtp(ob) if ob.stream.kind == "video" => {
@@ -1045,7 +1136,8 @@ impl PeerSession {
                     if fps == 0 && ib.inbound.frames_per_second > 0.0 {
                         fps = ib.inbound.frames_per_second.round() as u32;
                     }
-                    let total = ib.received.packets_received as i64 + ib.received.packets_lost.max(0);
+                    let total =
+                        ib.received.packets_received as i64 + ib.received.packets_lost.max(0);
                     if total > 0 {
                         loss_pct = (ib.received.packets_lost.max(0) as f32 / total as f32) * 100.0;
                     }

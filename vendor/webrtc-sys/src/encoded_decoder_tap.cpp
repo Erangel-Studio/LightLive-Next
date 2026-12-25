@@ -8,6 +8,8 @@
 #include <chrono>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <vector>
 
 #include "absl/strings/match.h"
 #include "api/video/encoded_image.h"
@@ -31,6 +33,10 @@ using EncodedTapCallback = rust::Fn<void(uint8_t,
 std::mutex g_tap_mutex;
 std::atomic<bool> g_tap_enabled{false};
 std::optional<EncodedTapCallback> g_tap_cb;
+using BoundTapCallback = rust::Fn<void(uint64_t, uint8_t, bool, uint16_t, uint16_t, uint64_t, rust::Slice<const uint8_t>)>;
+std::optional<BoundTapCallback> g_bound_cb;
+std::set<uint64_t> g_pending_keyframes;
+thread_local uint64_t g_next_source = 0;
 
 uint8_t CodecByteFromName(const std::string& name) {
   if (absl::EqualsIgnoreCase(name, webrtc::kH264CodecName)) {
@@ -45,8 +51,8 @@ uint8_t CodecByteFromName(const std::string& name) {
 
 class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
  public:
-  explicit PassthroughTapVideoDecoder(uint8_t codec_byte)
-      : codec_byte_(codec_byte) {}
+  explicit PassthroughTapVideoDecoder(uint8_t codec_byte, uint64_t source)
+      : codec_byte_(codec_byte), source_(source) {}
 
   bool Configure(const Settings& settings) override {
     settings_ = settings;
@@ -85,13 +91,58 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
           std::chrono::duration_cast<std::chrono::microseconds>(now).count());
     }
 
+    // A decoder belongs to exactly one peer factory. Snapshot callback state under
+    // the native mutex and release it before crossing into Rust (AB-BA prevention).
+    std::optional<EncodedTapCallback> legacy;
+    std::optional<BoundTapCallback> bound;
+    bool request = false;
     {
       std::lock_guard<std::mutex> lock(g_tap_mutex);
-      if (g_tap_enabled.load(std::memory_order_acquire) && g_tap_cb.has_value()) {
-        (*g_tap_cb)(codec_byte_, is_keyframe, width, height, ts_us,
-                    rust::Slice<const uint8_t>(data, size));
+      if (g_tap_enabled.load(std::memory_order_acquire)) {
+        if (source_ == 0) legacy = g_tap_cb;
+        else bound = g_bound_cb;
+        request = g_pending_keyframes.erase(source_) != 0;
       }
     }
+    // Cache H.264 parameter sets per decoder/stream, never across peer factories.
+    // Annex-B NALs may use 3- or 4-byte start codes.
+    std::vector<uint8_t> rebuilt;
+    if (codec_byte_ == 1) {
+      auto prefix = [&](size_t i) -> size_t {
+        if (i + 3 <= size && data[i] == 0 && data[i+1] == 0 && data[i+2] == 1) return 3;
+        if (i + 4 <= size && data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 && data[i+3] == 1) return 4;
+        return 0;
+      };
+      bool sps = false, pps = false;
+      for (size_t i = 0; i + 3 < size;) {
+        const auto start = prefix(i);
+        if (!start) { ++i; continue; }
+        size_t end = i + start + 1;
+        while (end < size && !prefix(end)) ++end;
+        const auto nal = data[i + start] & 31;
+        // Bound parameter set allocation against malformed frames.
+        if (end - i <= 65536 && nal == 7) { sps_ = std::vector<uint8_t>(data + i, data + end); sps = true; }
+        if (end - i <= 65536 && nal == 8) { pps_ = std::vector<uint8_t>(data + i, data + end); pps = true; }
+        i = end;
+      }
+      if (is_keyframe && (!sps || !pps)) {
+        if (!sps_.empty() && !pps_.empty()) {
+          // Prefix both sets in SPS/PPS order, including if just one was missing.
+          rebuilt.insert(rebuilt.end(), sps_.begin(), sps_.end());
+          rebuilt.insert(rebuilt.end(), pps_.begin(), pps_.end());
+          rebuilt.insert(rebuilt.end(), data, data + size);
+        } else {
+          // An undecodable IDR is not a successful frame. Request a new one.
+          return WEBRTC_VIDEO_CODEC_OK_REQUEST_KEYFRAME;
+        }
+      }
+    }
+    const auto* payload = rebuilt.empty() ? data : rebuilt.data();
+    const auto bytes = rebuilt.empty() ? size : rebuilt.size();
+    if (bound) (*bound)(source_, codec_byte_, is_keyframe, width, height, ts_us,
+                        rust::Slice<const uint8_t>(payload, bytes));
+    if (legacy) (*legacy)(codec_byte_, is_keyframe, width, height, ts_us,
+                          rust::Slice<const uint8_t>(payload, bytes));
 
     // Feed a cached 2x2 dummy frame so WebRTC internal stats (framesDecoded /
     // jitterBufferDelay) continue advancing at ~0 CPU cost.
@@ -103,7 +154,7 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
       callback_->Decoded(frame);
     }
 
-    return WEBRTC_VIDEO_CODEC_OK;
+    return request && !is_keyframe ? WEBRTC_VIDEO_CODEC_OK_REQUEST_KEYFRAME : WEBRTC_VIDEO_CODEC_OK;
   }
 
   int32_t RegisterDecodeCompleteCallback(
@@ -126,6 +177,8 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
 
  private:
   uint8_t codec_byte_;
+  const uint64_t source_;
+  std::vector<uint8_t> sps_, pps_;
   Settings settings_;
   webrtc::DecodedImageCallback* callback_ = nullptr;
   webrtc::scoped_refptr<webrtc::I420Buffer> dummy_buffer_;
@@ -139,10 +192,29 @@ void set_encoded_video_tap(bool enabled, EncodedTapCallback cb) {
   g_tap_enabled.store(enabled, std::memory_order_release);
 }
 
+void set_bound_encoded_video_tap(BoundTapCallback cb) {
+  std::lock_guard<std::mutex> lock(g_tap_mutex);
+  g_bound_cb = cb;
+  g_tap_enabled.store(true, std::memory_order_release);
+}
+void set_next_decoder_tap_source(uint64_t source) { g_next_source = source; }
+uint64_t take_next_decoder_tap_source() { const auto source = g_next_source; g_next_source = 0; return source; }
+void request_decoder_keyframe(uint64_t source) {
+  if (source == 0) return;
+  std::lock_guard<std::mutex> lock(g_tap_mutex);
+  g_pending_keyframes.insert(source);
+}
+void forget_decoder_source(uint64_t source) {
+  std::lock_guard<std::mutex> lock(g_tap_mutex);
+  g_pending_keyframes.erase(source);
+}
+
 void clear_encoded_video_tap() {
   std::lock_guard<std::mutex> lock(g_tap_mutex);
   g_tap_enabled.store(false, std::memory_order_release);
   g_tap_cb.reset();
+  g_bound_cb.reset();
+  g_pending_keyframes.clear();
 }
 
 bool is_encoded_video_tap_enabled() {
@@ -165,12 +237,12 @@ std::vector<webrtc::SdpVideoFormat> get_encoded_tap_supported_formats() {
 }
 
 std::unique_ptr<webrtc::VideoDecoder> create_encoded_tap_video_decoder(
-    const webrtc::SdpVideoFormat& format) {
+    const webrtc::SdpVideoFormat& format, uint64_t source) {
   const uint8_t codec = CodecByteFromName(format.name);
   if (codec == 0) {
     return nullptr;
   }
-  return std::make_unique<PassthroughTapVideoDecoder>(codec);
+  return std::make_unique<PassthroughTapVideoDecoder>(codec, source);
 }
 
 }  // namespace livekit_ffi

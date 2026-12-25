@@ -30,6 +30,8 @@ struct TapSubscriber {
     callback: Arc<RwLock<Option<EncodedVideoCallback>>>,
     last_config: Mutex<Option<StreamConfig>>,
     last_keyframe: Mutex<Option<VideoFramePacket>>,
+    owner: Mutex<Option<String>>,
+    sources: Mutex<BTreeMap<String, u64>>,
 }
 
 struct TapRegistry {
@@ -39,6 +41,7 @@ struct TapRegistry {
 
 static TAP_REGISTRY: OnceLock<Mutex<TapRegistry>> = OnceLock::new();
 static NEXT_TAP_SUB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn registry() -> &'static Mutex<TapRegistry> {
     TAP_REGISTRY.get_or_init(|| {
@@ -50,6 +53,7 @@ fn registry() -> &'static Mutex<TapRegistry> {
 }
 
 fn dispatch_tapped_frame(
+    source: u64,
     codec: u8,
     is_keyframe: bool,
     width: u16,
@@ -74,6 +78,16 @@ fn dispatch_tapped_frame(
         };
 
         for sub in reg.subscribers.values() {
+            if source == 0 || sub.share_epoch.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let owner = sub.owner.lock().ok().and_then(|g| g.clone());
+            let expected = owner
+                .as_ref()
+                .and_then(|peer| sub.sources.lock().ok().and_then(|g| g.get(peer).copied()));
+            if expected != Some(source) {
+                continue;
+            }
             let config_changed = match sub.last_config.lock() {
                 Ok(mut last) => {
                     if *last != Some(cfg) {
@@ -112,11 +126,7 @@ fn dispatch_tapped_frame(
                 }
             }
 
-            let cb_opt = sub
-                .callback
-                .read()
-                .ok()
-                .and_then(|guard| guard.clone());
+            let cb_opt = sub.callback.read().ok().and_then(|guard| guard.clone());
             if let Some(cb) = cb_opt {
                 out.push((cb, pkt));
             }
@@ -130,6 +140,7 @@ fn dispatch_tapped_frame(
 }
 
 fn on_native_encoded_frame(
+    source: u64,
     codec: u8,
     is_keyframe: bool,
     width: u16,
@@ -137,7 +148,15 @@ fn on_native_encoded_frame(
     timestamp_us: u64,
     payload: &[u8],
 ) {
-    dispatch_tapped_frame(codec, is_keyframe, width, height, timestamp_us, payload);
+    dispatch_tapped_frame(
+        source,
+        codec,
+        is_keyframe,
+        width,
+        height,
+        timestamp_us,
+        payload,
+    );
 }
 
 /// RAII handle connecting one `MediaEngine` instance to the global
@@ -157,6 +176,8 @@ impl VideoTapHandle {
             callback: Arc::new(RwLock::new(None)),
             last_config: Mutex::new(None),
             last_keyframe: Mutex::new(None),
+            owner: Mutex::new(None),
+            sources: Mutex::new(BTreeMap::new()),
         });
 
         let mut reg = registry().lock().expect("tap registry mutex poisoned");
@@ -164,8 +185,7 @@ impl VideoTapHandle {
         if !reg.native_installed
             || !webrtc_sys::encoded_decoder_tap::ffi::is_encoded_video_tap_enabled()
         {
-            webrtc_sys::encoded_decoder_tap::ffi::set_encoded_video_tap(
-                true,
+            webrtc_sys::encoded_decoder_tap::ffi::set_bound_encoded_video_tap(
                 on_native_encoded_frame,
             );
             reg.native_installed = true;
@@ -188,21 +208,83 @@ impl VideoTapHandle {
                 .lock()
                 .ok()
                 .and_then(|g| g.clone());
-            if let Some(mut pkt) = cached {
-                pkt.share_epoch = self.subscriber.share_epoch.load(Ordering::Acquire);
-                callback(pkt);
+            if let Some(pkt) = cached {
+                if pkt.share_epoch == self.subscriber.share_epoch.load(Ordering::Acquire) {
+                    callback(pkt);
+                }
             }
         }
     }
 
-    pub fn set_share_epoch(&self, epoch: ShareEpoch) {
+    pub fn set_share_owner(&self, epoch: ShareEpoch, owner: Option<&str>) {
+        let _registry = registry().lock().expect("tap registry mutex poisoned");
+        let owner_changed = if let Ok(mut g) = self.subscriber.owner.lock() {
+            let changed = g.as_deref() != owner;
+            *g = owner.map(str::to_owned);
+            changed
+        } else {
+            true
+        };
         let prev = self.subscriber.share_epoch.swap(epoch, Ordering::AcqRel);
-        if prev != epoch {
+        if prev != epoch || owner_changed {
             if let Ok(mut kf_slot) = self.subscriber.last_keyframe.lock() {
                 *kf_slot = None;
             }
         }
         self.reset_stream_config();
+    }
+
+    pub fn set_share_epoch(&self, epoch: ShareEpoch) {
+        let owner = self.subscriber.owner.lock().ok().and_then(|g| g.clone());
+        self.set_share_owner(epoch, owner.as_deref());
+    }
+
+    pub(crate) fn register_source(&self, peer_id: &str) -> u64 {
+        let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut sources) = self.subscriber.sources.lock() {
+            if let Some(old) = sources.insert(peer_id.to_owned(), tag) {
+                webrtc_sys::encoded_decoder_tap::ffi::forget_decoder_source(old);
+            }
+        }
+        self.reset_stream_config();
+        if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
+            *cached = None;
+        }
+        tag
+    }
+
+    pub(crate) fn unregister_source(&self, peer_id: &str) {
+        if let Ok(mut sources) = self.subscriber.sources.lock() {
+            if let Some(tag) = sources.remove(peer_id) {
+                webrtc_sys::encoded_decoder_tap::ffi::forget_decoder_source(tag);
+            }
+        }
+        if self
+            .subscriber
+            .owner
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .as_deref()
+            == Some(peer_id)
+        {
+            self.set_share_owner(0, None);
+        }
+    }
+
+    pub(crate) fn request_remote_keyframe(&self) -> bool {
+        let owner = self.subscriber.owner.lock().ok().and_then(|g| g.clone());
+        let Some(tag) = owner.as_ref().and_then(|peer| {
+            self.subscriber
+                .sources
+                .lock()
+                .ok()
+                .and_then(|g| g.get(peer).copied())
+        }) else {
+            return false;
+        };
+        webrtc_sys::encoded_decoder_tap::ffi::request_decoder_keyframe(tag);
+        true
     }
 
     pub fn share_epoch(&self) -> ShareEpoch {
@@ -323,7 +405,9 @@ pub fn compute_fair_viewer_bitrates(
         }
         return specs
             .iter()
-            .map(|s| ((available_uplink_kbps as u64 * s.min_bitrate_kbps as u64) / total_min) as u32)
+            .map(|s| {
+                ((available_uplink_kbps as u64 * s.min_bitrate_kbps as u64) / total_min) as u32
+            })
             .collect();
     }
 
@@ -409,7 +493,9 @@ pub fn parse_h264_sps_codec_string(annex_b: &[u8]) -> Option<String> {
             let profile_idc = annex_b[nal_start + 1];
             let constraint = annex_b[nal_start + 2];
             let level_idc = annex_b[nal_start + 3];
-            return Some(format!("avc1.{profile_idc:02x}{constraint:02x}{level_idc:02x}"));
+            return Some(format!(
+                "avc1.{profile_idc:02x}{constraint:02x}{level_idc:02x}"
+            ));
         }
         i = nal_start;
     }
@@ -453,30 +539,82 @@ mod tests {
     #[test]
     fn video_tap_sets_keyframe_and_config_reset_on_change() {
         let handle = VideoTapHandle::register(7);
+        let source = handle.register_source("peer-a");
+        handle.set_share_owner(7, Some("peer-a"));
         let received = Arc::new(Mutex::new(Vec::<VideoFramePacket>::new()));
         let rx_clone = Arc::clone(&received);
         handle.set_callback(Some(Arc::new(move |pkt| {
             rx_clone.lock().unwrap().push(pkt);
         })));
 
+        dispatch_tapped_frame(
+            source + 1000000,
+            VIDEO_CODEC_H264_ANNEXB,
+            true,
+            1280,
+            720,
+            1,
+            &[0, 0, 0, 1, 0x65],
+        );
         // Frame 1: initial keyframe -> KEYFRAME | CONFIG_RESET
-        dispatch_tapped_frame(VIDEO_CODEC_H264_ANNEXB, true, 1280, 720, 1000, &[0, 0, 0, 1, 0x65]);
+        dispatch_tapped_frame(
+            source,
+            VIDEO_CODEC_H264_ANNEXB,
+            true,
+            1280,
+            720,
+            1000,
+            &[0, 0, 0, 1, 0x65],
+        );
         // Frame 2: same config delta -> flags == 0
-        dispatch_tapped_frame(VIDEO_CODEC_H264_ANNEXB, false, 1280, 720, 2000, &[0, 0, 0, 1, 0x41]);
+        dispatch_tapped_frame(
+            source,
+            VIDEO_CODEC_H264_ANNEXB,
+            false,
+            1280,
+            720,
+            2000,
+            &[0, 0, 0, 1, 0x41],
+        );
         // Frame 3: resolution change -> CONFIG_RESET
-        dispatch_tapped_frame(VIDEO_CODEC_H264_ANNEXB, true, 1920, 1080, 3000, &[0, 0, 0, 1, 0x65]);
+        dispatch_tapped_frame(
+            source,
+            VIDEO_CODEC_H264_ANNEXB,
+            true,
+            1920,
+            1080,
+            3000,
+            &[0, 0, 0, 1, 0x65],
+        );
         // Frame 4: codec change -> CONFIG_RESET
-        dispatch_tapped_frame(VIDEO_CODEC_HEVC_ANNEXB, true, 1920, 1080, 4000, &[0, 0, 0, 1, 0x40]);
+        dispatch_tapped_frame(
+            source,
+            VIDEO_CODEC_HEVC_ANNEXB,
+            true,
+            1920,
+            1080,
+            4000,
+            &[0, 0, 0, 1, 0x40],
+        );
 
         let frames = received.lock().unwrap();
         assert_eq!(frames.len(), 4);
         assert_eq!(frames[0].share_epoch, 7);
-        assert_eq!(frames[0].flags, VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET);
+        assert_eq!(
+            frames[0].flags,
+            VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET
+        );
         assert_eq!(frames[1].flags, 0);
-        assert_eq!(frames[2].flags, VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET);
+        assert_eq!(
+            frames[2].flags,
+            VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET
+        );
         assert_eq!(frames[2].width, 1920);
         assert_eq!(frames[3].codec, VIDEO_CODEC_HEVC_ANNEXB);
-        assert_eq!(frames[3].flags, VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET);
+        assert_eq!(
+            frames[3].flags,
+            VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET
+        );
 
         // Verify 24B wire header roundtrip
         let wire = frames[0].encode();
@@ -489,7 +627,10 @@ mod tests {
         let b = QualityPresetId::Saver720p30.spec(); // min 350, max 1200
 
         // Plenty of uplink -> both get max
-        assert_eq!(compute_fair_viewer_bitrates(20_000, &[a, b]), vec![10_000, 1_200]);
+        assert_eq!(
+            compute_fair_viewer_bitrates(20_000, &[a, b]),
+            vec![10_000, 1_200]
+        );
 
         // Constrained uplink 6000 kbps:
         // floors = 2000 + 350 = 2350, remaining = 3650

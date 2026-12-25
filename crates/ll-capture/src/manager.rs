@@ -1,6 +1,7 @@
 //! Concrete [`CaptureManager`] implementing [`ll_proto::VideoCapturePort`].
 
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use async_trait::async_trait;
 use ll_proto::ports::CaptureSourceInfo;
@@ -28,6 +29,7 @@ struct ManagerState {
     cached_sources: Vec<CaptureSourceInfo>,
     active_source: Option<CaptureSourceInfo>,
     active_preset: Option<QualityPresetId>,
+    generation: u64,
     frame_callback: Option<FrameCallback>,
     event_callback: Option<CaptureEventCallback>,
 }
@@ -40,6 +42,8 @@ struct ManagerState {
 pub struct CaptureManager<B: CaptureOsBackend> {
     backend: B,
     state: Arc<RwLock<ManagerState>>,
+    next_generation: AtomicU64,
+    operation: tokio::sync::Mutex<()>,
 }
 
 impl CaptureManager<NativeCaptureBackend> {
@@ -67,6 +71,8 @@ impl<B: CaptureOsBackend> CaptureManager<B> {
         Self {
             backend,
             state: Arc::new(RwLock::new(ManagerState::default())),
+            next_generation: AtomicU64::new(1),
+            operation: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -152,24 +158,44 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         source_id: &str,
         preset: QualityPresetId,
     ) -> Result<CaptureSourceInfo, LlError> {
+        let _operation = self.operation.lock().await;
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_event = Arc::clone(&closed);
         let state_for_frame = Arc::clone(&self.state);
+        let pending_frame = Arc::new(StdMutex::new(None));
+        let pending_cb = Arc::clone(&pending_frame);
+        let initialized = Arc::new(AtomicBool::new(false));
+        let initialized_cb = Arc::clone(&initialized);
         let on_frame: FrameCallback = Arc::new(move |frame: CapturedRawFrame| {
-            let cb = state_for_frame
-                .read()
-                .ok()
-                .and_then(|g| g.frame_callback.clone());
+            let cb = state_for_frame.read().ok().and_then(|g| {
+                if g.generation == generation {
+                    g.frame_callback.clone()
+                } else {
+                    None
+                }
+            });
             if let Some(callback) = cb {
                 callback(frame);
+            } else if !initialized_cb.load(Ordering::Acquire) {
+                // Startup frames are not forwarded until successful commit; keep only latest.
+                if let Ok(mut pending) = pending_cb.lock() {
+                    *pending = Some(frame);
+                }
             }
         });
 
         let state_for_event = Arc::clone(&self.state);
         let on_event: CaptureEventCallback = Arc::new(move |event: CaptureEvent| {
+            closed_event.store(true, Ordering::Release);
             let cb = {
                 let mut guard = match state_for_event.write() {
                     Ok(g) => g,
                     Err(_) => return,
                 };
+                if guard.generation != generation {
+                    return;
+                }
                 match event {
                     CaptureEvent::SourceClosed {
                         source_id: ref closed_id,
@@ -182,6 +208,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
                         {
                             guard.active_source = None;
                             guard.active_preset = None;
+                            guard.generation = 0;
                         }
                         guard.cached_sources.retain(|s| s.id != *closed_id);
                     }
@@ -198,10 +225,19 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
             .start_capture(source_kind, source_id, preset, on_frame, on_event)
             .await?;
 
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned"))?;
+        let mut guard = self.state.write().map_err(|_| {
+            LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned")
+        })?;
+        if closed.load(Ordering::Acquire) {
+            guard.active_source = None;
+            guard.active_preset = None;
+            guard.generation = 0;
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "capture source closed during initialization",
+            ));
+        }
+        guard.generation = generation;
         guard.active_source = Some(source.clone());
         guard.active_preset = Some(preset);
         if let Some(existing) = guard
@@ -214,15 +250,27 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
             guard.cached_sources.push(source.clone());
         }
 
+        initialized.store(true, Ordering::Release);
+        let cb = guard.frame_callback.clone();
+        drop(guard);
+        if let (Some(callback), Some(frame)) =
+            (cb, pending_frame.lock().ok().and_then(|mut g| g.take()))
+        {
+            callback(frame);
+        }
         Ok(source)
     }
 
     async fn stop_capture(&self) -> Result<(), LlError> {
+        let _operation = self.operation.lock().await;
+        // Invalidate before asynchronous OS teardown so no late frame is delivered.
+        if let Ok(mut guard) = self.state.write() {
+            guard.generation = 0;
+        }
         self.backend.stop_capture().await?;
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned"))?;
+        let mut guard = self.state.write().map_err(|_| {
+            LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned")
+        })?;
         guard.active_source = None;
         guard.active_preset = None;
         Ok(())
@@ -250,7 +298,8 @@ mod tests {
 
     #[tokio::test]
     async fn mock_multi_monitor_negative_coord_listing_and_anti_mirror() {
-        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        let manager =
+            CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
         let sources = manager.list_sources().await.expect("list sources");
 
         let left_2k = sources
@@ -344,7 +393,8 @@ mod tests {
 
     #[tokio::test]
     async fn start_stop_capture_lifecycle_and_frame_delivery() {
-        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        let manager =
+            CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
         let frames: Arc<Mutex<Vec<CapturedRawFrame>>> = Arc::new(Mutex::new(Vec::new()));
         let frames_sink = Arc::clone(&frames);
         manager.set_frame_callback(Some(Arc::new(move |frame| {
@@ -379,7 +429,9 @@ mod tests {
         }
 
         // Switching capture source to left 2K with I420 format
-        manager.backend().set_frame_format(crate::backend::RawFrameFormat::I420);
+        manager
+            .backend()
+            .set_frame_format(crate::backend::RawFrameFormat::I420);
         let switched = manager
             .start_capture(
                 ShareSourceKind::Display,
@@ -410,7 +462,8 @@ mod tests {
 
     #[tokio::test]
     async fn source_closed_event_clears_active_capture() {
-        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        let manager =
+            CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
         let events: Arc<Mutex<Vec<CaptureEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_sink = Arc::clone(&events);
         manager.set_event_callback(Some(Arc::new(move |ev| {
@@ -442,7 +495,8 @@ mod tests {
 
     #[tokio::test]
     async fn source_not_found_and_permission_denied_errors() {
-        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        let manager =
+            CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
 
         // Unknown source ID
         let err = manager
@@ -488,7 +542,10 @@ mod tests {
             .list_sources()
             .await
             .expect("native macOS source listing should succeed");
-        for src in sources.iter().filter(|s| s.kind == ShareSourceKind::Display) {
+        for src in sources
+            .iter()
+            .filter(|s| s.kind == ShareSourceKind::Display)
+        {
             assert_eq!(src.bounds.coord_space, DisplayCoordSpace::MacGlobalPt);
             assert!(src.bounds.width > 0 && src.bounds.height > 0);
         }
