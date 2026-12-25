@@ -31,8 +31,8 @@ export function ImageLightboxModal() {
   const handleSave = async () => {
     if (!lightboxMsgId) return;
     try {
-      await ipcClient.chatSaveImage(lightboxMsgId);
-      showToast("图片已保存", "success");
+      const savedPath = await ipcClient.chatSaveImage(lightboxMsgId);
+      if (savedPath) showToast(`图片已保存至 ${savedPath}`, "success");
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
     }

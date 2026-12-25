@@ -857,9 +857,9 @@ export const ipcClient = {
     await invoke("chat_retry_or_delete", { msgId, action });
   },
 
-  async chatSaveImage(msgId: string): Promise<void> {
-    if (!isTauriRuntime()) return;
-    await invoke("chat_save_image", { msgId });
+  async chatSaveImage(msgId: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string | null>("chat_save_image", { msgId });
   },
 
   // --- Screen Share & Video Channel ---
@@ -1040,11 +1040,7 @@ export const ipcClient = {
     if (!isTauriRuntime()) {
       return mockBackend.sendCtrlInput(event);
     }
-    try {
-      await invoke("ctrl_send_input", { event });
-    } catch {
-      // Gracefully tolerate if native input channel is handled separately
-    }
+    await invoke("ctrl_send_input", { event });
   },
 
   // --- Diagnostics, Permissions & Updater ---
@@ -1093,9 +1089,9 @@ export const ipcClient = {
     await invoke("updater_cancel");
   },
 
-  async updaterInstall(): Promise<void> {
+  async updaterInstall(confirmedInRoom = false): Promise<void> {
     if (!isTauriRuntime()) return;
-    await invoke("updater_install");
+    await invoke("updater_install", { confirmedInRoom });
   },
 
   // --- Wave 3 Extensions (Gamepad, File Transfer, Ping Probe, Invites, Crash Reports) ---

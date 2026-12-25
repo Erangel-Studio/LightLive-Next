@@ -1,5 +1,9 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ipcClient } from "../ipc/client";
+import { ChatPanel } from "../components/ChatPanel";
+import { SourcePickerModal } from "../components/modals/SourcePickerModal";
+import { ShareDetailsModal } from "../components/modals/ShareDetailsModal";
 import { INITIAL_UI_SNAPSHOT, type AppUiSnapshot, type PeerSummary } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
 import { FullscreenStage } from "../views/FullscreenStage";
@@ -128,6 +132,62 @@ describe("V1 Views smoke tests", () => {
     fireEvent.click(screen.getByRole("button", { name: "进入房间" }));
 
     expect(screen.getByRole("alert")).toHaveTextContent("房间密钥至少需要 6 位字符");
+  });
+
+  it("locks join immediately before a backend connecting event, including repeated submit", async () => {
+    let finish!: () => void;
+    const join = vi.spyOn(ipcClient, "roomJoin").mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+    render(<LobbyView />);
+    const button = screen.getByRole("button", { name: "进入房间" });
+    fireEvent.submit(button.closest("form")!);
+    fireEvent.submit(button.closest("form")!);
+    expect(join).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "连接中…" })).toBeDisabled();
+    await act(async () => finish());
+    join.mockRestore();
+  });
+
+  it("does not submit IME confirmation, retains failed draft across view remount, clears on leave", async () => {
+    useAppStore.getState().setSnapshot(buildRoomSnapshot({}));
+    const send = vi.spyOn(ipcClient, "chatSendText").mockRejectedValue(new Error("offline"));
+    const first = render(<ChatPanel />);
+    const input = screen.getByRole("textbox", { name: "聊天消息输入框" });
+    fireEvent.change(input, { target: { value: "你好" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(send).toHaveBeenCalledWith("你好"));
+    expect(input).toHaveValue("你好");
+    first.unmount();
+    render(<ChatPanel />);
+    expect(screen.getByRole("textbox", { name: "聊天消息输入框" })).toHaveValue("你好");
+    act(() => useAppStore.getState().setSnapshot(structuredClone(INITIAL_UI_SNAPSHOT)));
+    expect(screen.getByRole("textbox", { name: "聊天消息输入框" })).toHaveValue("");
+    send.mockRestore();
+  });
+
+  it("does not reuse stale share sources after a failed enumeration", async () => {
+    const list = vi.spyOn(ipcClient, "shareListSources")
+      .mockResolvedValueOnce([{ id: "synthetic", name: "测试窗口", kind: "window", isPrimary: false, bounds: {x: 0, y: 0, width: 800, height: 600, coordSpace: "mac_global_pt"}, scaleFactorPct: 100, thumbDataUrl: null }])
+      .mockRejectedValueOnce(new Error("enumeration failed"));
+    useAppStore.getState().openModal("source_picker");
+    render(<SourcePickerModal />);
+    await screen.findByRole("radio", { name: /测试窗口/ });
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    act(() => useAppStore.getState().openModal("source_picker"));
+    expect(screen.getByRole("button", { name: "开始共享" })).toBeDisabled();
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("radio", { name: /测试窗口/ })).not.toBeInTheDocument();
+    list.mockRestore();
+  });
+
+  it("never reports stable video while the active share has no frames", () => {
+    useAppStore.getState().setSnapshot(buildRoomSnapshot({ sharing: true }));
+    useAppStore.getState().setMediaStats({ connectionType: "direct", rttMs: 1, lossPct: 0, width: 2, height: 2, fps: 0, bitrateKbps: 0, qualityState: "stable" });
+    useAppStore.getState().openModal("details");
+    render(<ShareDetailsModal />);
+    expect(screen.queryByText(/流畅稳定/)).not.toBeInTheDocument();
+    expect(screen.getByText(/等待有效画面/)).toBeInTheDocument();
   });
 
   it("renders RoomWorkbench in solo voice-only state with 1-click copy key & empty chat", () => {

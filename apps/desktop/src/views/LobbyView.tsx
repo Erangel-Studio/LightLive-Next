@@ -7,7 +7,7 @@ import {
   KeyRound,
   RefreshCw,
 } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ThemeSwitcher } from "../components/ThemeSwitcher";
 import { ipcClient } from "../ipc/client";
 import { ERROR_MESSAGES_ZH, extractErrorMessage } from "../ipc/types";
@@ -33,7 +33,12 @@ export function LobbyView() {
     setNickname(settings.selfNickname);
   }, [settings.selfNickname]);
 
-  const isConnecting = snapshot.phase === "connecting";
+  const joinGeneration = useRef(0);
+  const joinPending = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const isConnecting = snapshot.phase === "connecting" || submitting;
+  useEffect(() => () => { joinGeneration.current += 1; }, []);
   const hasUpdate = snapshot.updater.status === "available";
 
   const handleGenerateKey = async () => {
@@ -66,6 +71,7 @@ export function LobbyView() {
 
   const handleJoin = async (e?: FormEvent) => {
     if (e) e.preventDefault();
+    if (joinPending.current || useAppStore.getState().snapshot.phase !== "lobby") return;
     const trimmedKey = lobbyDraftKey.trim();
     if (trimmedKey.length > 0 && Array.from(trimmedKey).length < 6) {
       setKeyValidationError(ERROR_MESSAGES_ZH.LL_E_KEY_TOO_SHORT);
@@ -74,6 +80,9 @@ export function LobbyView() {
     setKeyValidationError(null);
     setLobbyError(null);
 
+    joinPending.current = true;
+    setSubmitting(true);
+    const generation = ++joinGeneration.current;
     const trimmedNick = nickname.trim();
     if (trimmedNick !== settings.selfNickname) {
       void ipcClient
@@ -88,12 +97,31 @@ export function LobbyView() {
         nickname: trimmedNick || undefined,
       });
     } catch (err) {
-      setLobbyError(extractErrorMessage(err));
+      if (generation === joinGeneration.current) setLobbyError(extractErrorMessage(err));
+    } finally {
+      if (generation === joinGeneration.current) {
+        joinPending.current = false;
+        setSubmitting(false);
+      }
     }
   };
 
   const handleCancelJoin = async () => {
-    await ipcClient.roomCancelJoin().catch(() => {});
+    if (cancelling) return;
+    const generation = ++joinGeneration.current;
+    setCancelling(true);
+    try {
+      await ipcClient.roomCancelJoin();
+      setLobbyError(null);
+    } catch (err) {
+      setLobbyError(extractErrorMessage(err));
+    } finally {
+      if (generation === joinGeneration.current) {
+        joinPending.current = false;
+        setSubmitting(false);
+        setCancelling(false);
+      }
+    }
   };
 
   return (
@@ -277,6 +305,7 @@ export function LobbyView() {
                 <button
                   type="button"
                   className="ll-btn"
+                  disabled={cancelling}
                   onClick={() => void handleCancelJoin()}
                 >
                   取消连接

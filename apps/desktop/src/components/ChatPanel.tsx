@@ -77,7 +77,11 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
   const setLightboxMsgId = useAppStore((s) => s.setLightboxMsgId);
   const showToast = useAppStore((s) => s.showToast);
 
-  const [draft, setDraft] = useState("");
+  const draft = useAppStore((s) => s.chatDraft);
+  const setDraft = useAppStore((s) => s.setChatDraft);
+  const sending = useAppStore((s) => s.chatSending);
+  const setSending = useAppStore((s) => s.setChatSending);
+  const composing = useRef(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
@@ -138,7 +142,7 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
   };
 
   const sendText = async () => {
-    if (!canCompose) return;
+    if (!canCompose || useAppStore.getState().chatSending) return;
     const trimmed = draft.trim();
     if (trimmed.length === 0) return;
     if (Array.from(trimmed).length > MAX_TEXT_CHARS) {
@@ -146,11 +150,16 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
       return;
     }
     setInlineError(null);
-    setDraft("");
+    setSending(true);
+    const room = snapshot.imgBaseUrl;
     try {
       await ipcClient.chatSendText(trimmed);
+      const current = useAppStore.getState();
+      if (current.snapshot.imgBaseUrl === room && current.chatDraft === draft) setDraft("");
     } catch (err) {
       setInlineError(extractErrorMessage(err));
+    } finally {
+      if (useAppStore.getState().snapshot.imgBaseUrl === room) setSending(false);
     }
   };
 
@@ -177,7 +186,7 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !composing.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       void sendText();
     }
@@ -353,6 +362,8 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
             setDraft(e.target.value);
             if (inlineError) setInlineError(null);
           }}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           placeholder={
@@ -394,7 +405,7 @@ export function ChatPanel({ headerRight }: ChatPanelProps) {
           <button
             type="button"
             className="ll-btn sm primary"
-            disabled={!canCompose || draft.trim().length === 0}
+            disabled={!canCompose || sending || draft.trim().length === 0}
             onClick={() => void sendText()}
           >
             <Send size={13} strokeWidth={1.75} aria-hidden="true" />

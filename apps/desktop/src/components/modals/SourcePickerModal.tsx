@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { Monitor, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ipcClient } from "../../ipc/client";
 import {
   extractErrorMessage,
@@ -21,27 +21,41 @@ export function SourcePickerModal() {
   const [selectedId, setSelectedId] = useState<string>("");
   const [withAudio, setWithAudio] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState(false);
+  const submitLock = useRef(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
     if (!open) return;
     let active = true;
+    setSources([]);
+    setSelectedId("");
+    setLoading(true);
+    setLoadError(null);
     void ipcClient.shareListSources().then((list) => {
       if (!active) return;
       setSources(list);
-      if (list[0]) {
-        setSelectedId(list[0].id);
-      }
+      setSelectedId(list[0]?.id ?? "");
+    }).catch((err) => {
+      if (active) setLoadError(extractErrorMessage(err));
+    }).finally(() => {
+      if (active) setLoading(false);
     });
     return () => {
       active = false;
+      setSources([]);
+      setSelectedId("");
+      setLoading(true);
     };
-  }, [open]);
+  }, [open, refresh, mode, swapId]);
 
-  const selectedSource = sources.find((s) => s.id === selectedId) ?? sources[0] ?? null;
+  const selectedSource = loading || loadError ? null : sources.find((s) => s.id === selectedId) ?? null;
   const presetSpec = getPresetSpec(selectedPreset);
 
   const handleConfirm = async () => {
-    if (!selectedSource) return;
+    if (!selectedSource || submitLock.current) return;
+    submitLock.current = true;
     setSubmitting(true);
     try {
       if (mode === "switch") {
@@ -73,11 +87,13 @@ export function SourcePickerModal() {
     } catch (err) {
       showToast(extractErrorMessage(err), "error");
     } finally {
+      submitLock.current = false;
       setSubmitting(false);
     }
   };
 
   const handleCancel = async () => {
+    if (submitLock.current) return;
     if (mode === "swap_commit" && swapId) {
       await ipcClient.shareSwapCancel(swapId).catch(() => {});
     }
@@ -127,6 +143,10 @@ export function SourcePickerModal() {
               <span>共享完整显示器时将自动隐藏本机镜像回显</span>
             </div>
 
+            {loading && <div role="status">正在获取可共享画面…</div>}
+            {loadError && <div role="alert" className="ll-field-error">无法获取共享画面：{loadError}</div>}
+            {!loading && !loadError && sources.length === 0 && <div role="status">暂无可共享画面，请检查录屏权限。</div>}
+            {!loading && <button className="ll-btn sm" type="button" disabled={submitting} onClick={() => setRefresh((n) => n + 1)}>重新获取画面列表</button>}
             <div className="ll-source-grid" role="radiogroup" aria-label="可共享的画面列表">
               {sources.map((src) => {
                 const selected = src.id === selectedSource?.id;
@@ -184,7 +204,7 @@ export function SourcePickerModal() {
             <button
               type="button"
               className="ll-btn primary"
-              disabled={!selectedSource || submitting}
+              disabled={!selectedSource || submitting || loading}
               onClick={() => void handleConfirm()}
             >
               {mode === "switch" ? "确认切换" : "开始共享"}

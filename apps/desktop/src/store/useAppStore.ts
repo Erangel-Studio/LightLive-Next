@@ -83,6 +83,8 @@ export interface AppStoreState {
   sharePresetMenuOpen: boolean;
   selectedPreset: QualityPresetId;
   unreadChatCount: number;
+  chatDraft: string;
+  chatSending: boolean;
   localPreviewExpanded: boolean;
   decoderStallNotice: boolean;
 
@@ -128,6 +130,8 @@ export interface AppStoreState {
   setLocalPreviewExpanded: (expanded: boolean) => void;
   setDecoderStallNotice: (visible: boolean) => void;
   clearUnreadChat: () => void;
+  setChatDraft: (draft: string) => void;
+  setChatSending: (sending: boolean) => void;
 
   setLobbyDraftKey: (key: string) => void;
   setLobbyError: (err: string | null) => void;
@@ -178,6 +182,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   sharePresetMenuOpen: false,
   selectedPreset: "office_1080p30",
   unreadChatCount: 0,
+  chatDraft: "",
+  chatSending: false,
   localPreviewExpanded: false,
   decoderStallNotice: false,
 
@@ -260,6 +266,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ? false
           : prev.decoderStallNotice,
       unreadChatCount: nextUnread,
+      chatDraft: next.phase === "lobby" ? "" : prev.chatDraft,
+      chatSending: next.phase === "lobby" ? false : prev.chatSending,
     });
   },
 
@@ -334,6 +342,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setLocalPreviewExpanded: (expanded) => set({ localPreviewExpanded: expanded }),
   setDecoderStallNotice: (visible) => set({ decoderStallNotice: visible }),
   clearUnreadChat: () => set({ unreadChatCount: 0 }),
+  setChatDraft: (draft) => set({ chatDraft: draft }),
+  setChatSending: (sending) => set({ chatSending: sending }),
 
   setLobbyDraftKey: (key) => set({ lobbyDraftKey: key }),
   setLobbyError: (err) => set({ lobbyError: err }),
@@ -459,6 +469,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       sharePresetMenuOpen: false,
       selectedPreset: "office_1080p30",
       unreadChatCount: 0,
+  chatDraft: "",
+  chatSending: false,
       localPreviewExpanded: false,
       decoderStallNotice: false,
       lobbyDraftKey: "",
