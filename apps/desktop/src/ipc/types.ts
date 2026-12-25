@@ -562,6 +562,7 @@ export interface EntryRejectedPayload { requestId: string; reason: string }
 export interface EntryResolvedPayload { requestId: string; decision: "approved" | "denied" | "expired" | "cancelled" }
 
 export interface NativeV3Status {
+  lastError?: string | null;
   peers: Record<string, { localEnabled: boolean; remoteEnabled: boolean }>;
   inbound: Array<{ transferId: string; peerId: string; fileName: string; byteLen: number; receivedBytes: number; state: "offered" | "receiving" | "manualSaveRequired"; requiresManualWarning: boolean }>;
   outbound: Array<{ transferId: string; peerId: string; fileName: string; byteLen: number; sentBytes: number; state: "offered" | "sending" | "awaitingReceipt" | "complete" | "rejected" | "failed" }>;

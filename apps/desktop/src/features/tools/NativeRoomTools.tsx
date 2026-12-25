@@ -106,6 +106,7 @@ export function NativeRoomTools() {
             <Dialog.Close asChild><button type="button" className="ll-btn sm" aria-label="关闭房间工具">关闭</button></Dialog.Close>
           </div>
           <div className="ll-modal-body">
+            {status?.lastError && <div role="alert" className="ll-field-error">{status.lastError}</div>}
             {error && <div role="alert" className="ll-field-error">房间工具暂不可用：{error}</div>}
             {!status && !error && <div role="status">正在获取房间工具状态…</div>}
             {status && isFileModal && <>

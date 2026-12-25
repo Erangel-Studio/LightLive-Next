@@ -69,6 +69,12 @@ export function WebCodecsCanvas({
     };
 
     let disposed = false;
+    const requestKeyframe = (minimumInterval = PLI_THROTTLE_MS) => {
+      const now = Date.now();
+      if (disposed || expectedEpochRef.current !== shareEpoch || now - decoderRef.lastPliAtMs < minimumInterval) return;
+      decoderRef.lastPliAtMs = now;
+      void ipcClient.videoRequestKeyframe(shareEpoch).catch(() => {});
+    };
 
     const closeDecoder = () => {
       if (decoderRef.decoder) {
@@ -140,7 +146,8 @@ export function WebCodecsCanvas({
           },
           error: () => {
             decoderRef.awaitingKeyframe = true;
-            void ipcClient.videoRequestKeyframe(decoderRef.shareEpoch).catch(() => {});
+            updateFrameState(false);
+            requestKeyframe();
           },
         });
       }
@@ -190,7 +197,7 @@ export function WebCodecsCanvas({
       } catch {
         decoderRef.awaitingKeyframe = true;
         updateFrameState(false);
-        void ipcClient.videoRequestKeyframe(shareEpoch).catch(() => {});
+        requestKeyframe();
         return;
       }
       if (!decoder || decoder.state !== "configured") {
@@ -199,11 +206,7 @@ export function WebCodecsCanvas({
 
       // Backpressure guard: drop delta frames when queue > 2 and request PLI keyframe
       if (!pkt.isKeyframe && decoder.decodeQueueSize > DECODE_QUEUE_BACKPRESSURE_LIMIT) {
-        const now = Date.now();
-        if (now - decoderRef.lastPliAtMs >= PLI_THROTTLE_MS) {
-          decoderRef.lastPliAtMs = now;
-          void ipcClient.videoRequestKeyframe(pkt.shareEpoch).catch(() => {});
-        }
+        requestKeyframe();
         return;
       }
 
@@ -219,7 +222,7 @@ export function WebCodecsCanvas({
         }
       } catch {
         decoderRef.awaitingKeyframe = true;
-        void ipcClient.videoRequestKeyframe(pkt.shareEpoch).catch(() => {});
+        requestKeyframe();
       }
     };
 
@@ -230,18 +233,14 @@ export function WebCodecsCanvas({
       } else {
         unlisten = fn;
         // Request an immediate keyframe on attach in case the initial IDR arrived before mount.
-        void ipcClient.videoRequestKeyframe(expectedEpochRef.current).catch(() => {});
+        requestKeyframe();
       }
     }).catch(() => { if (!disposed) setWaitingTooLong(true); });
 
     // Periodic keyframe nudge while awaiting first IDR, plus 2,000 ms decoder stall detector
     const stallTimer = setInterval(() => {
       if (decoderRef.awaitingKeyframe) {
-        const now = Date.now();
-        if (now - decoderRef.lastPliAtMs >= 1_200) {
-          decoderRef.lastPliAtMs = now;
-          void ipcClient.videoRequestKeyframe(expectedEpochRef.current).catch(() => {});
-        }
+        requestKeyframe(1_200);
       }
       const stalledMs = Date.now() - (decoderRef.lastDecodedFrameAtMs || startedAt);
       if (stalledMs >= DECODER_STALL_THRESHOLD_MS) {

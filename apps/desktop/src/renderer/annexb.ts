@@ -52,7 +52,8 @@ export function parseVideoFramePacket(data: Uint8Array): ParsedVideoFramePacket 
   const timestampBig = view.getBigUint64(12, true);
   const payloadLen = view.getUint32(20, true);
 
-  if (data.byteLength !== VIDEO_FRAME_HEADER_LEN + payloadLen) {
+  if (width === 0 || height === 0 || payloadLen === 0 || timestampBig > BigInt(Number.MAX_SAFE_INTEGER) ||
+      data.byteLength !== VIDEO_FRAME_HEADER_LEN + payloadLen) {
     return null;
   }
 
