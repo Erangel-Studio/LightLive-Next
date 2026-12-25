@@ -377,7 +377,15 @@ mod tests {
         })));
         let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel(8);
         let expected_peer_a = peer_a.clone();
+        let audio_observed = Arc::new(std::sync::Mutex::new((0usize, 0u32, 0u32, 0u16)));
+        let observe_audio = Arc::clone(&audio_observed);
         engine_b.set_remote_audio_callback(Some(Arc::new(move |peer, pcm, rate, channels| {
+            if let Ok(mut observed) = observe_audio.lock() {
+                observed.0 += 1;
+                observed.1 = rate;
+                observed.2 = channels;
+                observed.3 = observed.3.max(pcm.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0));
+            }
             if peer == &expected_peer_a
                 && rate == 48_000
                 && channels == 1
@@ -518,18 +526,14 @@ mod tests {
         let mut got_video = false;
         let mut got_audio = false;
         let mut frame_index = 0u64;
+        let mut tick_index = 0u64;
         let mut submitted_video = 0usize;
         let mut submitted_audio = 0usize;
         let origin_us = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let mut media_tick = tokio::time::interval(Duration::from_millis(10));
+        media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while tokio::time::Instant::now() < deadline && !(got_video && got_audio) {
-            // libwebrtc may adapt/drop individual frames at its configured rate.
-            // Verify end-to-end output rather than requiring every call to be accepted.
-            submitted_video += usize::from(engine_a.push_bgra_video_frame(
-                width, height, &bgra, origin_us + (frame_index + 1) * 33_333,
-            ));
-            submitted_audio += usize::from(engine_a.push_mic_audio_frame(&tone).await);
-            frame_index += 1;
             while let Ok(packet) = video_rx.try_recv() {
                 assert_eq!(packet.share_epoch, epoch1);
                 if packet.width == width as u16
@@ -555,13 +559,24 @@ mod tests {
                         apply_inbound_rtc_signal(&engine_b, &env).await;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                _ = media_tick.tick() => {
+                    // Real-time PCM source needs 480 samples every 10 ms; video ~33 ms.
+                    submitted_audio += usize::from(engine_a.push_mic_audio_frame(&tone).await);
+                    if tick_index % 3 == 0 {
+                        submitted_video += usize::from(engine_a.push_bgra_video_frame(
+                            width, height, &bgra, origin_us + (frame_index + 1) * 33_333,
+                        ));
+                        frame_index += 1;
+                    }
+                    tick_index += 1;
+                }
             }
         }
         if !(got_video && got_audio && submitted_video > 0 && submitted_audio > 0) {
             engine_a.shutdown_all().await;
             engine_b.shutdown_all().await;
-            panic!("real synthetic media failed: video={got_video} accepted={submitted_video}, audio={got_audio} accepted={submitted_audio}");
+            let observed = *audio_observed.lock().unwrap();
+            panic!("real synthetic media failed: video={got_video} accepted={submitted_video}, audio={got_audio} accepted={submitted_audio}; callback frames/rate/channels/peak={observed:?}");
         }
 
         sess_a.apply_coord_snapshot(snap_share);
