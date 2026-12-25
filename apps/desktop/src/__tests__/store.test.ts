@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ipcClient } from "../ipc/client";
 import { INITIAL_UI_SNAPSHOT, type AppUiSnapshot } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
 
@@ -64,6 +65,45 @@ describe("useAppStore invariants", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("drops media/audio from an old session and clears state on reconnect", () => {
+    const store = useAppStore.getState();
+    const snap = makeActiveSnapshot({ imgBaseUrl: "session-a" });
+    store.setSnapshot(snap);
+    const stats = { roomSessionId: "session-a", connectionType: "direct" as const, rttMs: 120, lossPct: 0, width: 1920, height: 1080, fps: 30, bitrateKbps: 2000, qualityState: "stable" as const, shareEpoch: 1 };
+    store.setMediaStats(stats);
+    store.setAudioLevels({ roomSessionId: "session-a", selfRms: .5, selfSpeaking: true, peerSpeaking: {} });
+    expect(useAppStore.getState().mediaStats?.rttMs).toBe(120);
+    store.setSnapshot({ ...snap, phase: "reconnecting" });
+    expect(useAppStore.getState().mediaStats).toBeNull();
+    expect(useAppStore.getState().audioLevels.selfSpeaking).toBe(false);
+    store.setSnapshot({ ...snap, imgBaseUrl: "session-b" });
+    store.setMediaStats(stats);
+    store.setAudioLevels({ roomSessionId: "session-a", selfRms: .5, selfSpeaking: true, peerSpeaking: {} });
+    expect(useAppStore.getState().mediaStats).toBeNull();
+    expect(useAppStore.getState().audioLevels.selfSpeaking).toBe(false);
+  });
+
+  it("does not enter native fullscreen if IPC rejects and reflects actual OS state", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    const setFullscreen = vi.spyOn(ipcClient, "windowSetFullscreen").mockRejectedValueOnce(new Error("not permitted")).mockResolvedValueOnce(true);
+    try {
+      const store = useAppStore.getState();
+      store.setSnapshot(makeActiveSnapshot());
+      store.setFullscreen(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useAppStore.getState().isFullscreen).toBe(false);
+      store.setFullscreen(true);
+      await Promise.resolve();
+      expect(useAppStore.getState().isFullscreen).toBe(true);
+      store.syncFullscreen(false);
+      expect(useAppStore.getState().isFullscreen).toBe(false);
+    } finally {
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+      setFullscreen.mockRestore();
+    }
   });
 
   it("enforces strict 4-level Escape priority stack without fall-through", () => {

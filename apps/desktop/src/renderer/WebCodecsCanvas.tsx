@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useAppStore } from "../store/useAppStore";
 import { ipcClient } from "../ipc/client";
 import {
   parseVideoFramePacket,
@@ -24,6 +25,7 @@ export function WebCodecsCanvas({
 }: WebCodecsCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
+  const [waitingTooLong, setWaitingTooLong] = useState(false);
 
   const expectedEpochRef = useRef(shareEpoch);
   expectedEpochRef.current = shareEpoch;
@@ -35,6 +37,15 @@ export function WebCodecsCanvas({
   onDecoderStallRef.current = onDecoderStall;
 
   useEffect(() => {
+    setHasFrame(false);
+    setWaitingTooLong(false);
+    const startedAt = Date.now();
+    const updateFrameState = (available: boolean) => {
+      if (!disposed) {
+        setHasFrame(available);
+        useAppStore.getState().setVideoFrameAvailable(shareEpoch, available);
+      }
+    };
     const decoderRef: {
       decoder: VideoDecoder | null;
       codec: string | null;
@@ -101,6 +112,7 @@ export function WebCodecsCanvas({
         decoderRef.decoder = new VideoDecoder({
           output: (frame) => {
             try {
+              if (disposed || expectedEpochRef.current !== shareEpoch) return;
               const target = canvasRef.current;
               if (target) {
                 const dw = frame.displayWidth || target.width;
@@ -110,15 +122,17 @@ export function WebCodecsCanvas({
                   target.height = dh;
                 }
                 const ctx = target.getContext("2d");
-                if (ctx) {
-                  ctx.drawImage(frame, 0, 0, target.width, target.height);
-                }
+                if (!ctx || dw <= 2 || dh <= 2) return;
+                ctx.drawImage(frame, 0, 0, target.width, target.height);
               }
+              if (!target) return;
               decoderRef.lastDecodedFrameAtMs = Date.now();
               decoderRef.stallReported = false;
-              if (!disposed) {
-                setHasFrame(true);
-              }
+              updateFrameState(true);
+              setWaitingTooLong(false);
+            } catch {
+              updateFrameState(false);
+              setWaitingTooLong(true);
             } finally {
               // Mandatory GPU texture release
               frame.close();
@@ -126,7 +140,7 @@ export function WebCodecsCanvas({
           },
           error: () => {
             decoderRef.awaitingKeyframe = true;
-            void ipcClient.videoRequestKeyframe(decoderRef.shareEpoch);
+            void ipcClient.videoRequestKeyframe(decoderRef.shareEpoch).catch(() => {});
           },
         });
       }
@@ -151,15 +165,8 @@ export function WebCodecsCanvas({
       const pkt = parseVideoFramePacket(raw);
       if (!pkt) return;
 
-      // Drop stale share_epoch packets
-      if (pkt.shareEpoch < expectedEpochRef.current || pkt.shareEpoch < decoderRef.shareEpoch) {
-        return;
-      }
-
-      if (pkt.shareEpoch > decoderRef.shareEpoch) {
-        decoderRef.shareEpoch = pkt.shareEpoch;
-        decoderRef.awaitingKeyframe = true;
-      }
+      // Never render packets for a future owner/epoch before authoritative state.
+      if (pkt.shareEpoch !== shareEpoch || expectedEpochRef.current !== shareEpoch) return;
 
       if (decoderRef.awaitingKeyframe && !pkt.isKeyframe) {
         return;
@@ -177,12 +184,15 @@ export function WebCodecsCanvas({
         return;
       }
 
-      const decoder = ensureDecoder(
-        codecStr,
-        pkt.width,
-        pkt.height,
-        pkt.configReset,
-      );
+      let decoder: VideoDecoder | null;
+      try {
+        decoder = ensureDecoder(codecStr, pkt.width, pkt.height, pkt.configReset);
+      } catch {
+        decoderRef.awaitingKeyframe = true;
+        updateFrameState(false);
+        void ipcClient.videoRequestKeyframe(shareEpoch).catch(() => {});
+        return;
+      }
       if (!decoder || decoder.state !== "configured") {
         return;
       }
@@ -192,7 +202,7 @@ export function WebCodecsCanvas({
         const now = Date.now();
         if (now - decoderRef.lastPliAtMs >= PLI_THROTTLE_MS) {
           decoderRef.lastPliAtMs = now;
-          void ipcClient.videoRequestKeyframe(pkt.shareEpoch);
+          void ipcClient.videoRequestKeyframe(pkt.shareEpoch).catch(() => {});
         }
         return;
       }
@@ -209,7 +219,7 @@ export function WebCodecsCanvas({
         }
       } catch {
         decoderRef.awaitingKeyframe = true;
-        void ipcClient.videoRequestKeyframe(pkt.shareEpoch);
+        void ipcClient.videoRequestKeyframe(pkt.shareEpoch).catch(() => {});
       }
     };
 
@@ -220,9 +230,9 @@ export function WebCodecsCanvas({
       } else {
         unlisten = fn;
         // Request an immediate keyframe on attach in case the initial IDR arrived before mount.
-        void ipcClient.videoRequestKeyframe(expectedEpochRef.current);
+        void ipcClient.videoRequestKeyframe(expectedEpochRef.current).catch(() => {});
       }
-    });
+    }).catch(() => { if (!disposed) setWaitingTooLong(true); });
 
     // Periodic keyframe nudge while awaiting first IDR, plus 2,000 ms decoder stall detector
     const stallTimer = setInterval(() => {
@@ -230,37 +240,41 @@ export function WebCodecsCanvas({
         const now = Date.now();
         if (now - decoderRef.lastPliAtMs >= 1_200) {
           decoderRef.lastPliAtMs = now;
-          void ipcClient.videoRequestKeyframe(expectedEpochRef.current);
+          void ipcClient.videoRequestKeyframe(expectedEpochRef.current).catch(() => {});
         }
+      }
+      const stalledMs = Date.now() - (decoderRef.lastDecodedFrameAtMs || startedAt);
+      if (stalledMs >= DECODER_STALL_THRESHOLD_MS) {
+        updateFrameState(false);
+        setWaitingTooLong(true);
+        decoderRef.awaitingKeyframe = true;
       }
       if (!isControlFocusedRef.current) {
         decoderRef.stallReported = false;
         return;
       }
-      if (decoderRef.lastDecodedFrameAtMs <= 0) {
-        return;
-      }
-      const stalledMs = Date.now() - decoderRef.lastDecodedFrameAtMs;
       if (stalledMs >= DECODER_STALL_THRESHOLD_MS && !decoderRef.stallReported) {
         decoderRef.stallReported = true;
         onDecoderStallRef.current?.(stalledMs);
-        void ipcClient.ctrlReportDecoderStall(stalledMs);
+        void ipcClient.ctrlReportDecoderStall(stalledMs).catch(() => {});
       }
     }, 250);
 
     return () => {
       disposed = true;
+      useAppStore.getState().setVideoFrameAvailable(shareEpoch, false);
       clearInterval(stallTimer);
       if (unlisten) unlisten();
       closeDecoder();
     };
-  }, []);
+  }, [shareEpoch]);
 
   return (
     <div style={{ position: "relative", width: "100%", height: "100%" }}>
       <canvas
         ref={canvasRef}
         className={className}
+        style={{ visibility: hasFrame ? "visible" : "hidden" }}
         aria-label="共享屏幕画面"
       />
       {!hasFrame && (
@@ -278,7 +292,7 @@ export function WebCodecsCanvas({
           }}
         >
           <span className="ll-dot ll-pulse-dot" />
-          <span style={{ fontSize: "var(--ll-text-sm)" }}>正在缓冲共享画面…</span>
+          <span style={{ fontSize: "var(--ll-text-sm)" }}>{waitingTooLong ? "暂无有效画面 · 请检查共享权限与连接" : "正在等待共享首帧…"}</span>
         </div>
       )}
     </div>

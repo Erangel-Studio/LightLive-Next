@@ -16,8 +16,8 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
-import { ipcClient } from "../../ipc/client";
-import { extractErrorMessage } from "../../ipc/types";
+import { ipcClient, isTauriRuntime } from "../../ipc/client";
+import { CONTROL_SCOPE_KM, extractErrorMessage, type CtrlInputEvent } from "../../ipc/types";
 import { WebCodecsCanvas } from "../../renderer/WebCodecsCanvas";
 import { useAppStore } from "../../store/useAppStore";
 import {
@@ -44,6 +44,10 @@ export function ControllerFocusOverlay({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const seqRef = useRef(0);
+  const inputBlocked = useRef(false);
+  const lockRequested = useRef(false);
+  const heldPointers = useRef(new Map<number, Map<number, { xNorm: number; yNorm: number }>>());
+  const composingIme = useRef(false);
 
   const coord = snapshot.coord;
   const control = coord?.control;
@@ -51,8 +55,8 @@ export function ControllerFocusOverlay({
   const selfPeerId = snapshot.selfPeerId;
 
   const isController = Boolean(
-    selfPeerId &&
-      control &&
+    snapshot.phase === "active" && !isTauriRuntime() && selfPeerId &&
+      control && (control.grantedScope & CONTROL_SCOPE_KM) !== 0 && share?.shareEpoch === shareEpoch &&
       control.controllerPeerId === selfPeerId &&
       (control.status === "active" || control.status === "paused"),
   );
@@ -66,7 +70,7 @@ export function ControllerFocusOverlay({
     !isPausedByHost &&
     snapshot.localControl.viewMode === "l3b_active";
 
-  const relativeMouseLocked = snapshot.localControl.relativeMouseLocked;
+  const relativeMouseLocked = snapshot.localControl.relativeMouseLocked && Boolean(stageRef.current && document.pointerLockElement === stageRef.current);
   const smartCrossOsMap = snapshot.localControl.smartCrossOsMap;
   const controlEpoch = control?.controlEpoch ?? 0;
 
@@ -99,6 +103,13 @@ export function ControllerFocusOverlay({
   }, []);
 
   const releaseFocus = useCallback(async () => {
+    inputBlocked.current = true;
+    lockRequested.current = false;
+    const pointers = Array.from(heldPointers.current.keys());
+    heldPointers.current.clear();
+    for (const id of pointers) {
+      try { if (stageRef.current?.hasPointerCapture?.(id)) stageRef.current.releasePointerCapture(id); } catch { /* OS/backend focus release is authoritative */ }
+    }
     exitPointerLockSafely();
     try {
       await ipcClient.ctrlSetFocus({
@@ -112,6 +123,7 @@ export function ControllerFocusOverlay({
 
   const enterFocus = useCallback(async () => {
     if (!isController || isPausedByHost) return;
+    inputBlocked.current = false;
     setDecoderStallNotice(false);
     try {
       await ipcClient.ctrlSetFocus({
@@ -132,21 +144,60 @@ export function ControllerFocusOverlay({
   ]);
 
   const handleToggleRelativeMouse = async () => {
-    const nextRelative = !relativeMouseLocked;
+    if (!isFocused || inputBlocked.current) return;
+    if (relativeMouseLocked || lockRequested.current) {
+      await releaseFocus();
+      return;
+    }
+    const stage = stageRef.current;
+    if (!stage?.requestPointerLock) {
+      showToast("当前窗口不支持相对鼠标锁定", "warn");
+      await releaseFocus();
+      return;
+    }
+    lockRequested.current = true;
     try {
-      await ipcClient.ctrlSetFocus({
-        focused: true,
-        relativeMouse: nextRelative,
-        smartCrossOsMap: nextRelative ? false : smartCrossOsMap,
-      });
-      if (nextRelative) {
-        stageRef.current?.requestPointerLock?.();
-      } else {
-        exitPointerLockSafely();
-      }
+      await stage.requestPointerLock();
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
+      await releaseFocus();
     }
+  };
+
+  useEffect(() => {
+    if (!isFocused) { lockRequested.current = false; exitPointerLockSafely(); return; }
+    const onLockChange = () => {
+      if (document.pointerLockElement === stageRef.current && lockRequested.current) {
+        lockRequested.current = false;
+        void ipcClient.ctrlSetFocus({ focused: true, relativeMouse: true, smartCrossOsMap: false })
+          .catch(() => { void releaseFocus(); });
+      } else if (document.pointerLockElement !== stageRef.current && (lockRequested.current || snapshot.localControl.relativeMouseLocked)) {
+        void releaseFocus();
+      }
+    };
+    const onLockError = () => {
+      if (!lockRequested.current) return;
+      showToast("相对鼠标锁定失败，已释放控制聚焦", "warn");
+      void releaseFocus();
+    };
+    document.addEventListener("pointerlockchange", onLockChange);
+    document.addEventListener("pointerlockerror", onLockError);
+    return () => {
+      document.removeEventListener("pointerlockchange", onLockChange);
+      document.removeEventListener("pointerlockerror", onLockError);
+    };
+  }, [isFocused, snapshot.localControl.relativeMouseLocked, releaseFocus, exitPointerLockSafely, showToast]);
+
+  const sendInput = (event: CtrlInputEvent) => {
+    if (inputBlocked.current || !isFocused) return;
+    const current = useAppStore.getState().snapshot;
+    if (current.phase !== "active" || current.coord?.control.controlEpoch !== event.controlEpoch ||
+        current.localControl.viewMode !== "l3b_active") return;
+    void ipcClient.ctrlSendInput(event).catch((err) => {
+      if (inputBlocked.current) return;
+      showToast(extractErrorMessage(err), "warn");
+      void releaseFocus();
+    });
   };
 
   const handleToggleCrossOsMap = async () => {
@@ -186,7 +237,11 @@ export function ControllerFocusOverlay({
   // Keep DOM focus on active overlay so keyboard events flow immediately
   useEffect(() => {
     if (isFocused) {
+      inputBlocked.current = false;
       stageRef.current?.focus();
+    } else {
+      inputBlocked.current = true;
+      heldPointers.current.clear();
     }
   }, [isFocused]);
 
@@ -207,7 +262,7 @@ export function ControllerFocusOverlay({
     if (!isFocused) return;
     if (relativeMouseLocked) {
       if (e.movementX !== 0 || e.movementY !== 0) {
-        void ipcClient.ctrlSendInput({
+        sendInput({
           kind: "relDelta",
           controlEpoch,
           seq: nextSeq(),
@@ -220,7 +275,7 @@ export function ControllerFocusOverlay({
 
     const pt = getVideoRectCoords(e.clientX, e.clientY);
     if (!pt) return;
-    void ipcClient.ctrlSendInput({
+    sendInput({
       kind: "absMove",
       controlEpoch,
       seq: nextSeq(),
@@ -245,8 +300,16 @@ export function ControllerFocusOverlay({
     if (!isFocused) return;
 
     const pt = getVideoRectCoords(e.clientX, e.clientY);
-    if (!pt) return;
-    void ipcClient.ctrlSendInput({
+    if (!pt || !Number.isInteger(e.button) || e.button < 0 || e.button > 4) return;
+    const held = heldPointers.current.get(e.pointerId) ?? new Map();
+    if (held.has(e.button)) return;
+    held.set(e.button, pt);
+    heldPointers.current.set(e.pointerId, held);
+    try {
+      if (!e.currentTarget.setPointerCapture) throw new Error("此窗口无法捕获鼠标拖动");
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch { void releaseFocus(); return; }
+    sendInput({
       kind: "mouseBtn",
       controlEpoch,
       seq: nextSeq(),
@@ -259,23 +322,23 @@ export function ControllerFocusOverlay({
 
   const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!isFocused) return;
-    if (
-      e.target instanceof HTMLElement &&
-      e.target.closest("[data-remote-chrome='true']")
-    ) {
-      return;
-    }
-    const pt = getVideoRectCoords(e.clientX, e.clientY);
-    if (!pt) return;
-    void ipcClient.ctrlSendInput({
-      kind: "mouseBtn",
-      controlEpoch,
-      seq: nextSeq(),
-      down: false,
-      button: mapDomMouseButton(e.button),
-      xNorm: pt.xNorm,
-      yNorm: pt.yNorm,
+    const held = heldPointers.current.get(e.pointerId);
+    const previous = held?.get(e.button);
+    if (!previous || !held) return;
+    held.delete(e.button);
+    if (held.size === 0) heldPointers.current.delete(e.pointerId);
+    const pt = getVideoRectCoords(e.clientX, e.clientY) ?? previous;
+    sendInput({
+      kind: "mouseBtn", controlEpoch, seq: nextSeq(), down: false,
+      button: mapDomMouseButton(e.button), xNorm: pt.xNorm, yNorm: pt.yNorm,
     });
+    try {
+      if (!held.size && e.currentTarget.hasPointerCapture?.(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch { void releaseFocus(); }
+  };
+
+  const handlePointerCancel = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (heldPointers.current.has(e.pointerId)) void releaseFocus();
   };
 
   const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
@@ -289,7 +352,7 @@ export function ControllerFocusOverlay({
     const pt = getVideoRectCoords(e.clientX, e.clientY);
     if (!pt) return;
     e.preventDefault();
-    void ipcClient.ctrlSendInput({
+    sendInput({
       kind: "wheel",
       controlEpoch,
       seq: nextSeq(),
@@ -304,12 +367,22 @@ export function ControllerFocusOverlay({
     if (!isFocused) return;
     // Escape is handled by the global 4-level Escape stack (releases focus, stays in fullscreen)
     if (e.key === "Escape") return;
+    if (e.target === imeInputRef.current) {
+      e.stopPropagation();
+      if (e.key === "Enter" && !composingIme.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        const text = clampUtf8Bytes(imeInputRef.current.value, 512);
+        if (text) sendInput({ kind: "imeCommit", controlEpoch, seq: nextSeq(), text });
+        imeInputRef.current.value = "";
+      }
+      return;
+    }
 
     // Shield local M/F shortcuts and forward key to remote host
     e.preventDefault();
     e.stopPropagation();
 
-    void ipcClient.ctrlSendInput({
+    sendInput({
       kind: "key",
       controlEpoch,
       seq: nextSeq(),
@@ -322,9 +395,10 @@ export function ControllerFocusOverlay({
 
   const handleKeyUp = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!isFocused || e.key === "Escape") return;
+    if (e.target === imeInputRef.current) { e.stopPropagation(); return; }
     e.preventDefault();
     e.stopPropagation();
-    void ipcClient.ctrlSendInput({
+    sendInput({
       kind: "key",
       controlEpoch,
       seq: nextSeq(),
@@ -336,13 +410,14 @@ export function ControllerFocusOverlay({
   };
 
   const handleCompositionEnd = (e: CompositionEvent<HTMLInputElement>) => {
+    composingIme.current = false;
     if (!isFocused) return;
     const committed = clampUtf8Bytes(e.data ?? "", 512);
     if (imeInputRef.current) {
       imeInputRef.current.value = "";
     }
     if (!committed) return;
-    void ipcClient.ctrlSendInput({
+    sendInput({
       kind: "imeCommit",
       controlEpoch,
       seq: nextSeq(),
@@ -360,6 +435,8 @@ export function ControllerFocusOverlay({
       onPointerMove={handlePointerMove}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
+      onLostPointerCapture={handlePointerCancel}
       onWheel={handleWheel}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
@@ -371,7 +448,7 @@ export function ControllerFocusOverlay({
         shareEpoch={shareEpoch}
         isControlFocused={isFocused}
         onDecoderStall={() => {
-          exitPointerLockSafely();
+          void releaseFocus();
           setDecoderStallNotice(true);
         }}
       />
@@ -384,6 +461,7 @@ export function ControllerFocusOverlay({
           aria-label="远程输入法提交桥接"
           className="ll-sr-only"
           tabIndex={-1}
+          onCompositionStart={() => { composingIme.current = true; }}
           onCompositionEnd={handleCompositionEnd}
         />
       )}
@@ -486,6 +564,8 @@ export function ControllerFocusOverlay({
               <span>游戏视角锁鼠标</span>
             </button>
 
+            <button type="button" className="ll-btn sm" disabled={relativeMouseLocked}
+              onClick={() => imeInputRef.current?.focus()} title="输入法文字提交，按回车提交普通文字">输入文字</button>
             {isCrossOs && (
               <button
                 type="button"

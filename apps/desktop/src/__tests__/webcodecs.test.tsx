@@ -107,6 +107,9 @@ describe("WebCodecsCanvas renderer invariants", () => {
       }),
     );
     expect(configuredArgs).toHaveLength(0);
+    // Future epochs also wait for authoritative owner/epoch state.
+    packetHandler!(encodeVideoFramePacket({ codec: VIDEO_CODEC_H264_ANNEXB, flags: VIDEO_FLAG_KEYFRAME, shareEpoch: 6, width: 3840, height: 2160, timestampUs: 101, payload: sps4k }));
+    expect(configuredArgs).toHaveLength(0);
 
     // 2. Valid keyframe (epoch 5) configures avc1.640033 with NO description
     packetHandler!(
@@ -159,7 +162,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
 
     // 5. After 2,000 ms without new decoded frames while focused, reports decoder stall
-    await vi.advanceTimersByTimeAsync(2250);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2250); });
     expect(ipcClient.ctrlReportDecoderStall).toHaveBeenCalledTimes(1);
   });
 });

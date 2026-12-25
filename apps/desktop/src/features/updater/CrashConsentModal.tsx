@@ -20,6 +20,7 @@ export interface CrashConsentModalProps {
   localReports?: CrashSummaryPreview[];
   localReportCount?: number;
   submitting?: boolean;
+  uploadAvailable?: boolean;
   onDecision: (decision: CrashUploadDecision) => void;
   onViewLocalLogs?: () => void;
   onClearLocalLogs?: () => void;
@@ -40,6 +41,7 @@ export function CrashConsentModal({
   localReports = [],
   localReportCount,
   submitting = false,
+  uploadAvailable = true,
   onDecision,
   onViewLocalLogs,
   onClearLocalLogs,
@@ -110,7 +112,7 @@ export function CrashConsentModal({
                 aria-hidden="true"
               />
               <Dialog.Title className="ll-modal-title">
-                上次运行发生异常 · 是否上报脱敏崩溃摘要？
+                {uploadAvailable ? "本地崩溃摘要 · 是否上报？" : "本地崩溃摘要（上传服务未开放）"}
               </Dialog.Title>
             </div>
             <span className="ll-pill accent">默认仅存本地</span>
@@ -131,7 +133,7 @@ export function CrashConsentModal({
                 color: "var(--ll-ink-secondary)",
               }}
             >
-              轻播默认不会自动上传任何崩溃记录。你可以先预览下方脱敏内容，再决定是否提交以协助排查问题。
+              {uploadAvailable ? "轻播默认不会自动上传任何崩溃记录。你可以先预览下方脱敏内容，再决定是否提交以协助排查问题。" : "本版本仅保存本地崩溃摘要，尚未提供上传服务。"}
             </Dialog.Description>
 
             {/* Privacy Guarantee Banner */}
@@ -325,7 +327,7 @@ export function CrashConsentModal({
             <button
               type="button"
               className="ll-btn accent-soft"
-              disabled={submitting}
+              disabled={submitting || !uploadAvailable}
               onClick={() => onDecision("allow_once")}
             >
               <Upload size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -334,7 +336,7 @@ export function CrashConsentModal({
             <button
               type="button"
               className="ll-btn primary"
-              disabled={submitting}
+              disabled={submitting || !uploadAvailable}
               onClick={() => onDecision("always_allow")}
             >
               始终允许自动上传

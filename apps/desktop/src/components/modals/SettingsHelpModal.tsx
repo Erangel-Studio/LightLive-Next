@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { HelpCircle, RefreshCw, X } from "lucide-react";
@@ -5,6 +6,8 @@ import { UpdateChannelCard } from "../../features/updater";
 import { ipcClient } from "../../ipc/client";
 import {
   extractErrorMessage,
+  ERROR_MESSAGES_ZH,
+  type ErrorCode,
   QUALITY_PRESETS,
   type QualityPresetId,
   type UpdateChannel,
@@ -32,6 +35,27 @@ export function SettingsHelpModal() {
   const setPermissions = useAppStore((s) => s.setPermissions);
   const updater = useAppStore((s) => s.snapshot.updater);
   const showToast = useAppStore((s) => s.showToast);
+  const [confirmInstall, setConfirmInstall] = useState(false);
+  const phase = useAppStore((s) => s.snapshot.phase);
+  const inRoom = phase !== "lobby";
+  const handleInstall = async (confirmed = false) => {
+    if (inRoom && !confirmed) { setConfirmInstall(true); return; }
+    setConfirmInstall(false);
+    try { await ipcClient.updaterInstall(confirmed); }
+    catch (err) { showToast(extractErrorMessage(err), "error"); }
+  };
+
+  useEffect(() => {
+    if (!open || settingsTab !== "permissions") return;
+    let active = true;
+    const refresh = () => { void ipcClient.permCheckAll().then((next) => {
+      if (active) setPermissions(next);
+    }).catch((err) => { if (active) showToast(extractErrorMessage(err), "warn"); }); };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { active = false; window.removeEventListener("focus", refresh); };
+  }, [open, settingsTab, setPermissions, showToast]);
+  useEffect(() => { if (!open) setConfirmInstall(false); }, [open]);
 
   const handleDefaultPresetChange = async (preset: QualityPresetId) => {
     try {
@@ -87,7 +111,7 @@ export function SettingsHelpModal() {
   };
 
   return (
-    <Dialog.Root open={open} onOpenChange={(v) => (!v ? closeModal() : undefined)}>
+    <Dialog.Root open={open} onOpenChange={(v) => { if (!v) { setConfirmInstall(false); closeModal(); } }}>
       <Dialog.Portal>
         <Dialog.Overlay className="ll-modal-overlay" />
         <Dialog.Content
@@ -246,7 +270,7 @@ export function SettingsHelpModal() {
                       <button
                         type="button"
                         className="ll-btn sm"
-                        onClick={() => void ipcClient.permOpenSettings(item.kind)}
+                        onClick={() => void ipcClient.permOpenSettings(item.kind).catch((err) => showToast(extractErrorMessage(err), "warn"))}
                       >
                         前往系统设置
                       </button>
@@ -264,6 +288,7 @@ export function SettingsHelpModal() {
                   notesMd={updater.notesMd}
                   totalBytes={updater.sizeBytes ?? 0}
                   downloadPct={updater.downloadPct}
+                  errorMessage={updater.errorCode ? ERROR_MESSAGES_ZH[updater.errorCode as ErrorCode] ?? updater.errorCode : updater.status === "unconfigured" ? ERROR_MESSAGES_ZH.LL_E_UPDATE_UNCONFIGURED : null}
                   onChannelChange={(ch) => void handleChannelChange(ch)}
                   onCheckUpdate={(ch) =>
                     void ipcClient
@@ -271,11 +296,18 @@ export function SettingsHelpModal() {
                       .then(() => showToast("正在检查新版本…", "info"))
                       .catch((err) => showToast(extractErrorMessage(err), "warn"))
                   }
-                  onStartOrResumeDownload={() => void ipcClient.updaterDownload()}
-                  onCancelDownload={() => void ipcClient.updaterCancel()}
-                  onInstallAndRestart={() => void ipcClient.updaterInstall()}
+                  onStartOrResumeDownload={() => void ipcClient.updaterDownload().catch((err) => showToast(extractErrorMessage(err), "error"))}
+                  onCancelDownload={() => void ipcClient.updaterCancel().catch((err) => showToast(extractErrorMessage(err), "warn"))}
+                  onInstallAndRestart={() => void handleInstall()}
                 />
 
+                {confirmInstall && inRoom && (
+                  <div className="ll-banner warn" role="alert">
+                    安装更新将结束当前通话并退出房间。
+                    <button className="ll-btn" type="button" onClick={() => setConfirmInstall(false)}>取消安装</button>
+                    <button className="ll-btn danger" type="button" onClick={() => void handleInstall(true)}>确认退出房间并安装</button>
+                  </div>
+                )}
                 {updater.status === "available" && (
                   <div style={{ display: "flex", gap: "8px" }}>
                     <button

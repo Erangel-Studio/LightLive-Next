@@ -14,11 +14,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatPanel } from "../components/ChatPanel";
 import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
 import { EmergencyStillSharingBanner } from "../features/remote/EmergencyStillSharingBanner";
-import { ipcClient } from "../ipc/client";
+import { ipcClient, isTauriRuntime } from "../ipc/client";
 import {
   CONTROL_SCOPE_KM,
   extractErrorMessage,
-  getPresetSpec,
 } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
 
@@ -28,6 +27,7 @@ export function FullscreenStage() {
   const snapshot = useAppStore((s) => s.snapshot);
   const audioLevels = useAppStore((s) => s.audioLevels);
   const mediaStats = useAppStore((s) => s.mediaStats);
+  const videoFrameAvailable = useAppStore((s) => s.videoFrameAvailable);
   const setFullscreen = useAppStore((s) => s.setFullscreen);
   const fullscreenChatOpen = useAppStore((s) => s.fullscreenChatOpen);
   const setFullscreenChatOpen = useAppStore((s) => s.setFullscreenChatOpen);
@@ -123,9 +123,9 @@ export function FullscreenStage() {
 
   const recvPct = Math.round(snapshot.localVoice.recvShareGain * 100);
   const hudResolution =
-    mediaStats && mediaStats.width > 0
+    mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && (isSharer || videoFrameAvailable)
       ? `${mediaStats.height}p${mediaStats.fps} · ${mediaStats.rttMs}ms`
-      : `${getPresetSpec(share?.presetId ?? "office_1080p30").shortLabel}`;
+      : "等待有效画面";
 
   const handleToggleMic = async () => {
     try {
@@ -139,7 +139,7 @@ export function FullscreenStage() {
     try {
       if (isSharer) {
         await ipcClient.shareStop();
-      } else if (share) {
+      } else if (share && !isTauriRuntime()) {
         await ipcClient.shareSwapRequest(share.shareEpoch);
         showToast("已申请换你共享屏幕", "info");
       }
@@ -149,7 +149,7 @@ export function FullscreenStage() {
   };
 
   const handleRequestControl = async () => {
-    if (!share?.sharerPeerId) return;
+    if (!share?.sharerPeerId || isTauriRuntime()) return;
     try {
       await ipcClient.ctrlRequest({
         targetPeerId: share.sharerPeerId,
@@ -280,6 +280,7 @@ export function FullscreenStage() {
         <button
           type="button"
           className={`ll-btn sm${isSharer ? " stop" : ""}`}
+          disabled={!isSharer && isTauriRuntime()} title={!isSharer && isTauriRuntime() ? "安全换主尚未通过验收" : undefined}
           onClick={() => void handleStopOrSwap()}
         >
           {isSharer ? (
@@ -299,6 +300,7 @@ export function FullscreenStage() {
           <button
             type="button"
             className="ll-btn sm control-soft"
+            disabled={isTauriRuntime()} title="远程控制安全闭环未通过验收"
             onClick={() => void handleRequestControl()}
           >
             <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />

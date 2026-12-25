@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { Gamepad2, Monitor, MousePointer2, ShieldAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ipcClient } from "../../ipc/client";
+import { ipcClient, isTauriRuntime } from "../../ipc/client";
 import {
   CONTROL_SCOPE_GAMEPAD,
   CONTROL_SCOPE_KM,
@@ -143,6 +143,7 @@ export function RemoteApprovalModal() {
   };
 
   const handleDowngradeShareOnly = async () => {
+    if (isTauriRuntime()) return;
     setSubmitting(true);
     try {
       await ipcClient.ctrlDecide({
@@ -160,6 +161,7 @@ export function RemoteApprovalModal() {
   };
 
   const handleApprove = async () => {
+    if (isTauriRuntime()) return;
     if (isDowngradedToShareOnly) {
       await handleDowngradeShareOnly();
       return;
@@ -366,7 +368,7 @@ export function RemoteApprovalModal() {
             <button
               type="button"
               className="ll-btn"
-              disabled={submitting}
+              disabled={submitting || isTauriRuntime()} title="远程授权安全闭环未通过验收"
               onClick={() => void handleDowngradeShareOnly()}
             >
               <Monitor size={15} strokeWidth={1.75} aria-hidden="true" />
@@ -376,7 +378,7 @@ export function RemoteApprovalModal() {
               type="button"
               className="ll-btn control"
               disabled={
-                submitting ||
+                submitting || isTauriRuntime() ||
                 (!isDowngradedToShareOnly &&
                   (effectiveScope & CONTROL_SCOPE_KM) !== 0 &&
                   !activeDisplayId)

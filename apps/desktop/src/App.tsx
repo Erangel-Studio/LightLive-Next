@@ -89,6 +89,26 @@ export function App() {
         else fn();
       });
 
+    void ipcClient.onWindowFullscreen((actual) => {
+      if (active) useAppStore.getState().syncFullscreen(actual);
+    }).then((fn) => { if (active) unlisteners.push(fn); else fn(); });
+
+    void ipcClient.onEntryEvents({
+      waiting: (entry) => { if (active) useAppStore.getState().setWaitingEntry(entry); },
+      request: (entry) => { if (active) useAppStore.getState().addEntryRequest(entry); },
+      rejected: (entry) => {
+        if (!active) return;
+        const state = useAppStore.getState();
+        if (state.waitingEntry?.requestId !== entry.requestId) return;
+        const reasons: Record<string, string> = { denied: "入房申请已被拒绝", timeout: "入房审批已超时", room_full: "房间已满", invite_invalid: "邀请码无效或已过期", room_closed: "房间已关闭" };
+        state.setWaitingEntry(null);
+        state.setLobbyError(reasons[entry.reason] ?? "入房申请未获批准");
+      },
+      resolved: (entry) => { if (active) useAppStore.getState().removeEntryRequest(entry.requestId); },
+      error: (err) => { if (active) useAppStore.getState().showToast(`信令请求失败：${err.code ?? "未知错误"}`, "warn"); },
+    }).then((fn) => { if (active) unlisteners.push(fn); else fn(); })
+      .catch((err) => { if (active) useAppStore.getState().showToast(extractErrorMessage(err), "warn"); });
+
     return () => {
       active = false;
       for (const fn of unlisteners) fn();

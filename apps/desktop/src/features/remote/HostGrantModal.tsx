@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { Gamepad2, MousePointer2, ShieldAlert, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { ipcClient } from "../../ipc/client";
+import { ipcClient, isTauriRuntime } from "../../ipc/client";
 import {
   CONTROL_SCOPE_GAMEPAD,
   CONTROL_SCOPE_KM,
@@ -78,7 +78,7 @@ export function HostGrantModal() {
   const needsFullDisplay = (grantedScope & CONTROL_SCOPE_KM) !== 0 && !existingDisplayId;
 
   const handleConfirm = async () => {
-    if (!targetPeerId || grantedScope === 0) return;
+    if (!targetPeerId || grantedScope === 0 || isTauriRuntime()) return;
     setSubmitting(true);
     try {
       if (needsFullDisplay && displayId) {
@@ -255,7 +255,7 @@ export function HostGrantModal() {
               type="button"
               className="ll-btn control"
               disabled={
-                submitting ||
+                submitting || isTauriRuntime() ||
                 !targetPeerId ||
                 grantedScope === 0 ||
                 ((grantedScope & CONTROL_SCOPE_KM) !== 0 && !displayId)

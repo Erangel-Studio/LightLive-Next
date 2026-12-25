@@ -8,6 +8,11 @@ export function ShareDetailsModal() {
   const open = useAppStore((s) => s.activeModal === "details");
   const closeModal = useAppStore((s) => s.closeModal);
   const mediaStats = useAppStore((s) => s.mediaStats);
+  const videoFrameAvailable = useAppStore((s) => s.videoFrameAvailable);
+  const isSharing = useAppStore((s) => s.snapshot.coord?.share.status === "active");
+  const isReconnecting = useAppStore((s) => s.snapshot.phase === "reconnecting");
+  const permissions = useAppStore((s) => s.permissions);
+  const isSharer = useAppStore((s) => s.snapshot.coord?.share.sharerPeerId === s.snapshot.selfPeerId);
   const showToast = useAppStore((s) => s.showToast);
 
   const handleResetReconnect = async () => {
@@ -41,8 +46,10 @@ export function ShareDetailsModal() {
         ? "点对点直连"
         : "等待连接";
 
-  const qualityLabel =
-    mediaStats?.qualityState === "degraded"
+  const hasVideo = Boolean(mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && mediaStats.bitrateKbps > 0 && (isSharer || videoFrameAvailable));
+  const qualityLabel = isReconnecting ? "正在重连" : !isSharing ? "未共享画面" :
+    !hasVideo ? (isSharer && permissions.screen !== "granted" ? "等待有效画面（请检查录屏权限）" : "等待有效画面或采集异常") :
+    isSharer ? "发送中（未验证对端出画）" : mediaStats?.qualityState === "degraded"
       ? "弱网降档"
       : mediaStats?.qualityState === "recovered"
         ? "已恢复"
@@ -113,7 +120,7 @@ export function ShareDetailsModal() {
                 <span className="ll-stat-value tabular-nums mono">
                   {mediaStats
                     ? `${(mediaStats.bitrateKbps / 1000).toFixed(1)} Mbps · ${qualityLabel}`
-                    : "--"}
+                    : qualityLabel}
                 </span>
               </div>
             </div>

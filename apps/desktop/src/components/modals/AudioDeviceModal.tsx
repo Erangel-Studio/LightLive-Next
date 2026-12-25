@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { SlidersHorizontal, X } from "lucide-react";
-import { useEffect, useState } from "react";
-import { ipcClient } from "../../ipc/client";
+import { useEffect, useRef, useState } from "react";
+import { ipcClient, isTauriRuntime } from "../../ipc/client";
 import { extractErrorMessage, type AudioDeviceList } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
 
@@ -15,6 +15,9 @@ export function AudioDeviceModal() {
   const showToast = useAppStore((s) => s.showToast);
 
   const [devices, setDevices] = useState<AudioDeviceList | null>(null);
+  const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [deviceBusy, setDeviceBusy] = useState(false);
+  const deviceLock = useRef(false);
   const [selectedInput, setSelectedInput] = useState<string>(
     settings.audio.preferredInputId ?? "",
   );
@@ -26,52 +29,60 @@ export function AudioDeviceModal() {
   useEffect(() => {
     if (!open) return;
     let active = true;
+    setDevices(null);
+    setDeviceError(null);
     void ipcClient.audioListDevices().then((list) => {
       if (!active) return;
       setDevices(list);
-      if (!selectedInput && list.inputs[0]) {
-        setSelectedInput(list.inputs.find((d) => d.isDefault)?.id ?? list.inputs[0].id);
-      }
-      if (!selectedOutput && list.outputs[0]) {
-        setSelectedOutput(list.outputs.find((d) => d.isDefault)?.id ?? list.outputs[0].id);
-      }
-    });
+      setSelectedInput(list.inputs.find((d) => d.id === settings.audio.preferredInputId)?.id ?? list.inputs.find((d) => d.isDefault)?.id ?? list.inputs[0]?.id ?? "");
+      setSelectedOutput(list.outputs.find((d) => d.id === settings.audio.preferredOutputId)?.id ?? list.outputs.find((d) => d.isDefault)?.id ?? list.outputs[0]?.id ?? "");
+    }).catch((err) => { if (active) setDeviceError(extractErrorMessage(err)); });
     return () => {
       active = false;
     };
   }, [open]);
 
   const handleInputChange = async (id: string) => {
+    if (deviceLock.current || !devices?.inputs.some((d) => d.id === id)) return;
+    deviceLock.current = true; setDeviceBusy(true);
+    const prev = selectedInput;
     setSelectedInput(id);
     try {
       await ipcClient.audioSetDevices({ inputId: id || null });
       showToast("已切换麦克风输入设备", "success");
     } catch (err) {
+      setSelectedInput(prev);
       showToast(extractErrorMessage(err), "warn");
-    }
+    } finally { deviceLock.current = false; setDeviceBusy(false); }
   };
 
   const handleOutputChange = async (id: string) => {
+    if (deviceLock.current || !devices?.outputs.some((d) => d.id === id)) return;
+    deviceLock.current = true; setDeviceBusy(true);
     const prev = selectedOutput;
     setSelectedOutput(id);
     try {
       await ipcClient.audioSetDevices({ outputId: id || null });
-      showToast("播放设备已切换（语音与共享声音已同步）", "success");
+      showToast("播放设备已切换", "success");
     } catch (err) {
       setSelectedOutput(prev);
       showToast(extractErrorMessage(err), "warn");
-    }
+    } finally { deviceLock.current = false; setDeviceBusy(false); }
   };
 
   const handleMacAppChange = async (pidStr: string) => {
+    if (deviceLock.current || isTauriRuntime()) return;
+    deviceLock.current = true; setDeviceBusy(true);
+    const prev = selectedMacApp;
     setSelectedMacApp(pidStr);
     try {
       await ipcClient.audioSetDevices({
         macAppPid: pidStr ? Number(pidStr) : null,
       });
     } catch (err) {
+      setSelectedMacApp(prev);
       showToast(extractErrorMessage(err), "warn");
-    }
+    } finally { deviceLock.current = false; setDeviceBusy(false); }
   };
 
   const sendPct = Math.round(localVoice.sendShareGain * 100);
@@ -110,12 +121,15 @@ export function AudioDeviceModal() {
           </div>
 
           <div className="ll-modal-body">
+            {deviceError && <div role="alert" className="ll-field-error">无法枚举音频设备：{deviceError}</div>}
+            {!devices && !deviceError && <div role="status">正在获取音频设备…</div>}
             <div className="ll-field">
               <label className="ll-field-label" htmlFor="ll-audio-input">
                 麦克风输入设备
               </label>
               <select
                 id="ll-audio-input"
+                disabled={!devices || deviceBusy || !devices.inputs.length}
                 className="ll-select"
                 value={selectedInput}
                 onChange={(e) => void handleInputChange(e.target.value)}
@@ -150,6 +164,7 @@ export function AudioDeviceModal() {
               </label>
               <select
                 id="ll-audio-output"
+                disabled={!devices || deviceBusy || !devices.outputs.length}
                 className="ll-select"
                 value={selectedOutput}
                 onChange={(e) => void handleOutputChange(e.target.value)}
@@ -166,10 +181,11 @@ export function AudioDeviceModal() {
             {platform === "macos" && (
               <div className="ll-field">
                 <label className="ll-field-label" htmlFor="ll-mac-app-audio">
-                  macOS 单应用声音采集（需要 macOS 15.2+）
+                  macOS 单应用声音采集（暂未开放）
                 </label>
                 <select
                   id="ll-mac-app-audio"
+                  disabled={isTauriRuntime() || !devices || deviceBusy} title="单应用共享声音尚未通过验收"
                   className="ll-select"
                   value={selectedMacApp}
                   onChange={(e) => void handleMacAppChange(e.target.value)}
@@ -204,7 +220,7 @@ export function AudioDeviceModal() {
                 onChange={(e) =>
                   void ipcClient.audioSetGains({
                     sendShareGain: Number(e.target.value) / 100,
-                  })
+                  }).catch((err) => showToast(extractErrorMessage(err), "warn"))
                 }
               />
             </div>
@@ -229,7 +245,7 @@ export function AudioDeviceModal() {
                 onChange={(e) =>
                   void ipcClient.audioSetGains({
                     recvShareGain: Number(e.target.value) / 100,
-                  })
+                  }).catch((err) => showToast(extractErrorMessage(err), "warn"))
                 }
               />
             </div>

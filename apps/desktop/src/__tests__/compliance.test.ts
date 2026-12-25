@@ -62,7 +62,7 @@ describe("Static design & copy compliance audit", () => {
 
   it("uses ONLY cross-platform safe font weights (400/500/600), never 550 or 650", () => {
     const files = walkFiles(SRC_ROOT);
-    const badWeightRegex = /font-weight\s*:\s*(550|650|700|800|900)\b/;
+    const badWeightRegex = /(?:font-weight|fontWeight)\s*:\s*["']?(550|650|700|800|900)\b/;
     const violations: string[] = [];
 
     for (const file of files) {

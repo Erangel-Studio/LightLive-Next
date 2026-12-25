@@ -457,6 +457,36 @@ describe("V2 Remote Control UI, Focus Control & Mini Pill", () => {
     );
   });
 
+  it("releases a captured mouse button outside the video and forwards IME commit without raw keys", () => {
+    const inputSpy = vi.spyOn(ipcClient, "ctrlSendInput").mockResolvedValue(undefined);
+    vi.spyOn(ipcClient, "ctrlSetFocus").mockResolvedValue(undefined);
+    const snap = makeSnapshot({ localControl: { viewMode: "l3b_active", relativeMouseLocked: false, smartCrossOsMap: true, emergencyStillSharingBanner: false, miniPillVisible: false } });
+    snap.coord!.control = { status: "active", controlEpoch: 2, hostPeerId: FRIEND_PEER.peerId, controllerPeerId: SELF_PEER.peerId, grantedScope: CONTROL_SCOPE_KM, gamepadSlots: [], pendingRequest: null };
+    useAppStore.getState().setSnapshot(snap);
+    render(<ControllerFocusOverlay shareEpoch={1} />);
+    const stage = screen.getByTestId("controller-focus-overlay");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({ x: 0, y: 0, left: 0, top: 0, width: 256, height: 144, right: 256, bottom: 144, toJSON: () => ({}) });
+    Object.defineProperties(stage, { setPointerCapture: {value: vi.fn()}, hasPointerCapture: {value: () => true}, releasePointerCapture: {value: vi.fn()} });
+    function pointer(type: string, x: number, y: number) {
+      const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y });
+      Object.defineProperty(e, "pointerId", { value: 1 });
+      fireEvent(stage, e);
+    }
+    pointer("pointerdown", 128, 72);
+    pointer("pointerup", 300, 180);
+    expect(inputSpy).toHaveBeenCalledWith(expect.objectContaining({kind: "mouseBtn", down: true, xNorm: .5, yNorm: .5}));
+    expect(inputSpy).toHaveBeenCalledWith(expect.objectContaining({kind: "mouseBtn", down: false, xNorm: .5, yNorm: .5}));
+    inputSpy.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "输入文字" }));
+    const ime = screen.getByRole("textbox", { name: "远程输入法提交桥接" });
+    expect(ime).toHaveFocus();
+    fireEvent.compositionStart(ime);
+    fireEvent.keyDown(ime, {key: "Enter", isComposing: true});
+    fireEvent.compositionEnd(ime, {data: "中文"});
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    expect(inputSpy).toHaveBeenCalledWith(expect.objectContaining({kind: "imeCommit", text: "中文"}));
+  });
+
   it("HostControlBanner, HostGrantModal, and PeerCard remote-control request/cancel work end-to-end", async () => {
     const reqSpy = vi.spyOn(ipcClient, "ctrlRequest").mockResolvedValue(undefined);
     const cancelSpy = vi.spyOn(ipcClient, "ctrlCancel").mockResolvedValue(undefined);

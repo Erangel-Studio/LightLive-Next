@@ -171,7 +171,7 @@ export function InviteCodeModal({
                 fontSize: "var(--ll-text-sm)",
               }}
             >
-              生成一次性或限时邀请码分享给好友，房间关闭后所有未使用的邀请码将自动销毁。
+              生成一次性或限时邀请码分享给好友。好友需同时输入房间密钥与邀请码；房间关闭后所有未使用的邀请码将自动销毁。
             </Dialog.Description>
 
             {/* Room-level entry approval toggle */}
