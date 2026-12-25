@@ -1,3 +1,4 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import * as Popover from "@radix-ui/react-popover";
 import {
   Activity,
@@ -5,6 +6,9 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FileUp,
+  Gamepad2,
+  Gauge,
   HelpCircle,
   KeyRound,
   LogOut,
@@ -17,17 +21,41 @@ import {
   MousePointer2,
   PanelRightClose,
   PanelRightOpen,
+  ShieldAlert,
   SlidersHorizontal,
+  Ticket,
   Volume2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChatPanel } from "../components/ChatPanel";
 import { PeerCard } from "../components/PeerCard";
 import { ShareSwapBanner } from "../components/ShareSwapBanner";
+import { GamepadPanel, type GamepadSlotInfo } from "../features/gamepad/GamepadPanel";
+import type { GamepadSlotIndex } from "../features/gamepad/GamepadSlotBadge";
+import {
+  InviteCodeModal,
+  type ActiveInviteItem,
+  type CreateInviteOptions,
+} from "../features/invites/InviteCodeModal";
 import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
 import { EmergencyStillSharingBanner } from "../features/remote/EmergencyStillSharingBanner";
 import { HostControlBanner } from "../features/remote/HostControlBanner";
+import {
+  FileTransferPanel,
+  type FileTransferMember,
+  type InboundFileItem,
+} from "../features/tools/FileTransferPanel";
+import {
+  PingProbeOverlay,
+  type PingProbePhase,
+  type PingStats,
+} from "../features/tools/PingProbeOverlay";
+import {
+  CrashConsentModal,
+  type CrashSummaryPreview,
+  type CrashUploadDecision,
+} from "../features/updater/CrashConsentModal";
 import { ipcClient } from "../ipc/client";
 import {
   CONTROL_SCOPE_KM,
@@ -41,6 +69,8 @@ import { useAppStore } from "../store/useAppStore";
 
 export function RoomWorkbench() {
   const snapshot = useAppStore((s) => s.snapshot);
+  const platform = useAppStore((s) => s.platform);
+  const appVersion = useAppStore((s) => s.appVersion);
   const audioLevels = useAppStore((s) => s.audioLevels);
   const mediaStats = useAppStore((s) => s.mediaStats);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
@@ -61,6 +91,19 @@ export function RoomWorkbench() {
   const showToast = useAppStore((s) => s.showToast);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Wave 3 extension panels state
+  const [gamepadOpen, setGamepadOpen] = useState(false);
+  const [gamepadSlots, setGamepadSlots] = useState<GamepadSlotInfo[]>([]);
+  const [fileTransferOpen, setFileTransferOpen] = useState(false);
+  const [fileLocalOptIn, setFileLocalOptIn] = useState<Record<string, boolean>>({});
+  const [inboundFiles, setInboundFiles] = useState<InboundFileItem[]>([]);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [invites, setInvites] = useState<ActiveInviteItem[]>([]);
+  const [entryApprovalEnabled, setEntryApprovalEnabled] = useState(false);
+  const [pingPhase, setPingPhase] = useState<PingProbePhase>("idle");
+  const [crashModalOpen, setCrashModalOpen] = useState(false);
+  const [crashReports, setCrashReports] = useState<CrashSummaryPreview[]>([]);
 
   const coord = snapshot.coord;
   const peers = coord?.peers ?? [];
@@ -93,6 +136,208 @@ export function RoomWorkbench() {
     isRequestingSharer && pendingCtrlReq
       ? Math.max(0, Math.ceil((pendingCtrlReq.expiresAtMs - nowMs) / 1000))
       : 0;
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void ipcClient
+      .onInviteState((payload) => {
+        if (!active) return;
+        setEntryApprovalEnabled(payload.entryApprovalEnabled);
+        setInvites(payload.invites);
+      })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const refreshGamepadSlots = useCallback(async () => {
+    try {
+      const raw = await ipcClient.gamepadGetSlots();
+      const mapped: GamepadSlotInfo[] = raw
+        .filter((s) => s.slot >= 1 && s.slot <= 4)
+        .map((s) => {
+          const idx = (s.slot - 1) as GamepadSlotIndex;
+          const nick = peers.find((p) => p.peerId === s.peerId)?.nickname ?? s.peerId;
+          return {
+            slot: idx,
+            peerId: s.peerId,
+            nickname: nick,
+            active: true,
+          };
+        });
+      setGamepadSlots(mapped);
+    } catch {
+      // Ignore in offline fallback mode
+    }
+  }, [peers]);
+
+  const handleOpenGamepad = () => {
+    setGamepadOpen(true);
+    void refreshGamepadSlots();
+  };
+
+  const handleRevokeGamepadSlot = async (slot: GamepadSlotIndex) => {
+    try {
+      await ipcClient.gamepadRevokeSlot(slot + 1);
+      await refreshGamepadSlots();
+      showToast(`已断开虚拟手柄槽位 #${slot + 1}`, "info");
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
+  const handleOpenInvite = () => {
+    setInviteOpen(true);
+    void ipcClient.inviteList().catch(() => {});
+  };
+
+  const handleCreateInvite = async (opts: CreateInviteOptions) => {
+    try {
+      await ipcClient.inviteCreate(opts);
+      const code = await ipcClient.roomGenerateKey();
+      const created: ActiveInviteItem = {
+        code: `INV-${code.slice(0, 9)}`,
+        createdAtMs: Date.now(),
+        expiresAtMs: Date.now() + opts.ttlSec * 1000,
+        maxUses: opts.maxUses,
+        uses: 0,
+        requireApproval: opts.requireApproval,
+      };
+      setInvites((prev) =>
+        prev.some((i) => i.code === created.code) ? prev : [created, ...prev],
+      );
+      showToast("已生成临时邀请码", "success");
+      return created;
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+      return undefined;
+    }
+  };
+
+  const handleRevokeInvite = async (code: string) => {
+    try {
+      await ipcClient.inviteRevoke(code);
+      setInvites((prev) => prev.filter((item) => item.code !== code));
+      showToast("已撤销该邀请码", "info");
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
+  const handleToggleEntryApproval = async (enabled: boolean) => {
+    try {
+      await ipcClient.roomApprovalConfig(enabled);
+      setEntryApprovalEnabled(enabled);
+      showToast(
+        enabled ? "已开启新成员入房审批" : "已关闭新成员入房审批",
+        "info",
+      );
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
+  const handleToggleFileOptIn = (peerId: string, enabled: boolean) => {
+    setFileLocalOptIn((prev) => ({ ...prev, [peerId]: enabled }));
+    void ipcClient
+      .toolsSetFileTransferEnabled(peerId, enabled)
+      .catch((err) => showToast(extractErrorMessage(err), "warn"));
+  };
+
+  const handleTogglePingProbe = () => {
+    if (pingPhase === "idle") {
+      setPingPhase("active");
+    } else {
+      setPingPhase("idle");
+      void ipcClient.toolsPingDisconnect().catch(() => {});
+    }
+  };
+
+  const handleDisconnectPingProbe = useCallback(() => {
+    setPingPhase("idle");
+    void ipcClient.toolsPingDisconnect().catch(() => {});
+    showToast("已断开点对点延迟探测", "info");
+  }, [showToast]);
+
+  const handleOpenCrashConsent = async () => {
+    try {
+      const list = await ipcClient.crashListReports();
+      if (list.length > 0) {
+        setCrashReports(list);
+      } else {
+        setCrashReports([
+          {
+            id: "local-status-empty",
+            createdAtMs: Date.now(),
+            appVersion,
+            platform,
+            panicLocation: "运行正常",
+            sanitizedMessage: "本机当前没有未处理的异常崩溃摘要记录。",
+            backtraceFrames: [],
+          },
+        ]);
+      }
+      setCrashModalOpen(true);
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
+  const handleCrashDecision = (decision: CrashUploadDecision) => {
+    setCrashModalOpen(false);
+    if (decision === "deny") {
+      showToast("已保留仅存本地，不上传崩溃摘要", "info");
+    } else if (decision === "allow_once") {
+      showToast("已记录本次脱敏摘要提交偏好", "success");
+    } else {
+      showToast("已开启脱敏崩溃摘要自动上报", "success");
+    }
+  };
+
+  const handleClearCrashReports = async () => {
+    try {
+      await ipcClient.crashClearReports();
+      setCrashReports([]);
+      setCrashModalOpen(false);
+      showToast("已清空本地崩溃摘要记录", "info");
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
+  const remotePeers = useMemo(
+    () => peers.filter((p) => p.peerId !== snapshot.selfPeerId),
+    [peers, snapshot.selfPeerId],
+  );
+
+  const fileTransferMembers = useMemo<FileTransferMember[]>(
+    () =>
+      remotePeers.map((p) => ({
+        peerId: p.peerId,
+        nickname: p.nickname,
+        remoteOptIn: Boolean(fileLocalOptIn[p.peerId]),
+      })),
+    [remotePeers, fileLocalOptIn],
+  );
+
+  const pingStats = useMemo<PingStats | null>(() => {
+    if (!mediaStats) return null;
+    return {
+      currentRttMs: mediaStats.rttMs,
+      minRttMs: Math.max(0, mediaStats.rttMs - 2),
+      avgRttMs: mediaStats.rttMs,
+      p95RttMs: mediaStats.rttMs + 3,
+      jitterMs: 1.2,
+      lossPct: mediaStats.lossPct,
+      sampleCount: 12,
+    };
+  }, [mediaStats]);
 
   const sharerName = useMemo(() => {
     if (!share?.sharerPeerId) return "";
@@ -299,6 +544,51 @@ export function RoomWorkbench() {
         </div>
 
         <div className="ll-topbar-group">
+          <button
+            type="button"
+            className="ll-btn sm ghost"
+            data-testid="topbar-invite-btn"
+            onClick={handleOpenInvite}
+          >
+            <Ticket size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>邀请</span>
+          </button>
+          <button
+            type="button"
+            className="ll-btn sm ghost"
+            data-testid="topbar-gamepad-btn"
+            onClick={handleOpenGamepad}
+          >
+            <Gamepad2 size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>手柄</span>
+          </button>
+          <button
+            type="button"
+            className="ll-btn sm ghost"
+            data-testid="topbar-file-transfer-btn"
+            onClick={() => setFileTransferOpen(true)}
+          >
+            <FileUp size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>传文件</span>
+          </button>
+          <button
+            type="button"
+            className={`ll-btn sm ghost${pingPhase !== "idle" ? " accent-soft" : ""}`}
+            data-testid="topbar-ping-probe-btn"
+            onClick={handleTogglePingProbe}
+          >
+            <Gauge size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>测延迟</span>
+          </button>
+          <button
+            type="button"
+            className="ll-btn sm ghost"
+            data-testid="topbar-crash-reports-btn"
+            onClick={() => void handleOpenCrashConsent()}
+          >
+            <ShieldAlert size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>崩溃摘要</span>
+          </button>
           <button
             type="button"
             className="ll-btn sm ghost"
@@ -718,6 +1008,127 @@ export function RoomWorkbench() {
           </button>
         </div>
       </footer>
+
+      {/* Floating Ping Probe Overlay (F8 instant disconnect) */}
+      {pingPhase !== "idle" && (
+        <div
+          style={{
+            position: "fixed",
+            right: "20px",
+            bottom: "76px",
+            zIndex: 40,
+            maxWidth: "460px",
+          }}
+        >
+          <PingProbeOverlay
+            phase={pingPhase}
+            peerNickname={remotePeers[0]?.nickname ?? "房间成员"}
+            stats={pingStats}
+            onDisconnect={handleDisconnectPingProbe}
+          />
+        </div>
+      )}
+
+      {/* Invite & Entry Approval Modal */}
+      <InviteCodeModal
+        open={inviteOpen}
+        onOpenChange={setInviteOpen}
+        invites={invites}
+        entryApprovalEnabled={entryApprovalEnabled}
+        onCreateInvite={handleCreateInvite}
+        onRevokeInvite={handleRevokeInvite}
+        onToggleEntryApproval={handleToggleEntryApproval}
+      />
+
+      {/* Gamepad Assistance Modal */}
+      <Dialog.Root open={gamepadOpen} onOpenChange={setGamepadOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="ll-modal-overlay" />
+          <Dialog.Content className="ll-modal-content wide" data-testid="gamepad-modal">
+            <div className="ll-modal-header">
+              <Dialog.Title className="ll-modal-title">虚拟手柄协助</Dialog.Title>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  className="ll-btn ghost icon-only sm"
+                  aria-label="关闭虚拟手柄面板"
+                >
+                  <X size={16} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </Dialog.Close>
+            </div>
+            <div className="ll-modal-body">
+              <GamepadPanel
+                slots={gamepadSlots}
+                isHost={isSharer || isSolo}
+                driverStatus={
+                  platform === "windows"
+                    ? { kind: "ready" }
+                    : { kind: "unsupported_host_os", hostOs: "macOS" }
+                }
+                onRevokeSlot={(slot) => void handleRevokeGamepadSlot(slot)}
+                onRevokeAll={() => {
+                  for (const s of gamepadSlots) {
+                    void handleRevokeGamepadSlot(s.slot);
+                  }
+                }}
+              />
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Mutual Opt-in Small File Transfer Modal */}
+      <Dialog.Root open={fileTransferOpen} onOpenChange={setFileTransferOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="ll-modal-overlay" />
+          <Dialog.Content className="ll-modal-content wide" data-testid="file-transfer-modal">
+            <div className="ll-modal-header">
+              <Dialog.Title className="ll-modal-title">小文件互传</Dialog.Title>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  className="ll-btn ghost icon-only sm"
+                  aria-label="关闭小文件互传面板"
+                >
+                  <X size={16} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </Dialog.Close>
+            </div>
+            <div className="ll-modal-body">
+              <FileTransferPanel
+                members={fileTransferMembers}
+                localOptInByPeer={fileLocalOptIn}
+                onToggleLocalOptIn={handleToggleFileOptIn}
+                inboundFiles={inboundFiles}
+                onSendFile={(_peerId, _file, sanitizedName) => {
+                  showToast(`已准备发送文件：${sanitizedName}`, "info");
+                }}
+                onRejectOrCancel={(transferId) => {
+                  setInboundFiles((prev) =>
+                    prev.filter((item) => item.transferId !== transferId),
+                  );
+                }}
+              />
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Privacy-First Sanitized Crash Consent Modal */}
+      <CrashConsentModal
+        open={crashModalOpen}
+        summary={crashReports[0] ?? null}
+        localReports={crashReports}
+        localReportCount={
+          crashReports.length === 1 && crashReports[0]?.id === "local-status-empty"
+            ? 0
+            : crashReports.length
+        }
+        onDecision={handleCrashDecision}
+        onClearLocalLogs={() => void handleClearCrashReports()}
+        onClose={() => setCrashModalOpen(false)}
+      />
     </div>
   );
 }

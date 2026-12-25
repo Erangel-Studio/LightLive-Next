@@ -191,4 +191,35 @@ describe("V1 Views smoke tests", () => {
     expect(screen.getByTestId("fullscreen-chat-drawer")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /退出全屏/ })).toBeInTheDocument();
   });
+
+  it("exposes V3 extension entries in RoomWorkbench topbar and toggles panels cleanly", async () => {
+    useAppStore.getState().setSnapshot(buildRoomSnapshot({ solo: false, sharing: false }));
+    render(<RoomWorkbench />);
+
+    // 1. Invite modal
+    fireEvent.click(screen.getByTestId("topbar-invite-btn"));
+    expect(screen.getByTestId("invite-code-modal")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭邀请弹窗" }));
+
+    // 2. Gamepad panel modal
+    fireEvent.click(screen.getByTestId("topbar-gamepad-btn"));
+    expect(screen.getByTestId("gamepad-panel")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭虚拟手柄面板" }));
+
+    // 3. File transfer modal
+    fireEvent.click(screen.getByTestId("topbar-file-transfer-btn"));
+    expect(screen.getByTestId("file-transfer-panel")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭小文件互传面板" }));
+
+    // 4. Ping probe floating overlay + F8 disconnect
+    fireEvent.click(screen.getByTestId("topbar-ping-probe-btn"));
+    expect(screen.getByTestId("ping-probe-overlay")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "F8" });
+    expect(screen.queryByTestId("ping-probe-overlay")).not.toBeInTheDocument();
+
+    // 5. Crash summary consent modal (safe default focus on 不上传)
+    fireEvent.click(screen.getByTestId("topbar-crash-reports-btn"));
+    expect(await screen.findByTestId("crash-consent-modal")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "不上传" })).toHaveFocus();
+  });
 });

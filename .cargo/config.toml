@@ -1,0 +1,5 @@
+# LiveKit prebuilt `libwebrtc.lib` on Windows MSVC is compiled with static CRT (`/MT`).
+# Linking Rust & cxx/cc C++ bridges with `+crt-static` prevents LNK2038 RuntimeLibrary
+# mismatches (`MT_StaticRelease` vs `MD_DynamicRelease`) across all workspace crates and Tauri.
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

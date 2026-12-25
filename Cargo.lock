@@ -1031,14 +1031,17 @@ name = "ll-media"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "hex",
  "libwebrtc",
  "ll-crypto",
  "ll-proto",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "uuid",
  "webrtc-sys",

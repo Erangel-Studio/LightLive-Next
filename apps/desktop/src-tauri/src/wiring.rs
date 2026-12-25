@@ -23,14 +23,28 @@ use ll_proto::{
 };
 use ll_audio::AudioPipeline;
 use ll_capture::CaptureManager;
-use ll_input::{create_native_injector, GamepadSlotManager, GamepadWatchdog, MockInputInjector};
-use ll_media::{FileTransferSession, MediaEngine, MediaEngineConfig, PingProbeSession};
-use ll_room::{export_sanitized_json, RoomSession, SensitiveSecrets};
+use ll_input::{
+    create_native_injector, execute_guard_action, GamepadSlotManager, GamepadWatchdog,
+    MockInputInjector,
+};
+use ll_media::{
+    FileTransferSession, InboundMediaEvent, MediaEngine, MediaEngineConfig, OutboundSignal,
+    PingProbeSession, SignalingHandle, DEFAULT_SIGNALING_BASE_URL,
+};
+use ll_room::{export_sanitized_json, GuardAction, RoomSession, SensitiveSecrets};
 use ll_updater::{CrashReportStore, R2Updater, R2UpdaterConfig, DEFAULT_R2_PUBLIC_BASE_URL};
+use serde::Serialize;
+use serde_json::Value;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use zeroize::Zeroizing;
 
+use crate::commands::EVENT_STATE_SNAPSHOT;
 use crate::protocols::generate_session_nonce;
 use crate::settings::load_settings;
+
+pub type SharedOutboundSignalRx = Arc<AsyncMutex<mpsc::UnboundedReceiver<OutboundSignal>>>;
+pub type SharedInboundMediaRx = Arc<AsyncMutex<mpsc::UnboundedReceiver<InboundMediaEvent>>>;
 
 /// Keeps the OS display/system awake while microphone is open or screen sharing is active.
 pub struct WakeLockGuard {
@@ -361,6 +375,12 @@ pub struct AppRuntime {
     pub audio: Arc<dyn AudioPipelinePort>,
     pub capture: Arc<dyn VideoCapturePort>,
     pub media: Arc<dyn MediaEnginePort>,
+    pub real_media: Option<Arc<MediaEngine>>,
+    pub outbound_signal_rx: Option<SharedOutboundSignalRx>,
+    pub inbound_media_rx: Option<SharedInboundMediaRx>,
+    pub signaling_base_url: Option<String>,
+    pub signaling: RwLock<Option<Arc<SignalingHandle>>>,
+    pub app_handle: RwLock<Option<AppHandle>>,
     pub input: Arc<dyn InputInjectorPort>,
     pub updater: Arc<dyn UpdaterPort>,
     pub ctrl_input_seq: AtomicU32,
@@ -420,10 +440,34 @@ impl AppRuntime {
         } else {
             Arc::new(MockVideoCapture::default())
         };
-        let media: Arc<dyn MediaEnginePort> = if enable_os_hooks {
-            Arc::new(MediaEngine::new(MediaEngineConfig::default()))
+        let (media, real_media, outbound_signal_rx, inbound_media_rx): (
+            Arc<dyn MediaEnginePort>,
+            Option<Arc<MediaEngine>>,
+            Option<SharedOutboundSignalRx>,
+            Option<SharedInboundMediaRx>,
+        ) = if enable_os_hooks {
+            let engine = Arc::new(MediaEngine::new(MediaEngineConfig::default()));
+            let out_rx = engine
+                .take_outbound_signals()
+                .map(|rx| Arc::new(AsyncMutex::new(rx)));
+            let in_rx = engine
+                .take_inbound_events()
+                .map(|rx| Arc::new(AsyncMutex::new(rx)));
+            let port: Arc<dyn MediaEnginePort> = engine.clone();
+            (port, Some(engine), out_rx, in_rx)
         } else {
-            Arc::new(MockMediaEngine::default())
+            (Arc::new(MockMediaEngine::default()), None, None, None)
+        };
+        let signaling_base_url = if enable_os_hooks {
+            Some(
+                option_env!("LL_SIGNALING_BASE_URL")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_SIGNALING_BASE_URL)
+                    .to_owned(),
+            )
+        } else {
+            None
         };
         let input: Arc<dyn InputInjectorPort> = if enable_os_hooks {
             create_native_injector().into()
@@ -442,6 +486,10 @@ impl AppRuntime {
             Some(r2),
             enable_os_hooks,
         );
+        rt.real_media = real_media;
+        rt.outbound_signal_rx = outbound_signal_rx;
+        rt.inbound_media_rx = inbound_media_rx;
+        rt.signaling_base_url = signaling_base_url;
         rt.input = input;
         rt
     }
@@ -476,6 +524,12 @@ impl AppRuntime {
             audio,
             capture,
             media,
+            real_media: None,
+            outbound_signal_rx: None,
+            inbound_media_rx: None,
+            signaling_base_url: None,
+            signaling: RwLock::new(None),
+            app_handle: RwLock::new(None),
             input: Arc::new(MockInputInjector::new(Self::current_platform())),
             updater,
             ctrl_input_seq: AtomicU32::new(1),
@@ -567,6 +621,185 @@ impl AppRuntime {
             .read()
             .map(|s| s.ui_snapshot())
             .unwrap_or_default()
+    }
+
+    pub fn set_app_handle(&self, handle: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.write() {
+            *guard = Some(handle);
+        }
+    }
+
+    pub fn emit_current_snapshot(&self) {
+        let snap = self.ui_snapshot();
+        if let Ok(guard) = self.app_handle.read() {
+            if let Some(app) = guard.as_ref() {
+                let _ = app.emit(EVENT_STATE_SNAPSHOT, &snap);
+            }
+        }
+    }
+
+    pub fn emit_custom_event<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Ok(guard) = self.app_handle.read() {
+            if let Some(app) = guard.as_ref() {
+                let _ = app.emit(event, payload);
+            }
+        }
+    }
+
+    pub fn effective_signaling_base_url(&self) -> Option<String> {
+        let custom = self
+            .settings
+            .read()
+            .ok()
+            .and_then(|s| s.advanced.custom_signaling_url.clone())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        custom.or_else(|| self.signaling_base_url.clone())
+    }
+
+    pub fn has_live_signaling(&self) -> bool {
+        self.signaling
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn send_signaling(&self, msg_type: &str, payload: Value) -> bool {
+        let handle = self
+            .signaling
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        match handle {
+            Some(h) => h.send_envelope(msg_type, payload).is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn close_signaling(&self) {
+        if let Ok(mut guard) = self.signaling.write() {
+            if let Some(handle) = guard.take() {
+                handle.close();
+            }
+        }
+    }
+
+    /// Starts the single background consumer for inbound `MediaEngine` SCTP events
+    /// (chat text/image/ack, remote control reliable/realtime, connection transitions).
+    pub fn start_inbound_media_pump(self: &Arc<Self>) {
+        let Some(rx_arc) = self.inbound_media_rx.clone() else {
+            return;
+        };
+        let rt = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let mut rx = rx_arc.lock().await;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    InboundMediaEvent::ChatText {
+                        peer_id,
+                        msg_id,
+                        sent_at_ms,
+                        body,
+                    } => {
+                        let changed = rt
+                            .session
+                            .write()
+                            .ok()
+                            .and_then(|mut s| {
+                                s.chat
+                                    .push_text(msg_id, peer_id, sent_at_ms, body, &[], false)
+                                    .ok()
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            rt.emit_current_snapshot();
+                        }
+                    }
+                    InboundMediaEvent::ChatImage(img) => {
+                        let changed = rt
+                            .session
+                            .write()
+                            .ok()
+                            .and_then(|mut s| {
+                                let thumb = img.bytes.clone();
+                                s.chat
+                                    .push_image(
+                                        img.msg_id,
+                                        img.peer_id,
+                                        img.sent_at_ms,
+                                        img.mime,
+                                        img.width,
+                                        img.height,
+                                        thumb,
+                                        img.bytes,
+                                        &[],
+                                        false,
+                                    )
+                                    .ok()
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            rt.emit_current_snapshot();
+                        }
+                    }
+                    InboundMediaEvent::ChatAck {
+                        peer_id,
+                        msg_id,
+                        ok,
+                    } => {
+                        if ok {
+                            if let Ok(mut s) = rt.session.write() {
+                                s.chat.ack_from_peer(&msg_id, &peer_id);
+                            }
+                            rt.emit_current_snapshot();
+                        }
+                    }
+                    InboundMediaEvent::CtrlReliable { peer_id, msg } => {
+                        if matches!(msg, CtrlReliableMsg::ViewerQualityPref { .. }) {
+                            if let Some(engine) = &rt.real_media {
+                                let _ = engine.handle_inbound_ctrl_reliable(&peer_id, &msg).await;
+                            }
+                            continue;
+                        }
+                        let action = rt.session.write().ok().and_then(|mut s| {
+                            s.guard.handle_reliable(&peer_id, &msg, Self::now_ms())
+                        });
+                        if let Some(act) = action {
+                            let _ = execute_guard_action(rt.input.as_ref(), &act);
+                        }
+                    }
+                    InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
+                        let action = rt.session.write().ok().and_then(|mut s| {
+                            s.guard.handle_realtime(&peer_id, &packet, Self::now_ms())
+                        });
+                        if let Some(act) = action {
+                            match act {
+                                GuardAction::Pong {
+                                    control_epoch,
+                                    seq,
+                                    sent_ts_ms,
+                                } => {
+                                    let pong = CtrlRealtimePacket {
+                                        flags: 0,
+                                        control_epoch,
+                                        seq,
+                                        payload: ll_proto::CtrlRealtimePayload::Pong { sent_ts_ms },
+                                    };
+                                    let _ = rt.media.send_ctrl_realtime(&peer_id, &pong).await;
+                                }
+                                other => {
+                                    let _ = execute_guard_action(rt.input.as_ref(), &other);
+                                }
+                            }
+                        }
+                    }
+                    InboundMediaEvent::PeerConnectionStateChanged { peer_id, state } => {
+                        rt.record_event("info", &format!("rtc.{peer_id}.{state}"), None);
+                    }
+                    InboundMediaEvent::FileChunk { .. } | InboundMediaEvent::DataChannelOpen { .. } => {}
+                }
+            }
+        });
     }
 
     /// Generates an allowlisted + second-layer regex-audited diagnostic JSON string.
@@ -671,8 +904,9 @@ impl AppRuntime {
     }
 
     /// Full cleanup on room leave or window close: revokes remote control, stops capture & audio,
-    /// disconnects media, wipes chat & keys, rotates nonce, and releases wake lock.
+    /// disconnects media & signaling, wipes chat & keys, rotates nonce, and releases wake lock.
     pub async fn shutdown_all(&self) {
+        self.close_signaling();
         let _ = self.capture.stop_capture().await;
         let _ = self.audio.stop_share_audio().await;
         let _ = self.audio.set_muted(true).await;

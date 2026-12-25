@@ -142,6 +142,8 @@ pub fn run() {
                 cache_dir.join("updates"),
                 true,
             ));
+            runtime.set_app_handle(app.handle().clone());
+            runtime.start_inbound_media_pump();
 
             if let Some(window) = app.get_webview_window("main") {
                 restore_window_bounds(&window, &runtime);
@@ -255,6 +257,10 @@ pub fn run() {
             commands::tools_ping_disconnect,
             commands::crash_list_reports,
             commands::crash_clear_reports,
+            commands::invite_list,
+            commands::invite_create,
+            commands::invite_revoke,
+            commands::room_approval_config,
         ]);
 
     builder

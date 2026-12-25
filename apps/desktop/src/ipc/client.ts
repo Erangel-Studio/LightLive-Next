@@ -783,7 +783,11 @@ export const ipcClient = {
 
   async roomLeave(keepKey: boolean): Promise<string | null> {
     if (!isTauriRuntime()) return mockBackend.leaveRoom(keepKey);
-    return invoke<string | null>("room_leave", { keepKey });
+    const res = await invoke<{ uiSnapshot: AppUiSnapshot; keptKey?: string | null }>(
+      "room_leave",
+      { keepKey },
+    );
+    return res.keptKey ?? null;
   },
 
   async roomResetReconnect(): Promise<void> {
@@ -793,7 +797,8 @@ export const ipcClient = {
 
   async roomRevealKey(): Promise<string> {
     if (!isTauriRuntime()) return mockBackend.revealKey();
-    return invoke<string>("room_reveal_key");
+    const res = await invoke<{ rawKey: string; expiresInMs: number }>("room_reveal_key");
+    return res.rawKey;
   },
 
   // --- Audio ---
@@ -1051,7 +1056,14 @@ export const ipcClient = {
       }
       return report;
     }
-    return invoke<string>("diag_export_sanitized", { mode });
+    const res = await invoke<{ json: string; savedPath?: string | null }>(
+      "diag_export_sanitized",
+      { mode },
+    );
+    if (mode === "clipboard" && typeof navigator !== "undefined" && navigator.clipboard) {
+      await navigator.clipboard.writeText(res.json).catch(() => {});
+    }
+    return res.json;
   },
 
   async permCheckAll(): Promise<PermissionsState> {
@@ -1084,5 +1096,117 @@ export const ipcClient = {
   async updaterInstall(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke("updater_install");
+  },
+
+  // --- Wave 3 Extensions (Gamepad, File Transfer, Ping Probe, Invites, Crash Reports) ---
+  async gamepadGetSlots(): Promise<
+    Array<{
+      slot: number;
+      peerId: string;
+      controlEpoch: number;
+      lastSeq?: number | null;
+      lastActivityMs: number;
+    }>
+  > {
+    if (!isTauriRuntime()) return [];
+    return invoke("gamepad_get_slots");
+  },
+
+  async gamepadRevokeSlot(slot: number): Promise<
+    Array<{
+      slot: number;
+      peerId: string;
+      controlEpoch: number;
+      lastSeq?: number | null;
+      lastActivityMs: number;
+    }>
+  > {
+    if (!isTauriRuntime()) return [];
+    return invoke("gamepad_revoke_slot", { slot });
+  },
+
+  async toolsSetFileTransferEnabled(peerId: string, enabled: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("tools_set_file_transfer_enabled", { peerId, enabled });
+  },
+
+  async toolsPingDisconnect(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("tools_ping_disconnect");
+  },
+
+  async crashListReports(): Promise<
+    Array<{
+      id: string;
+      createdAtMs: number;
+      appVersion: string;
+      platform: string;
+      panicLocation: string;
+      sanitizedMessage: string;
+      backtraceFrames: string[];
+    }>
+  > {
+    if (!isTauriRuntime()) return [];
+    return invoke("crash_list_reports");
+  },
+
+  async crashClearReports(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("crash_clear_reports");
+  },
+
+  async inviteList(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("invite_list");
+  },
+
+  async inviteCreate(params: {
+    ttlSec: number;
+    maxUses: number;
+    requireApproval: boolean;
+  }): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("invite_create", params);
+  },
+
+  async inviteRevoke(code: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("invite_revoke", { code });
+  },
+
+  async roomApprovalConfig(enabled: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("room_approval_config", { enabled });
+  },
+
+  async onInviteState(
+    cb: (payload: {
+      entryApprovalEnabled: boolean;
+      invites: Array<{
+        code: string;
+        createdAtMs: number;
+        expiresAtMs: number;
+        maxUses: number;
+        uses: number;
+        requireApproval: boolean;
+      }>;
+    }) => void,
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen("ll://invite_state", (e) =>
+      cb(
+        e.payload as {
+          entryApprovalEnabled: boolean;
+          invites: Array<{
+            code: string;
+            createdAtMs: number;
+            expiresAtMs: number;
+            maxUses: number;
+            uses: number;
+            requireApproval: boolean;
+          }>;
+        },
+      ),
+    );
   },
 };

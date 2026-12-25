@@ -10,19 +10,22 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use ll_crypto::{derive_room_keys, generate_random_room_key, validate_room_key};
+use ll_media::{connect_and_drive_signaling, SignalingConnectParams, SignalingEvent};
 use ll_proto::ports::{AudioDeviceList, CaptureSourceInfo};
 use ll_proto::{
     AppUiSnapshot, ControlCoordState, ControlCoordStatus, ControlScopeMask, ControlViewMode,
-    ErrorCode, LlError, LocalSettings, MicPermState, PeerCapabilities, PeerId, PeerSummary,
-    PendingControlRequest, PendingSwapState, Platform, QualityPresetId, RoomCoordSnapshot,
-    RoomPhase, ShareCoordState, ShareCoordStatus, ShareEpoch, ShareSourceKind, ThemeMode,
-    UpdateChannel, UpdateManifest, UpdaterStatusKind, WindowBoundsSetting, REQUEST_TTL_MS,
-    SCOPE_KM, SCOPE_NONE,
+    CtrlReliableMsg, ErrorCode, LlError, LocalSettings, MediaEnginePort, MicPermState,
+    PeerCapabilities, PeerId, PeerSummary, PendingControlRequest, PendingSwapState, Platform,
+    QualityPresetId, RoomCoordSnapshot, RoomPhase, ShareCoordState, ShareCoordStatus, ShareEpoch,
+    ShareSourceKind, ThemeMode, UpdateChannel, UpdateManifest, UpdaterStatusKind,
+    WindowBoundsSetting, REQUEST_TTL_MS, SCOPE_KM, SCOPE_NONE,
 };
 use ll_room::{ChatStore, RevokeReason};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::protocols::platform_img_base_url;
@@ -281,6 +284,186 @@ pub async fn room_join_impl(
     Ok(snapshot)
 }
 
+pub async fn room_join_live_impl(
+    runtime: &Arc<AppRuntime>,
+    raw_key: String,
+    nickname: Option<String>,
+) -> Result<AppUiSnapshot, LlError> {
+    let (Some(base_url), Some(real_media), Some(outbound_sig_rx)) = (
+        runtime.effective_signaling_base_url(),
+        runtime.real_media.clone(),
+        runtime.outbound_signal_rx.clone(),
+    ) else {
+        return room_join_impl(runtime, raw_key, nickname).await;
+    };
+
+    let effective_key = if raw_key.trim().is_empty() {
+        generate_random_room_key()
+    } else {
+        raw_key
+    };
+    let validated = validate_room_key(&effective_key)?;
+    let key_for_kdf = (*validated).clone();
+
+    let derived = tokio::task::spawn_blocking(move || derive_room_keys(&key_for_kdf))
+        .await
+        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("kdf join: {e}")))??;
+
+    // Tear down any prior signaling session cleanly before starting a new one.
+    runtime.close_signaling();
+    real_media.shutdown_all().await;
+
+    let nonce = runtime.rotate_nonce();
+    let img_base_url = platform_img_base_url(&nonce);
+
+    let effective_nick = nickname
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            runtime
+                .settings
+                .read()
+                .ok()
+                .map(|s| s.self_nickname.clone())
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_else(|| "成员 A".to_owned());
+
+    {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.begin_join("••••-••••".to_owned(), img_base_url);
+    }
+    runtime.emit_current_snapshot();
+
+    let (sig_event_tx, mut sig_event_rx) = mpsc::unbounded_channel();
+    let params = SignalingConnectParams {
+        base_url,
+        room_id: derived.room_id.clone(),
+        room_auth_key: Arc::new(derived.room_auth_key),
+        nickname: effective_nick,
+        platform: AppRuntime::current_platform(),
+        capabilities: PeerCapabilities {
+            can_share_audio: true,
+            can_be_controlled_km: true,
+            can_be_controlled_gamepad: cfg!(target_os = "windows"),
+            can_decode_hevc: true,
+            app_version: runtime.app_version.clone(),
+        },
+        invite_code: None,
+    };
+
+    let handle = match connect_and_drive_signaling(params, real_media, outbound_sig_rx, sig_event_tx).await {
+        Ok(h) => Arc::new(h),
+        Err(err) => {
+            if let Ok(mut sess) = runtime.session.write() {
+                let _ = sess.leave_room();
+            }
+            runtime.clear_nonce();
+            runtime.emit_current_snapshot();
+            return Err(err);
+        }
+    };
+
+    {
+        let mut key_slot = runtime
+            .raw_room_key
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        *key_slot = Some(validated);
+    }
+    {
+        let mut rid_slot = runtime
+            .derived_room_id
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        *rid_slot = Some(derived.room_id);
+    }
+    {
+        let mut sig_slot = runtime
+            .signaling
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        *sig_slot = Some(Arc::clone(&handle));
+    }
+
+    let snapshot = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.on_welcome(handle.self_peer_id.clone(), handle.initial_snapshot.clone());
+        sess.ui_snapshot()
+    };
+
+    // Spawn signaling event listener that keeps RoomSession & frontend synced with the DO.
+    let rt_bg = Arc::clone(runtime);
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = sig_event_rx.recv().await {
+            match ev {
+                SignalingEvent::StateSync { snapshot, reason } => {
+                    if let Ok(mut sess) = rt_bg.session.write() {
+                        if sess.phase == RoomPhase::Reconnecting {
+                            sess.on_network_reconnected(snapshot);
+                        } else {
+                            sess.apply_coord_snapshot(snapshot);
+                        }
+                    }
+                    rt_bg.refresh_wake_lock();
+                    rt_bg.record_event("info", &format!("room.sync.{reason}"), None);
+                    rt_bg.emit_current_snapshot();
+                }
+                SignalingEvent::ServerError(err) => {
+                    rt_bg.record_event("warn", "signaling.server_error", Some(err.code));
+                    rt_bg.emit_custom_event("ll://signaling_error", err);
+                }
+                SignalingEvent::InviteState(payload) => {
+                    rt_bg.emit_custom_event("ll://invite_state", payload);
+                }
+                SignalingEvent::EntryWaiting(payload) => {
+                    rt_bg.emit_custom_event("ll://entry_waiting", payload);
+                }
+                SignalingEvent::EntryRequest(payload) => {
+                    rt_bg.emit_custom_event("ll://entry_request", payload);
+                }
+                SignalingEvent::EntryRejected(payload) => {
+                    rt_bg.emit_custom_event("ll://entry_rejected", payload);
+                }
+                SignalingEvent::EntryResolved(payload) => {
+                    rt_bg.emit_custom_event("ll://entry_resolved", payload);
+                }
+                SignalingEvent::Disconnected { reason } => {
+                    let should_emit = rt_bg
+                        .session
+                        .write()
+                        .map(|mut sess| {
+                            if sess.phase == RoomPhase::Active {
+                                sess.on_network_reconnecting();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    rt_bg.record_event("warn", &format!("signaling.disconnected:{reason}"), None);
+                    if should_emit {
+                        rt_bg.refresh_wake_lock();
+                        rt_bg.emit_current_snapshot();
+                    }
+                    break;
+                }
+            }
+        }
+    });
+
+    let _ = runtime.audio.set_muted(true).await;
+    runtime.refresh_wake_lock();
+    runtime.record_event("info", "room.joined_live", None);
+    Ok(snapshot)
+}
+
 #[tauri::command]
 pub async fn room_join(
     app: AppHandle,
@@ -288,7 +471,7 @@ pub async fn room_join(
     raw_key: String,
     nickname: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = room_join_impl(&runtime, raw_key, nickname).await?;
+    let snap = room_join_live_impl(&runtime, raw_key, nickname).await?;
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -371,7 +554,30 @@ pub async fn room_reset_reconnect(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = room_reset_reconnect_impl(&runtime).await?;
+    let raw_key = runtime
+        .raw_room_key
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|z| (**z).clone()))
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+
+    runtime.close_signaling();
+    let _ = runtime.capture.stop_capture().await;
+    let _ = runtime.audio.stop_share_audio().await;
+    let _ = runtime.audio.set_muted(true).await;
+    runtime.media.shutdown_all().await;
+
+    {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.on_network_reconnecting();
+        let _ = sess.set_muted(true);
+    }
+
+    let snap = room_join_live_impl(&runtime, raw_key, None).await?;
+    runtime.record_event("info", "room.reset_reconnect", None);
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -423,6 +629,7 @@ pub async fn audio_set_muted_impl(
         sess.set_muted(muted)?;
     }
     runtime.audio.set_muted(muted).await?;
+    runtime.send_signaling("voice_state", json!({ "muted": muted }));
     runtime.refresh_wake_lock();
     Ok(runtime.ui_snapshot())
 }
@@ -806,6 +1013,11 @@ pub async fn share_start_impl(
         .capture
         .start_capture(source_kind, &source_id, preset_id)
         .await?;
+    let width = src.bounds.width.max(1) as u32;
+    let height = src.bounds.height.max(1) as u32;
+    if let Some(engine) = &runtime.real_media {
+        let _ = engine.start_screen_video(width, height, preset_id).await;
+    }
     runtime.media.set_share_preset(preset_id).await?;
     if with_audio {
         runtime.audio.start_share_audio(mac_app_pid).await?;
@@ -813,34 +1025,50 @@ pub async fn share_start_impl(
     let hide_mirror = source_kind == ShareSourceKind::Display
         && runtime.capture.is_self_window_on_display(&source_id);
 
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "share_start",
+            json!({
+                "presetId": preset_id,
+                "sourceKind": source_kind,
+                "sourceDisplayId": if source_kind == ShareSourceKind::Display { Some(source_id.clone()) } else { None },
+                "displayWidth": width,
+                "displayHeight": height,
+                "hasAudio": with_audio,
+            }),
+        );
+    }
+
     let snap = {
         let mut sess = runtime
             .session
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        let self_id = sess
-            .self_peer_id
-            .clone()
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        if let Some(mut coord) = sess.coord.clone() {
-            coord.state_epoch = coord.state_epoch.saturating_add(1);
-            coord.share = ShareCoordState {
-                status: ShareCoordStatus::Active,
-                share_epoch: coord.share.share_epoch.saturating_add(1),
-                sharer_peer_id: Some(self_id),
-                preset_id,
-                source_kind: Some(source_kind),
-                source_display_id: if source_kind == ShareSourceKind::Display {
-                    Some(source_id)
-                } else {
-                    None
-                },
-                display_width: src.bounds.width.max(0) as u32,
-                display_height: src.bounds.height.max(0) as u32,
-                has_audio: with_audio,
-                pending_swap: None,
-            };
-            sess.apply_coord_snapshot(coord);
+        if !runtime.has_live_signaling() {
+            let self_id = sess
+                .self_peer_id
+                .clone()
+                .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+            if let Some(mut coord) = sess.coord.clone() {
+                coord.state_epoch = coord.state_epoch.saturating_add(1);
+                coord.share = ShareCoordState {
+                    status: ShareCoordStatus::Active,
+                    share_epoch: coord.share.share_epoch.saturating_add(1),
+                    sharer_peer_id: Some(self_id),
+                    preset_id,
+                    source_kind: Some(source_kind),
+                    source_display_id: if source_kind == ShareSourceKind::Display {
+                        Some(source_id)
+                    } else {
+                        None
+                    },
+                    display_width: width,
+                    display_height: height,
+                    has_audio: with_audio,
+                    pending_swap: None,
+                };
+                sess.apply_coord_snapshot(coord);
+            }
         }
         sess.local_share.hide_local_mirror = hide_mirror;
         sess.ui_snapshot()
@@ -909,24 +1137,41 @@ pub async fn share_switch_source_impl(
 
     let hide_mirror = source_kind == ShareSourceKind::Display
         && runtime.capture.is_self_window_on_display(&source_id);
+    let width = src.bounds.width.max(1) as u32;
+    let height = src.bounds.height.max(1) as u32;
+
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "share_source_change",
+            json!({
+                "sourceKind": source_kind,
+                "sourceDisplayId": if source_kind == ShareSourceKind::Display { Some(source_id.clone()) } else { None },
+                "displayWidth": width,
+                "displayHeight": height,
+                "hasAudio": with_audio,
+            }),
+        );
+    }
 
     let snap = {
         let mut sess = runtime
             .session
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        if let Some(mut coord) = sess.coord.clone() {
-            coord.state_epoch = coord.state_epoch.saturating_add(1);
-            coord.share.source_kind = Some(source_kind);
-            coord.share.source_display_id = if source_kind == ShareSourceKind::Display {
-                Some(source_id)
-            } else {
-                None
-            };
-            coord.share.display_width = src.bounds.width.max(0) as u32;
-            coord.share.display_height = src.bounds.height.max(0) as u32;
-            coord.share.has_audio = with_audio;
-            sess.apply_coord_snapshot(coord);
+        if !runtime.has_live_signaling() {
+            if let Some(mut coord) = sess.coord.clone() {
+                coord.state_epoch = coord.state_epoch.saturating_add(1);
+                coord.share.source_kind = Some(source_kind);
+                coord.share.source_display_id = if source_kind == ShareSourceKind::Display {
+                    Some(source_id)
+                } else {
+                    None
+                };
+                coord.share.display_width = width;
+                coord.share.display_height = height;
+                coord.share.has_audio = with_audio;
+                sess.apply_coord_snapshot(coord);
+            }
         }
         sess.local_share.hide_local_mirror = hide_mirror;
         sess.ui_snapshot()
@@ -952,6 +1197,22 @@ pub async fn share_switch_source(
 pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
     let _ = runtime.capture.stop_capture().await;
     let _ = runtime.audio.stop_share_audio().await;
+    if let Some(engine) = &runtime.real_media {
+        let _ = engine.stop_screen_video().await;
+    }
+
+    let share_epoch = runtime
+        .session
+        .read()
+        .ok()
+        .and_then(|s| s.coord.as_ref().map(|c| c.share.share_epoch))
+        .unwrap_or(0);
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "share_stop",
+            json!({ "shareEpoch": share_epoch, "reason": "user" }),
+        );
+    }
 
     let snap = {
         let mut sess = runtime
@@ -959,17 +1220,19 @@ pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlEr
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
         let _ = sess.guard.revoke(RevokeReason::StopShare);
-        if let Some(mut coord) = sess.coord.clone() {
-            coord.state_epoch = coord.state_epoch.saturating_add(1);
-            coord.control = ControlCoordState {
-                control_epoch: coord.control.control_epoch.saturating_add(1),
-                ..ControlCoordState::default()
-            };
-            coord.share = ShareCoordState {
-                share_epoch: coord.share.share_epoch,
-                ..ShareCoordState::default()
-            };
-            sess.apply_coord_snapshot(coord);
+        if !runtime.has_live_signaling() {
+            if let Some(mut coord) = sess.coord.clone() {
+                coord.state_epoch = coord.state_epoch.saturating_add(1);
+                coord.control = ControlCoordState {
+                    control_epoch: coord.control.control_epoch.saturating_add(1),
+                    ..ControlCoordState::default()
+                };
+                coord.share = ShareCoordState {
+                    share_epoch: coord.share.share_epoch,
+                    ..ShareCoordState::default()
+                };
+                sess.apply_coord_snapshot(coord);
+            }
         }
         sess.ui_snapshot()
     };
@@ -995,6 +1258,13 @@ pub async fn share_swap_request(
     runtime: State<'_, Arc<AppRuntime>>,
     target_share_epoch: ShareEpoch,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "share_swap_req",
+            json!({ "targetShareEpoch": target_share_epoch }),
+        );
+        return Ok(runtime.ui_snapshot());
+    }
     let snap = {
         let mut sess = runtime
             .session
@@ -1032,6 +1302,13 @@ pub async fn share_swap_decide(
     swap_id: String,
     decision: String,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "share_swap_decide",
+            json!({ "swapId": swap_id, "decision": decision }),
+        );
+        return Ok(runtime.ui_snapshot());
+    }
     let snap = {
         let mut sess = runtime
             .session
@@ -1092,6 +1369,40 @@ pub async fn share_swap_commit(
             return Err(LlError::new(ErrorCode::InvalidState));
         }
     }
+    if runtime.has_live_signaling() {
+        let src = runtime
+            .capture
+            .start_capture(source_kind, &source_id, preset_id)
+            .await?;
+        let width = src.bounds.width.max(1) as u32;
+        let height = src.bounds.height.max(1) as u32;
+        if let Some(engine) = &runtime.real_media {
+            let _ = engine.start_screen_video(width, height, preset_id).await;
+        }
+        runtime.media.set_share_preset(preset_id).await?;
+        if with_audio {
+            runtime.audio.start_share_audio(mac_app_pid).await?;
+        }
+        let hide_mirror = source_kind == ShareSourceKind::Display
+            && runtime.capture.is_self_window_on_display(&source_id);
+        if let Ok(mut sess) = runtime.session.write() {
+            sess.local_share.hide_local_mirror = hide_mirror;
+        }
+        runtime.send_signaling(
+            "share_swap_commit",
+            json!({
+                "swapId": swap_id,
+                "presetId": preset_id,
+                "sourceKind": source_kind,
+                "sourceDisplayId": if source_kind == ShareSourceKind::Display { Some(source_id) } else { None },
+                "displayWidth": width,
+                "displayHeight": height,
+                "hasAudio": with_audio,
+            }),
+        );
+        runtime.refresh_wake_lock();
+        return Ok(runtime.ui_snapshot());
+    }
     let snap =
         share_start_impl(&runtime, preset_id, source_kind, source_id, with_audio, mac_app_pid)
             .await?;
@@ -1105,6 +1416,10 @@ pub async fn share_swap_cancel(
     runtime: State<'_, Arc<AppRuntime>>,
     swap_id: String,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.has_live_signaling() {
+        runtime.send_signaling("share_swap_cancel", json!({ "swapId": swap_id }));
+        return Ok(runtime.ui_snapshot());
+    }
     let snap = {
         let mut sess = runtime
             .session
@@ -1133,6 +1448,13 @@ pub async fn share_takeover_coord(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "share_takeover_coord",
+            json!({ "reason": "orphan_recovery" }),
+        );
+        return Ok(runtime.ui_snapshot());
+    }
     let snap = share_stop_impl(&runtime).await?;
     emit_snapshot(&app, &snap);
     Ok(snap)
@@ -1144,14 +1466,36 @@ pub async fn share_set_viewer_preset(
     runtime: State<'_, Arc<AppRuntime>>,
     max_preset_id: Option<QualityPresetId>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = {
+    let (snap, sharer_and_epoch) = {
         let mut sess = runtime
             .session
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
         sess.set_viewer_max_preset(max_preset_id);
-        sess.ui_snapshot()
+        let target = sess.coord.as_ref().and_then(|c| {
+            if c.share.status == ShareCoordStatus::Active {
+                c.share
+                    .sharer_peer_id
+                    .clone()
+                    .map(|id| (id, c.share.share_epoch))
+            } else {
+                None
+            }
+        });
+        (sess.ui_snapshot(), target)
     };
+    if let (Some(preset), Some((sharer_id, share_epoch))) = (max_preset_id, sharer_and_epoch) {
+        let _ = runtime
+            .media
+            .send_ctrl_reliable(
+                &sharer_id,
+                &CtrlReliableMsg::ViewerQualityPref {
+                    share_epoch,
+                    max_preset_id: preset,
+                },
+            )
+            .await;
+    }
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -1188,6 +1532,13 @@ pub async fn ctrl_request(
     target_peer_id: PeerId,
     requested_scope: ControlScopeMask,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "ctrl_req",
+            json!({ "targetPeerId": target_peer_id, "requestedScope": requested_scope }),
+        );
+        return Ok(runtime.ui_snapshot());
+    }
     let snap = {
         let mut sess = runtime
             .session
@@ -1228,6 +1579,10 @@ pub async fn ctrl_cancel(
     runtime: State<'_, Arc<AppRuntime>>,
     request_id: String,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.has_live_signaling() {
+        runtime.send_signaling("ctrl_cancel", json!({ "requestId": request_id }));
+        return Ok(runtime.ui_snapshot());
+    }
     let snap = {
         let mut sess = runtime
             .session
@@ -1262,6 +1617,49 @@ pub async fn ctrl_decide(
     display_id: Option<String>,
     block_future: Option<bool>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.has_live_signaling() {
+        let mut payload = json!({
+            "requestId": request_id,
+            "decision": decision,
+            "grantedScope": granted_scope,
+        });
+        if let Some(bf) = block_future {
+            payload["blockFuture"] = json!(bf);
+        }
+        let share_idle = runtime
+            .session
+            .read()
+            .ok()
+            .and_then(|s| s.coord.as_ref().map(|c| c.share.status == ShareCoordStatus::Idle))
+            .unwrap_or(true);
+        if (decision == "approve" || decision == "downgrade_share_only") && share_idle {
+            let disp_id = display_id.clone().unwrap_or_else(|| "display-1".to_owned());
+            let preset = runtime
+                .settings
+                .read()
+                .map(|s| s.audio.default_share_preset)
+                .unwrap_or_default();
+            let src = runtime
+                .capture
+                .start_capture(ShareSourceKind::Display, &disp_id, preset)
+                .await?;
+            let width = src.bounds.width.max(1) as u32;
+            let height = src.bounds.height.max(1) as u32;
+            if let Some(engine) = &runtime.real_media {
+                let _ = engine.start_screen_video(width, height, preset).await;
+            }
+            payload["sharePayload"] = json!({
+                "presetId": preset,
+                "sourceKind": "display",
+                "sourceDisplayId": disp_id,
+                "displayWidth": width,
+                "displayHeight": height,
+                "hasAudio": false,
+            });
+        }
+        runtime.send_signaling("ctrl_decide", payload);
+        return Ok(runtime.ui_snapshot());
+    }
     let snap = {
         let mut sess = runtime
             .session
@@ -1327,6 +1725,16 @@ pub async fn ctrl_grant_direct(
 ) -> Result<AppUiSnapshot, LlError> {
     if (granted_scope & SCOPE_KM) != 0 && display_id.is_none() {
         return Err(LlError::new(ErrorCode::CtrlWindowOnlyDeny));
+    }
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "ctrl_grant_direct",
+            json!({
+                "controllerPeerId": controller_peer_id,
+                "grantedScope": granted_scope,
+            }),
+        );
+        return Ok(runtime.ui_snapshot());
     }
     let snap = {
         let mut sess = runtime
@@ -1413,7 +1821,11 @@ pub async fn ctrl_send_input(
     let seq = runtime
         .ctrl_input_seq
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let kind = event.get("t").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = event
+        .get("t")
+        .or_else(|| event.get("kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     match kind {
         "absMove" => {
             let x_norm = event.get("xNorm").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -1512,7 +1924,7 @@ pub async fn ctrl_pause(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = {
+    let (snap, control_epoch) = {
         let mut sess = runtime
             .session
             .write()
@@ -1525,13 +1937,19 @@ pub async fn ctrl_pause(
         if !is_host {
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
+        let prev_epoch = coord.control.control_epoch;
         let _ = sess.guard.pause(true);
-        coord.state_epoch = coord.state_epoch.saturating_add(1);
-        coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
-        coord.control.status = ControlCoordStatus::Paused;
-        sess.apply_coord_snapshot(coord);
-        sess.ui_snapshot()
+        if !runtime.has_live_signaling() {
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
+            coord.control.status = ControlCoordStatus::Paused;
+            sess.apply_coord_snapshot(coord);
+        }
+        (sess.ui_snapshot(), prev_epoch)
     };
+    if runtime.has_live_signaling() {
+        runtime.send_signaling("ctrl_pause", json!({ "controlEpoch": control_epoch }));
+    }
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -1541,7 +1959,7 @@ pub async fn ctrl_resume(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = {
+    let (snap, control_epoch) = {
         let mut sess = runtime
             .session
             .write()
@@ -1554,13 +1972,19 @@ pub async fn ctrl_resume(
         if !is_host {
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
+        let prev_epoch = coord.control.control_epoch;
         let _ = sess.guard.resume(true, AppRuntime::now_ms());
-        coord.state_epoch = coord.state_epoch.saturating_add(1);
-        coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
-        coord.control.status = ControlCoordStatus::Active;
-        sess.apply_coord_snapshot(coord);
-        sess.ui_snapshot()
+        if !runtime.has_live_signaling() {
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
+            coord.control.status = ControlCoordStatus::Active;
+            sess.apply_coord_snapshot(coord);
+        }
+        (sess.ui_snapshot(), prev_epoch)
     };
+    if runtime.has_live_signaling() {
+        runtime.send_signaling("ctrl_resume", json!({ "controlEpoch": control_epoch }));
+    }
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -1570,22 +1994,39 @@ pub async fn ctrl_revoke_only(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = {
+    let (snap, control_epoch) = {
         let mut sess = runtime
             .session
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let prev_epoch = sess
+            .coord
+            .as_ref()
+            .map(|c| c.control.control_epoch)
+            .unwrap_or(0);
         let _ = sess.guard.revoke(RevokeReason::UserRevokeOnly);
-        if let Some(mut coord) = sess.coord.clone() {
-            coord.state_epoch = coord.state_epoch.saturating_add(1);
-            coord.control = ControlCoordState {
-                control_epoch: coord.control.control_epoch.saturating_add(1),
-                ..ControlCoordState::default()
-            };
-            sess.apply_coord_snapshot(coord);
+        if !runtime.has_live_signaling() {
+            if let Some(mut coord) = sess.coord.clone() {
+                coord.state_epoch = coord.state_epoch.saturating_add(1);
+                coord.control = ControlCoordState {
+                    control_epoch: coord.control.control_epoch.saturating_add(1),
+                    ..ControlCoordState::default()
+                };
+                sess.apply_coord_snapshot(coord);
+            }
         }
-        sess.ui_snapshot()
+        (sess.ui_snapshot(), prev_epoch)
     };
+    if runtime.has_live_signaling() {
+        runtime.send_signaling(
+            "ctrl_revoke",
+            json!({
+                "controlEpoch": control_epoch,
+                "reason": "user_revoke_only",
+                "nextLevel": "L2",
+            }),
+        );
+    }
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -1595,6 +2036,22 @@ pub async fn ctrl_stop_all(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.has_live_signaling() {
+        let control_epoch = runtime
+            .session
+            .read()
+            .ok()
+            .and_then(|s| s.coord.as_ref().map(|c| c.control.control_epoch))
+            .unwrap_or(0);
+        runtime.send_signaling(
+            "ctrl_revoke",
+            json!({
+                "controlEpoch": control_epoch,
+                "reason": "stop_share",
+                "nextLevel": "L1",
+            }),
+        );
+    }
     let snap = share_stop_impl(&runtime).await?;
     emit_snapshot(&app, &snap);
     Ok(snap)
@@ -2007,6 +2464,45 @@ pub fn crash_list_reports(
 #[tauri::command]
 pub fn crash_clear_reports(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
     runtime.crash_store.clear_all()
+}
+
+#[tauri::command]
+pub fn invite_list(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
+    let _ = runtime.send_signaling("invite_list", json!({}));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn invite_create(
+    runtime: State<'_, Arc<AppRuntime>>,
+    ttl_sec: u64,
+    max_uses: u32,
+    require_approval: bool,
+) -> Result<(), LlError> {
+    let _ = runtime.send_signaling(
+        "invite_create",
+        json!({
+            "ttlSec": ttl_sec,
+            "maxUses": max_uses,
+            "requireApproval": require_approval,
+        }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub fn invite_revoke(runtime: State<'_, Arc<AppRuntime>>, code: String) -> Result<(), LlError> {
+    let _ = runtime.send_signaling("invite_revoke", json!({ "code": code }));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn room_approval_config(
+    runtime: State<'_, Arc<AppRuntime>>,
+    enabled: bool,
+) -> Result<(), LlError> {
+    let _ = runtime.send_signaling("room_approval_config", json!({ "enabled": enabled }));
+    Ok(())
 }
 
 #[cfg(test)]
