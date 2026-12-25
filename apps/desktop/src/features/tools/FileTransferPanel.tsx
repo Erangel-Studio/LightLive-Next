@@ -61,6 +61,7 @@ export interface FileTransferPanelProps {
     file: File,
     sanitizedName: string,
   ) => void | Promise<void>;
+  onChooseFile?: (peerId: string, anonymize: boolean) => Promise<void> | void;
   onAcceptOffer?: (transferId: string) => void | Promise<void>;
   onSaveFile?: (transferId: string) => void | Promise<void>;
   onRejectOrCancel?: (transferId: string) => void | Promise<void>;
@@ -138,6 +139,7 @@ export function FileTransferPanel({
   onToggleLocalOptIn,
   inboundFiles,
   onSendFile,
+  onChooseFile,
   onAcceptOffer,
   onSaveFile,
   onRejectOrCancel,
@@ -148,6 +150,8 @@ export function FileTransferPanel({
   );
   const [internalOptIn, setInternalOptIn] = useState<Record<string, boolean>>({});
   const [dragOver, setDragOver] = useState(false);
+  const [anonymize, setAnonymize] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const [busyTransferId, setBusyTransferId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -218,6 +222,7 @@ export function FileTransferPanel({
       setErrorNotice("需本机与对方同时开启小文件互传后才可发送");
       return;
     }
+    if (onChooseFile) { setErrorNotice("请使用选择文件按钮打开系统文件选择器"); return; }
     const dropped = e.dataTransfer?.files?.[0];
     void handleSelectedFile(dropped);
   };
@@ -230,6 +235,8 @@ export function FileTransferPanel({
     setBusyTransferId(transferId);
     try {
       await fn(transferId);
+    } catch {
+      setErrorNotice("文件操作失败，请检查连接是否仍然有效");
     } finally {
       setBusyTransferId(null);
     }
@@ -377,7 +384,7 @@ export function FileTransferPanel({
       <div
         onDragOver={(e) => {
           e.preventDefault();
-          if (mutuallyEnabled) setDragOver(true);
+          if (mutuallyEnabled && !onChooseFile) setDragOver(true);
         }}
         onDragLeave={() => setDragOver(false)}
         onDrop={handleDrop}
@@ -402,7 +409,7 @@ export function FileTransferPanel({
           ref={fileInputRef}
           type="file"
           data-testid="file-picker-input"
-          disabled={!mutuallyEnabled}
+          disabled={!mutuallyEnabled || Boolean(onChooseFile)}
           style={{ display: "none" }}
           onChange={(e) => {
             const picked = e.target.files?.[0];
@@ -413,13 +420,19 @@ export function FileTransferPanel({
         <button
           type="button"
           className="ll-btn sm accent-soft"
-          disabled={!mutuallyEnabled}
-          onClick={() => fileInputRef.current?.click()}
+          disabled={!mutuallyEnabled || picking}
+          onClick={() => {
+            if (!onChooseFile) { fileInputRef.current?.click(); return; }
+            if (!effectivePeerId || picking) return;
+            setPicking(true);
+            void Promise.resolve(onChooseFile(effectivePeerId, anonymize)).catch(() => setErrorNotice("无法发起文件传输")).finally(() => setPicking(false));
+          }}
           data-testid="file-pick-button"
         >
           <Upload size={14} strokeWidth={1.75} aria-hidden="true" />
           <span>选择文件发送</span>
         </button>
+        {onChooseFile && <label><input type="checkbox" checked={anonymize} disabled={picking} onChange={(e) => setAnonymize(e.target.checked)} /> 隐去原始文件名</label>}
         <span
           style={{
             fontSize: "var(--ll-text-xs)",
@@ -428,7 +441,7 @@ export function FileTransferPanel({
           }}
         >
           {mutuallyEnabled
-            ? "拖拽或选择 ≤10 MB 文件；发送时自动隐藏本机目录路径"
+            ? onChooseFile ? "通过系统文件选择器选择 ≤10 MB 文件；发送时隐藏本机目录路径" : "拖拽或选择 ≤10 MB 文件；发送时自动隐藏本机目录路径"
             : selectedMember
               ? localEnabled && !remoteEnabled
                 ? `等待 ${selectedMember.nickname} 开启互传开关后方可发送`
@@ -640,12 +653,12 @@ export function FileTransferPanel({
                       <button
                         type="button"
                         className="ll-btn sm primary"
-                        disabled={isBusy}
+                        disabled={isBusy || disabled}
                         onClick={() => void runTransferAction(item.transferId, onSaveFile)}
                         data-testid={`save-file-${item.transferId}`}
                       >
                         <Download size={14} strokeWidth={1.75} aria-hidden="true" />
-                        <span>保存文件</span>
+                        <span>{showExecWarn ? "确认风险并保存" : "保存文件"}</span>
                       </button>
                     )}
 
@@ -655,7 +668,7 @@ export function FileTransferPanel({
                       <button
                         type="button"
                         className="ll-btn sm"
-                        disabled={isBusy}
+                        disabled={isBusy || disabled}
                         onClick={() =>
                           void runTransferAction(item.transferId, onRejectOrCancel)
                         }

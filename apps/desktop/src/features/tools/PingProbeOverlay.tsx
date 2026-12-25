@@ -174,6 +174,7 @@ export function PingProbeOverlay({
   }
 
   const effective = stats ?? ZERO_STATS;
+  const hasSamples = effective.sampleCount > 0;
   const metrics: Array<{ label: string; value: string }> = [
     { label: "当前", value: formatMs(effective.currentRttMs) },
     { label: "平均", value: formatMs(effective.avgRttMs) },
@@ -269,7 +270,7 @@ export function PingProbeOverlay({
                 fontWeight: "var(--ll-weight-semibold)",
               }}
             >
-              {m.value}
+              {hasSamples ? m.value : "—"}
             </span>
           </div>
         ))}
