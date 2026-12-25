@@ -798,6 +798,16 @@ impl AppRuntime {
         }
     }
 
+    /// Deliberate user leave/window close is distinct from a reconnectable
+    /// transport shutdown. The server may immediately remove this member.
+    pub fn leave_signaling(&self) {
+        if let Ok(mut guard)=self.signaling.write() {
+            if let Some(handle)=guard.take() {
+                handle.leave();
+            }
+        }
+    }
+
     pub fn can_host_control(&self) -> bool {
         let registered = self.session.read().map(|s| s.guard.host_hotkey_registered).unwrap_or(false);
         let monitor = self.power_monitor.lock().map(|m| m.is_some()).unwrap_or(false);
@@ -1662,7 +1672,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
 
     pub async fn shutdown_room_locked(&self) {
         self.stop_live_audio_io();
-        self.close_signaling();
+        self.leave_signaling();
         self.stop_local_share().await;
         let _ = self.audio.set_muted(true).await;
         let _ = self.audio.reset_room_gains().await;
