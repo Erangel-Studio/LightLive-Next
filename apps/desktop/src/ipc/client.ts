@@ -1,0 +1,787 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  DEFAULT_LOCAL_SETTINGS,
+  ERROR_MESSAGES_ZH,
+  INITIAL_UI_SNAPSHOT,
+  type AppUiSnapshot,
+  type AudioDeviceList,
+  type AudioLevelsPayload,
+  type BootstrapPayload,
+  type CaptureSourceInfo,
+  type ErrorCode,
+  type LlError,
+  type LocalSettings,
+  type MediaStatsPayload,
+  type PermissionsState,
+  type QualityPresetId,
+  type ShareSourceKind,
+  type UpdateChannel,
+} from "./types";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function makeError(code: ErrorCode): LlError {
+  return {
+    code,
+    severity:
+      code === "LL_E_KEY_HIDDEN_IN_SHARE" || code === "LL_E_UPDATE_UNCONFIGURED"
+        ? "info"
+        : code === "LL_E_KEY_TOO_SHORT" ||
+            code === "LL_E_CHAT_TEXT_TOO_LONG" ||
+            code === "LL_E_CHAT_IMAGE_TOO_LARGE" ||
+            code === "LL_E_CHAT_UNSUPPORTED_TYPE"
+          ? "warn"
+          : "error",
+    message: ERROR_MESSAGES_ZH[code],
+  };
+}
+
+function generateLocalRandomKey(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const groups: string[] = [];
+  for (let g = 0; g < 4; g += 1) {
+    let seg = "";
+    for (let i = 0; i < 4; i += 1) {
+      seg += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+    groups.push(seg);
+  }
+  return groups.join("-");
+}
+
+type SnapshotListener = (snapshot: AppUiSnapshot) => void;
+type AudioLevelsListener = (levels: AudioLevelsPayload) => void;
+type MediaStatsListener = (stats: MediaStatsPayload) => void;
+type VideoPacketListener = (packet: Uint8Array) => void;
+
+class MockDesktopBackend {
+  private settings: LocalSettings = structuredClone(DEFAULT_LOCAL_SETTINGS);
+  private permissions: PermissionsState = {
+    mic: "granted",
+    screen: "granted",
+    accessibility: "unknown",
+  };
+  private snapshot: AppUiSnapshot = structuredClone(INITIAL_UI_SNAPSHOT);
+  private rawKey = "";
+  private snapshotListeners = new Set<SnapshotListener>();
+  private audioListeners = new Set<AudioLevelsListener>();
+  private statsListeners = new Set<MediaStatsListener>();
+  private videoListeners = new Set<VideoPacketListener>();
+  private joinTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private emitSnapshot() {
+    const copy = structuredClone(this.snapshot);
+    for (const fn of this.snapshotListeners) fn(copy);
+  }
+
+  onSnapshot(fn: SnapshotListener): UnlistenFn {
+    this.snapshotListeners.add(fn);
+    return () => this.snapshotListeners.delete(fn);
+  }
+
+  onAudioLevels(fn: AudioLevelsListener): UnlistenFn {
+    this.audioListeners.add(fn);
+    return () => this.audioListeners.delete(fn);
+  }
+
+  onMediaStats(fn: MediaStatsListener): UnlistenFn {
+    this.statsListeners.add(fn);
+    return () => this.statsListeners.delete(fn);
+  }
+
+  attachVideo(fn: VideoPacketListener): UnlistenFn {
+    this.videoListeners.add(fn);
+    return () => this.videoListeners.delete(fn);
+  }
+
+  async bootstrap(): Promise<BootstrapPayload> {
+    const platform =
+      typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)
+        ? "macos"
+        : "windows";
+    return {
+      version: "1.0.0",
+      platform,
+      osVersion: platform === "macos" ? "15.2" : "11",
+      settings: structuredClone(this.settings),
+      permissions: structuredClone(this.permissions),
+      uiSnapshot: structuredClone(this.snapshot),
+    };
+  }
+
+  async updateSettings(patch: Partial<LocalSettings>): Promise<LocalSettings> {
+    this.settings = {
+      ...this.settings,
+      ...patch,
+      audio: { ...this.settings.audio, ...(patch.audio ?? {}) },
+      advanced: { ...this.settings.advanced, ...(patch.advanced ?? {}) },
+      updater: { ...this.settings.updater, ...(patch.updater ?? {}) },
+    };
+    return structuredClone(this.settings);
+  }
+
+  async generateKey(): Promise<string> {
+    return generateLocalRandomKey();
+  }
+
+  async joinRoom(rawKeyInput: string, nickname?: string): Promise<void> {
+    const trimmed = rawKeyInput.trim();
+    if (trimmed.length > 0 && trimmed.length < 6) {
+      throw makeError("LL_E_KEY_TOO_SHORT");
+    }
+    const key = trimmed.length === 0 ? generateLocalRandomKey() : trimmed;
+    this.rawKey = key;
+    this.snapshot = {
+      ...structuredClone(INITIAL_UI_SNAPSHOT),
+      phase: "connecting",
+    };
+    this.emitSnapshot();
+
+    await new Promise<void>((resolve) => {
+      this.joinTimer = setTimeout(() => {
+        this.joinTimer = null;
+        if (this.snapshot.phase !== "connecting") {
+          resolve();
+          return;
+        }
+        const selfId = "peer-self-01";
+        const peerB = "peer-b-02";
+        const selfName = nickname?.trim() || this.settings.selfNickname.trim() || "我";
+        this.snapshot = {
+          phase: "active",
+          selfPeerId: selfId,
+          roomKeyMasked: "••••-••••",
+          canRevealKey: true,
+          imgBaseUrl: "ll-img://localhost/mock-session",
+          coord: {
+            protoVersion: 1,
+            stateEpoch: 1,
+            coordinatorPeerId: selfId,
+            peers: [
+              {
+                peerId: selfId,
+                avatarSlot: 0,
+                nickname: selfName,
+                platform: "macos",
+                capabilities: {
+                  canShareAudio: true,
+                  canBeControlledKm: true,
+                  canBeControlledGamepad: false,
+                  canDecodeHevc: true,
+                  appVersion: "1.0.0",
+                },
+                voiceMuted: true,
+                joinedAtMs: Date.now() - 5000,
+              },
+              {
+                peerId: peerB,
+                avatarSlot: 1,
+                nickname: "阿明",
+                platform: "windows",
+                capabilities: {
+                  canShareAudio: true,
+                  canBeControlledKm: true,
+                  canBeControlledGamepad: false,
+                  canDecodeHevc: true,
+                  appVersion: "1.0.0",
+                },
+                voiceMuted: false,
+                joinedAtMs: Date.now() - 1000,
+              },
+            ],
+            share: {
+              status: "idle",
+              shareEpoch: 0,
+              sharerPeerId: null,
+              presetId: this.settings.audio.defaultSharePreset,
+              sourceKind: null,
+              sourceDisplayId: null,
+              displayWidth: 0,
+              displayHeight: 0,
+              hasAudio: false,
+              pendingSwap: null,
+            },
+            control: {
+              status: "none",
+              controlEpoch: 0,
+              hostPeerId: null,
+              controllerPeerId: null,
+              grantedScope: 0,
+              gamepadSlots: [],
+              pendingRequest: null,
+            },
+          },
+          localVoice: {
+            muted: true,
+            micPerm: this.permissions.mic,
+            processingDegraded: [],
+            peerVolumes: {},
+            peerMuted: {},
+            sendShareGain: 1.0,
+            recvShareGain: 1.0,
+          },
+          localShare: {
+            hideLocalMirror: false,
+            viewerMaxPreset: null,
+            coordAnomaly: false,
+          },
+          localControl: {
+            viewMode: "none",
+            relativeMouseLocked: false,
+            smartCrossOsMap: true,
+            emergencyStillSharingBanner: false,
+            miniPillVisible: false,
+          },
+          chat: {
+            canSend: true,
+            messages: [],
+          },
+          updater: this.snapshot.updater,
+        };
+        this.emitSnapshot();
+        for (const fn of this.statsListeners) {
+          fn({
+            connectionType: "direct",
+            rttMs: 22,
+            lossPct: 0.1,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrateKbps: 3800,
+            qualityState: "stable",
+          });
+        }
+        resolve();
+      }, 60);
+    });
+  }
+
+  async cancelJoin(): Promise<void> {
+    if (this.joinTimer) {
+      clearTimeout(this.joinTimer);
+      this.joinTimer = null;
+    }
+    this.rawKey = "";
+    this.snapshot = structuredClone(INITIAL_UI_SNAPSHOT);
+    this.emitSnapshot();
+  }
+
+  async leaveRoom(keepKey: boolean): Promise<string | null> {
+    const saved = keepKey ? this.rawKey : null;
+    this.rawKey = "";
+    this.snapshot = structuredClone(INITIAL_UI_SNAPSHOT);
+    this.emitSnapshot();
+    return saved;
+  }
+
+  async revealKey(): Promise<string> {
+    if (!this.snapshot.canRevealKey) {
+      throw makeError("LL_E_KEY_HIDDEN_IN_SHARE");
+    }
+    return this.rawKey || "ABCD-EFGH-JKLM-2345";
+  }
+
+  async setMuted(muted: boolean): Promise<void> {
+    this.snapshot.localVoice.muted = muted;
+    if (this.snapshot.coord && this.snapshot.selfPeerId) {
+      const me = this.snapshot.coord.peers.find(
+        (p) => p.peerId === this.snapshot.selfPeerId,
+      );
+      if (me) me.voiceMuted = muted;
+    }
+    this.emitSnapshot();
+  }
+
+  async listAudioDevices(): Promise<AudioDeviceList> {
+    return {
+      inputs: [
+        { id: "default-mic", name: "系统默认麦克风", isDefault: true },
+        { id: "usb-mic", name: "USB 桌面麦克风", isDefault: false },
+      ],
+      outputs: [
+        { id: "default-spk", name: "系统默认扬声器", isDefault: true },
+        { id: "headset", name: "头戴式耳机", isDefault: false },
+      ],
+      macApps: [
+        { pid: 1001, name: "浏览器" },
+        { pid: 1002, name: "音乐播放器" },
+      ],
+      permState: this.permissions.mic,
+    };
+  }
+
+  async setGains(params: {
+    peerVolumes?: Record<string, number>;
+    peerMuted?: Record<string, boolean>;
+    sendShareGain?: number;
+    recvShareGain?: number;
+  }): Promise<void> {
+    if (params.peerVolumes) {
+      this.snapshot.localVoice.peerVolumes = {
+        ...this.snapshot.localVoice.peerVolumes,
+        ...params.peerVolumes,
+      };
+    }
+    if (params.peerMuted) {
+      this.snapshot.localVoice.peerMuted = {
+        ...this.snapshot.localVoice.peerMuted,
+        ...params.peerMuted,
+      };
+    }
+    if (typeof params.sendShareGain === "number") {
+      this.snapshot.localVoice.sendShareGain = params.sendShareGain;
+    }
+    if (typeof params.recvShareGain === "number") {
+      this.snapshot.localVoice.recvShareGain = params.recvShareGain;
+    }
+    this.emitSnapshot();
+  }
+
+  async listCaptureSources(): Promise<CaptureSourceInfo[]> {
+    return [
+      {
+        id: "display-1",
+        name: "主显示器 1 (2560×1440)",
+        kind: "display",
+        isPrimary: true,
+        bounds: {
+          x: 0,
+          y: 0,
+          width: 2560,
+          height: 1440,
+          coordSpace: "mac_global_pt",
+        },
+        scaleFactorPct: 200,
+        thumbDataUrl: null,
+      },
+      {
+        id: "win-1",
+        name: "代码编辑器",
+        kind: "window",
+        isPrimary: false,
+        bounds: {
+          x: 120,
+          y: 80,
+          width: 1440,
+          height: 900,
+          coordSpace: "mac_global_pt",
+        },
+        scaleFactorPct: 200,
+        thumbDataUrl: null,
+      },
+    ];
+  }
+
+  async startShare(params: {
+    presetId: QualityPresetId;
+    sourceKind: ShareSourceKind;
+    sourceId: string;
+    withAudio: boolean;
+  }): Promise<void> {
+    if (!this.snapshot.coord || !this.snapshot.selfPeerId) return;
+    this.snapshot.canRevealKey = false;
+    this.snapshot.localShare.hideLocalMirror = params.sourceKind === "display";
+    this.snapshot.coord.share = {
+      status: "active",
+      shareEpoch: this.snapshot.coord.share.shareEpoch + 1,
+      sharerPeerId: this.snapshot.selfPeerId,
+      presetId: params.presetId,
+      sourceKind: params.sourceKind,
+      sourceDisplayId: params.sourceKind === "display" ? params.sourceId : null,
+      displayWidth: 2560,
+      displayHeight: 1440,
+      hasAudio: params.withAudio,
+      pendingSwap: null,
+    };
+    this.emitSnapshot();
+  }
+
+  async stopShare(): Promise<void> {
+    if (!this.snapshot.coord) return;
+    this.snapshot.canRevealKey = true;
+    this.snapshot.localShare.hideLocalMirror = false;
+    this.snapshot.coord.share = {
+      ...this.snapshot.coord.share,
+      status: "idle",
+      sharerPeerId: null,
+      sourceKind: null,
+      sourceDisplayId: null,
+      displayWidth: 0,
+      displayHeight: 0,
+      hasAudio: false,
+      pendingSwap: null,
+    };
+    this.emitSnapshot();
+  }
+
+  async sendChatText(text: string): Promise<string> {
+    if (text.length > 2000) throw makeError("LL_E_CHAT_TEXT_TOO_LONG");
+    const msgId = `msg-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    this.snapshot.chat.messages = [
+      ...this.snapshot.chat.messages,
+      {
+        msgId,
+        senderPeerId: this.snapshot.selfPeerId ?? "peer-self-01",
+        sentAtMs: Date.now(),
+        kind: "text",
+        text,
+        status: "sent",
+      },
+    ];
+    this.emitSnapshot();
+    return msgId;
+  }
+
+  async sendChatImage(bytes: Uint8Array, mime: string): Promise<string> {
+    if (bytes.byteLength > 10 * 1024 * 1024) {
+      throw makeError("LL_E_CHAT_IMAGE_TOO_LARGE");
+    }
+    if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mime)) {
+      throw makeError("LL_E_CHAT_UNSUPPORTED_TYPE");
+    }
+    const msgId = `img-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    this.snapshot.chat.messages = [
+      ...this.snapshot.chat.messages,
+      {
+        msgId,
+        senderPeerId: this.snapshot.selfPeerId ?? "peer-self-01",
+        sentAtMs: Date.now(),
+        kind: "image",
+        image: { width: 1280, height: 720, fullAvailable: true },
+        status: "sent",
+      },
+    ];
+    this.emitSnapshot();
+    return msgId;
+  }
+
+  async retryOrDeleteChat(msgId: string, action: "retry" | "delete"): Promise<void> {
+    if (action === "delete") {
+      this.snapshot.chat.messages = this.snapshot.chat.messages.filter(
+        (m) => m.msgId !== msgId,
+      );
+    } else {
+      this.snapshot.chat.messages = this.snapshot.chat.messages.map((m) =>
+        m.msgId === msgId ? { ...m, status: "sent" } : m,
+      );
+    }
+    this.emitSnapshot();
+  }
+
+  async setFocus(focused: boolean, relativeMouse: boolean): Promise<void> {
+    if (this.snapshot.localControl.viewMode === "l3b_active" && !focused) {
+      this.snapshot.localControl.viewMode = "l3a_standby";
+      this.snapshot.localControl.relativeMouseLocked = false;
+      this.emitSnapshot();
+    } else if (this.snapshot.localControl.viewMode === "l3a_standby" && focused) {
+      this.snapshot.localControl.viewMode = "l3b_active";
+      this.snapshot.localControl.relativeMouseLocked = relativeMouse;
+      this.emitSnapshot();
+    }
+  }
+
+  async exportSanitizedDiag(): Promise<string> {
+    return JSON.stringify(
+      {
+        schemaVersion: 1,
+        generatedAtUtc: new Date().toISOString(),
+        app: { version: "1.0.0", os: "macos", osVersion: "15.2", arch: "aarch64" },
+        room: {
+          inRoom: this.snapshot.phase === "active",
+          peerCount: this.snapshot.coord?.peers.length ?? 0,
+          shareActive: this.snapshot.coord?.share.status === "active",
+        },
+        timeline: [],
+      },
+      null,
+      2,
+    );
+  }
+}
+
+const mockBackend = new MockDesktopBackend();
+
+export const ipcClient = {
+  // --- Events ---
+  async onStateSnapshot(cb: SnapshotListener): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return mockBackend.onSnapshot(cb);
+    return listen<AppUiSnapshot>("ll://state_snapshot", (e) => cb(e.payload));
+  },
+
+  async onAudioLevels(cb: AudioLevelsListener): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return mockBackend.onAudioLevels(cb);
+    return listen<AudioLevelsPayload>("ll://audio_levels", (e) => cb(e.payload));
+  },
+
+  async onMediaStats(cb: MediaStatsListener): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return mockBackend.onMediaStats(cb);
+    return listen<MediaStatsPayload>("ll://media_stats", (e) => cb(e.payload));
+  },
+
+  // --- Bootstrap & Settings ---
+  async appGetBootstrap(): Promise<BootstrapPayload> {
+    if (!isTauriRuntime()) return mockBackend.bootstrap();
+    return invoke<BootstrapPayload>("app_get_bootstrap");
+  },
+
+  async settingsUpdate(patch: Partial<LocalSettings>): Promise<LocalSettings> {
+    if (!isTauriRuntime()) return mockBackend.updateSettings(patch);
+    return invoke<LocalSettings>("settings_update", { patch });
+  },
+
+  async windowSetFullscreen(enabled: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("window_set_fullscreen", { enabled });
+  },
+
+  // --- Room & Key ---
+  async roomGenerateKey(): Promise<string> {
+    if (!isTauriRuntime()) return mockBackend.generateKey();
+    return invoke<string>("room_generate_key");
+  },
+
+  async roomJoin(params: { rawKey: string; nickname?: string }): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.joinRoom(params.rawKey, params.nickname);
+    await invoke("room_join", params);
+  },
+
+  async roomCancelJoin(): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.cancelJoin();
+    await invoke("room_cancel_join");
+  },
+
+  async roomLeave(keepKey: boolean): Promise<string | null> {
+    if (!isTauriRuntime()) return mockBackend.leaveRoom(keepKey);
+    return invoke<string | null>("room_leave", { keepKey });
+  },
+
+  async roomResetReconnect(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("room_reset_reconnect");
+  },
+
+  async roomRevealKey(): Promise<string> {
+    if (!isTauriRuntime()) return mockBackend.revealKey();
+    return invoke<string>("room_reveal_key");
+  },
+
+  // --- Audio ---
+  async audioSetMuted(muted: boolean): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.setMuted(muted);
+    await invoke("audio_set_muted", { muted });
+  },
+
+  async audioListDevices(): Promise<AudioDeviceList> {
+    if (!isTauriRuntime()) return mockBackend.listAudioDevices();
+    return invoke<AudioDeviceList>("audio_list_devices");
+  },
+
+  async audioSetDevices(params: {
+    inputId?: string | null;
+    outputId?: string | null;
+    macAppPid?: number | null;
+  }): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("audio_set_devices", params);
+  },
+
+  async audioSetGains(params: {
+    peerVolumes?: Record<string, number>;
+    peerMuted?: Record<string, boolean>;
+    sendShareGain?: number;
+    recvShareGain?: number;
+  }): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.setGains(params);
+    await invoke("audio_set_gains", params);
+  },
+
+  // --- Chat ---
+  async chatSendText(text: string): Promise<string> {
+    if (!isTauriRuntime()) return mockBackend.sendChatText(text);
+    return invoke<string>("chat_send_text", { text });
+  },
+
+  async chatSendImage(params: {
+    filePath?: string;
+    bytes?: Uint8Array;
+    mime: string;
+  }): Promise<string> {
+    if (!isTauriRuntime()) {
+      return mockBackend.sendChatImage(params.bytes ?? new Uint8Array(0), params.mime);
+    }
+    return invoke<string>("chat_send_image", {
+      filePath: params.filePath,
+      bytes: params.bytes ? Array.from(params.bytes) : undefined,
+      mime: params.mime,
+    });
+  },
+
+  async chatRetryOrDelete(msgId: string, action: "retry" | "delete"): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.retryOrDeleteChat(msgId, action);
+    await invoke("chat_retry_or_delete", { msgId, action });
+  },
+
+  async chatSaveImage(msgId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("chat_save_image", { msgId });
+  },
+
+  // --- Screen Share & Video Channel ---
+  async shareListSources(): Promise<CaptureSourceInfo[]> {
+    if (!isTauriRuntime()) return mockBackend.listCaptureSources();
+    return invoke<CaptureSourceInfo[]>("share_list_sources");
+  },
+
+  async shareStart(params: {
+    presetId: QualityPresetId;
+    sourceKind: ShareSourceKind;
+    sourceId: string;
+    withAudio: boolean;
+    macAppPid?: number | null;
+  }): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.startShare(params);
+    await invoke("share_start", params);
+  },
+
+  async shareSwitchSource(params: {
+    sourceKind: ShareSourceKind;
+    sourceId: string;
+    withAudio: boolean;
+  }): Promise<void> {
+    if (!isTauriRuntime()) {
+      return mockBackend.startShare({
+        presetId: "office_1080p30",
+        ...params,
+      });
+    }
+    await invoke("share_switch_source", params);
+  },
+
+  async shareStop(): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.stopShare();
+    await invoke("share_stop");
+  },
+
+  async shareSwapRequest(targetShareEpoch: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("share_swap_request", { targetShareEpoch });
+  },
+
+  async shareSwapDecide(swapId: string, decision: "approve" | "reject"): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("share_swap_decide", { swapId, decision });
+  },
+
+  async shareSwapCommit(params: {
+    swapId: string;
+    presetId: QualityPresetId;
+    sourceKind: ShareSourceKind;
+    sourceId: string;
+    withAudio: boolean;
+  }): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.startShare(params);
+    await invoke("share_swap_commit", params);
+  },
+
+  async shareSwapCancel(swapId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("share_swap_cancel", { swapId });
+  },
+
+  async shareTakeoverCoord(): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.stopShare();
+    await invoke("share_takeover_coord");
+  },
+
+  async shareSetViewerPreset(maxPresetId: QualityPresetId): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("share_set_viewer_preset", { maxPresetId });
+  },
+
+  async attachVideoChannel(onPacket: VideoPacketListener): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return mockBackend.attachVideo(onPacket);
+    }
+    const channel = new Channel<number[] | Uint8Array>();
+    channel.onmessage = (raw) => {
+      const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+      onPacket(bytes);
+    };
+    await invoke("video_attach_channel", { onFrame: channel });
+    return () => {
+      channel.onmessage = () => {};
+    };
+  },
+
+  async videoRequestKeyframe(shareEpoch: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("video_request_keyframe", { shareEpoch });
+  },
+
+  // --- Control & Stall Hook ---
+  async ctrlSetFocus(params: {
+    focused: boolean;
+    relativeMouse: boolean;
+    smartCrossOsMap?: boolean;
+  }): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.setFocus(params.focused, params.relativeMouse);
+    await invoke("ctrl_set_focus", params);
+  },
+
+  async ctrlReportDecoderStall(stalledMs: number): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.setFocus(false, false);
+    await invoke("ctrl_report_decoder_stall", { stalledMs });
+  },
+
+  async ctrlDismissEmergencyBanner(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("ctrl_dismiss_emergency_banner");
+  },
+
+  // --- Diagnostics, Permissions & Updater ---
+  async diagExportSanitized(mode: "clipboard" | "saveFile"): Promise<string> {
+    if (!isTauriRuntime()) {
+      const report = await mockBackend.exportSanitizedDiag();
+      if (mode === "clipboard" && typeof navigator !== "undefined" && navigator.clipboard) {
+        await navigator.clipboard.writeText(report).catch(() => {});
+      }
+      return report;
+    }
+    return invoke<string>("diag_export_sanitized", { mode });
+  },
+
+  async permCheckAll(): Promise<PermissionsState> {
+    if (!isTauriRuntime()) {
+      return { mic: "granted", screen: "granted", accessibility: "unknown" };
+    }
+    return invoke<PermissionsState>("perm_check_all");
+  },
+
+  async permOpenSettings(kind: "mic" | "screen" | "accessibility"): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("perm_open_settings", { kind });
+  },
+
+  async updaterCheck(channel?: UpdateChannel): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("updater_check", { channel });
+  },
+
+  async updaterDownload(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("updater_download");
+  },
+
+  async updaterCancel(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("updater_cancel");
+  },
+
+  async updaterInstall(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("updater_install");
+  },
+};

@@ -1,0 +1,16 @@
+name = "lightlive-signaling"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "ROOM_DO", class_name = "RoomCoordinatorDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomCoordinatorDO"]
+
+# Production secrets (configure via `wrangler secret put`):
+# - CF_TURN_TOKEN_ID
+# - CF_TURN_API_TOKEN

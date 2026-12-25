@@ -1,0 +1,18 @@
+[package]
+name = "ll-e2e-smoke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+futures-util = { workspace = true }
+ll-crypto = { workspace = true }
+ll-media = { workspace = true }
+ll-proto = { workspace = true }
+ll-room = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+uuid = { workspace = true }

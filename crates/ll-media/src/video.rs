@@ -1,0 +1,474 @@
+//! Compressed Annex-B video tap bridge, SDP DTLS fingerprint extraction,
+//! Polite Peer negotiation rule, TURN refresh scheduling, and preset bitrate math.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use libwebrtc::rtp_parameters::DegradationPreference as RtcDegradationPreference;
+use ll_proto::{
+    DegradationPreference, EncodedVideoCallback, QualityPresetId, QualityPresetSpec, ShareEpoch,
+    VideoFramePacket, VIDEO_FLAG_CONFIG_RESET, VIDEO_FLAG_KEYFRAME,
+};
+
+/// Refresh TURN credentials 5 minutes (300,000 ms) before expiry (docs/06-Detailed-Design.md § 4.1).
+pub const TURN_REFRESH_LEAD_MS: u64 = 300_000;
+
+/// RTP header extension URI for zero playout delay (docs/06-Detailed-Design.md § 5.2).
+pub const PLAYOUT_DELAY_EXTMAP_URI: &str =
+    "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamConfig {
+    codec: u8,
+    width: u16,
+    height: u16,
+}
+
+struct TapSubscriber {
+    share_epoch: Arc<AtomicU32>,
+    callback: Arc<RwLock<Option<EncodedVideoCallback>>>,
+    last_config: Mutex<Option<StreamConfig>>,
+}
+
+struct TapRegistry {
+    subscribers: BTreeMap<u64, Arc<TapSubscriber>>,
+    native_installed: bool,
+}
+
+static TAP_REGISTRY: OnceLock<Mutex<TapRegistry>> = OnceLock::new();
+static NEXT_TAP_SUB_ID: AtomicU64 = AtomicU64::new(1);
+
+fn registry() -> &'static Mutex<TapRegistry> {
+    TAP_REGISTRY.get_or_init(|| {
+        Mutex::new(TapRegistry {
+            subscribers: BTreeMap::new(),
+            native_installed: false,
+        })
+    })
+}
+
+fn dispatch_tapped_frame(
+    codec: u8,
+    is_keyframe: bool,
+    width: u16,
+    height: u16,
+    timestamp_us: u64,
+    payload: &[u8],
+) {
+    if payload.is_empty() {
+        return;
+    }
+
+    // Collect callbacks & packets under the registry lock, then invoke without holding locks.
+    let deliveries: Vec<(EncodedVideoCallback, VideoFramePacket)> = {
+        let Ok(reg) = registry().lock() else {
+            return;
+        };
+        let mut out = Vec::with_capacity(reg.subscribers.len());
+        let cfg = StreamConfig {
+            codec,
+            width,
+            height,
+        };
+
+        for sub in reg.subscribers.values() {
+            let cb_opt = sub
+                .callback
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone());
+            let Some(cb) = cb_opt else {
+                continue;
+            };
+
+            let config_changed = match sub.last_config.lock() {
+                Ok(mut last) => {
+                    if *last != Some(cfg) {
+                        *last = Some(cfg);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+
+            let mut flags = 0u8;
+            if is_keyframe {
+                flags |= VIDEO_FLAG_KEYFRAME;
+            }
+            if config_changed {
+                flags |= VIDEO_FLAG_CONFIG_RESET;
+            }
+
+            let pkt = VideoFramePacket {
+                codec,
+                flags,
+                share_epoch: sub.share_epoch.load(Ordering::Acquire),
+                width,
+                height,
+                timestamp_us,
+                payload: payload.to_vec(),
+            };
+            out.push((cb, pkt));
+        }
+        out
+    };
+
+    for (cb, pkt) in deliveries {
+        cb(pkt);
+    }
+}
+
+fn on_native_encoded_frame(
+    codec: u8,
+    is_keyframe: bool,
+    width: u16,
+    height: u16,
+    timestamp_us: u64,
+    payload: &[u8],
+) {
+    dispatch_tapped_frame(codec, is_keyframe, width, height, timestamp_us, payload);
+}
+
+/// RAII handle connecting one `MediaEngine` instance to the global
+/// `webrtc_sys::encoded_decoder_tap` passthrough hook.
+pub struct VideoTapHandle {
+    id: u64,
+    subscriber: Arc<TapSubscriber>,
+}
+
+impl VideoTapHandle {
+    /// Registers a subscriber and guarantees the native `PassthroughTapVideoDecoder`
+    /// hook is enabled before creating a `PeerConnectionFactory`.
+    pub fn register(initial_share_epoch: ShareEpoch) -> Self {
+        let id = NEXT_TAP_SUB_ID.fetch_add(1, Ordering::Relaxed);
+        let subscriber = Arc::new(TapSubscriber {
+            share_epoch: Arc::new(AtomicU32::new(initial_share_epoch)),
+            callback: Arc::new(RwLock::new(None)),
+            last_config: Mutex::new(None),
+        });
+
+        let mut reg = registry().lock().expect("tap registry mutex poisoned");
+        reg.subscribers.insert(id, Arc::clone(&subscriber));
+        if !reg.native_installed
+            || !webrtc_sys::encoded_decoder_tap::ffi::is_encoded_video_tap_enabled()
+        {
+            webrtc_sys::encoded_decoder_tap::ffi::set_encoded_video_tap(
+                true,
+                on_native_encoded_frame,
+            );
+            reg.native_installed = true;
+        }
+
+        Self { id, subscriber }
+    }
+
+    pub fn set_callback(&self, cb: Option<EncodedVideoCallback>) {
+        if let Ok(mut guard) = self.subscriber.callback.write() {
+            *guard = cb;
+        }
+        self.reset_stream_config();
+    }
+
+    pub fn set_share_epoch(&self, epoch: ShareEpoch) {
+        self.subscriber.share_epoch.store(epoch, Ordering::Release);
+        self.reset_stream_config();
+    }
+
+    pub fn share_epoch(&self) -> ShareEpoch {
+        self.subscriber.share_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn reset_stream_config(&self) {
+        if let Ok(mut guard) = self.subscriber.last_config.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl Drop for VideoTapHandle {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = registry().lock() {
+            reg.subscribers.remove(&self.id);
+            if reg.subscribers.is_empty() && reg.native_installed {
+                webrtc_sys::encoded_decoder_tap::ffi::clear_encoded_video_tap();
+                reg.native_installed = false;
+            }
+        }
+    }
+}
+
+/// Extracts and normalizes the DTLS certificate fingerprint from an SDP string
+/// (RFC 4572 `a=fingerprint:<hash-func> <hex>`).
+///
+/// Returns `None` if no fingerprint is present, if any fingerprint attribute is malformed,
+/// or if multiple `a=fingerprint:` lines disagree (blocks split-fingerprint SDP injection).
+pub fn extract_sdp_dtls_fingerprint(sdp: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line
+            .strip_prefix("a=fingerprint:")
+            .or_else(|| line.strip_prefix("A=FINGERPRINT:"))
+        else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let alg = parts.next()?;
+        let fp = parts.next()?;
+        if parts.next().is_some() || alg.is_empty() || fp.is_empty() {
+            return None;
+        }
+        let normalized = format!("{} {}", alg.to_ascii_lowercase(), fp.to_ascii_lowercase());
+        match &found {
+            Some(prev) if prev != &normalized => return None,
+            Some(_) => {}
+            None => found = Some(normalized),
+        }
+    }
+
+    found
+}
+
+/// Perfect Negotiation Polite Peer rule (docs/06-Detailed-Design.md § 5.1):
+/// `self_id < remote_id` is Impolite / initial Offerer; `self_id > remote_id` is Polite.
+pub fn is_polite_peer(self_id: &str, remote_id: &str) -> bool {
+    self_id > remote_id
+}
+
+/// Returns `true` when TURN credentials should be proactively refreshed
+/// (5 minutes before `expires_at_ms`, per docs/06-Detailed-Design.md § 4.1).
+pub fn needs_turn_refresh(now_ms: u64, expires_at_ms: u64) -> bool {
+    now_ms >= expires_at_ms.saturating_sub(TURN_REFRESH_LEAD_MS)
+}
+
+/// Maps `ll_proto::DegradationPreference` to `libwebrtc`'s `DegradationPreference`.
+pub fn map_degradation_preference(pref: DegradationPreference) -> RtcDegradationPreference {
+    match pref {
+        DegradationPreference::MaintainResolution => RtcDegradationPreference::MaintainResolution,
+        DegradationPreference::MaintainFramerate => RtcDegradationPreference::MaintainFramerate,
+        DegradationPreference::Balanced => RtcDegradationPreference::Balanced,
+    }
+}
+
+/// Computes the effective preset for a viewer capped by an optional per-viewer `max_preset`.
+pub fn effective_viewer_preset(
+    share_preset: QualityPresetId,
+    viewer_max: Option<QualityPresetId>,
+) -> QualityPresetId {
+    let Some(cap) = viewer_max else {
+        return share_preset;
+    };
+    let s = share_preset.spec();
+    let c = cap.spec();
+    if c.max_bitrate_kbps < s.max_bitrate_kbps
+        || (c.max_bitrate_kbps == s.max_bitrate_kbps && c.width * c.height < s.width * s.height)
+    {
+        cap
+    } else {
+        share_preset
+    }
+}
+
+/// Allocates available uplink bandwidth fairly across 1–2 viewers (docs/06-Detailed-Design.md § 5.2):
+/// each viewer receives its `min_bitrate_kbps` floor (scaled proportionally if uplink is below sum of floors),
+/// then remaining uplink is split evenly up to each viewer's `max_bitrate_kbps` cap, independent of join order.
+pub fn compute_fair_viewer_bitrates(
+    available_uplink_kbps: u32,
+    specs: &[QualityPresetSpec],
+) -> Vec<u32> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let total_max: u64 = specs.iter().map(|s| s.max_bitrate_kbps as u64).sum();
+    if available_uplink_kbps as u64 >= total_max {
+        return specs.iter().map(|s| s.max_bitrate_kbps).collect();
+    }
+
+    let total_min: u64 = specs.iter().map(|s| s.min_bitrate_kbps as u64).sum();
+    if available_uplink_kbps as u64 <= total_min {
+        if total_min == 0 {
+            return vec![0; specs.len()];
+        }
+        return specs
+            .iter()
+            .map(|s| ((available_uplink_kbps as u64 * s.min_bitrate_kbps as u64) / total_min) as u32)
+            .collect();
+    }
+
+    let mut alloc: Vec<u32> = specs.iter().map(|s| s.min_bitrate_kbps).collect();
+    let mut remaining = available_uplink_kbps as u64 - total_min;
+
+    // Water-filling across viewers that still have headroom below max_bitrate_kbps.
+    while remaining > 0 {
+        let open: Vec<usize> = specs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (alloc[i] < s.max_bitrate_kbps).then_some(i))
+            .collect();
+        if open.is_empty() {
+            break;
+        }
+        let share = (remaining / open.len() as u64).max(1);
+        let mut distributed = 0u64;
+        for idx in open {
+            if remaining == 0 {
+                break;
+            }
+            let headroom = (specs[idx].max_bitrate_kbps - alloc[idx]) as u64;
+            let grant = headroom.min(share).min(remaining);
+            alloc[idx] += grant as u32;
+            remaining -= grant;
+            distributed += grant;
+        }
+        if distributed == 0 {
+            break;
+        }
+    }
+
+    alloc
+}
+
+/// Lists H.264 NAL unit types found in an Annex-B bitstream (`00 00 01` or `00 00 00 01`).
+pub fn list_h264_nal_types(annex_b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < annex_b.len() {
+        let start_len = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            3
+        } else if i + 4 < annex_b.len()
+            && annex_b[i] == 0
+            && annex_b[i + 1] == 0
+            && annex_b[i + 2] == 0
+            && annex_b[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_start = i + start_len;
+        if nal_start < annex_b.len() {
+            out.push(annex_b[nal_start] & 0x1F);
+        }
+        i = nal_start;
+    }
+    out
+}
+
+/// Parses RFC 6381 `avc1.PPCCLL` codec string from the first H.264 SPS (NAL type 7) in Annex-B bytes.
+pub fn parse_h264_sps_codec_string(annex_b: &[u8]) -> Option<String> {
+    let mut i = 0usize;
+    while i + 4 < annex_b.len() {
+        let start_len = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            3
+        } else if i + 5 < annex_b.len()
+            && annex_b[i] == 0
+            && annex_b[i + 1] == 0
+            && annex_b[i + 2] == 0
+            && annex_b[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_start = i + start_len;
+        if nal_start + 4 <= annex_b.len() && (annex_b[nal_start] & 0x1F) == 7 {
+            let profile_idc = annex_b[nal_start + 1];
+            let constraint = annex_b[nal_start + 2];
+            let level_idc = annex_b[nal_start + 3];
+            return Some(format!("avc1.{profile_idc:02x}{constraint:02x}{level_idc:02x}"));
+        }
+        i = nal_start;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ll_proto::{VIDEO_CODEC_H264_ANNEXB, VIDEO_CODEC_HEVC_ANNEXB};
+
+    #[test]
+    fn extract_sdp_dtls_fingerprint_handles_valid_and_split_sdp() {
+        let sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:BB:CC:DD:EE\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=fingerprint:SHA-256 aa:bb:cc:dd:ee\r\n";
+        assert_eq!(
+            extract_sdp_dtls_fingerprint(sdp).as_deref(),
+            Some("sha-256 aa:bb:cc:dd:ee")
+        );
+
+        // Missing fingerprint -> None
+        assert_eq!(extract_sdp_dtls_fingerprint("v=0\r\nm=audio 9\r\n"), None);
+
+        // Conflicting fingerprints across m-sections -> None (anti-MITM)
+        let split = "v=0\r\na=fingerprint:sha-256 AA:BB\r\na=fingerprint:sha-256 CC:DD\r\n";
+        assert_eq!(extract_sdp_dtls_fingerprint(split), None);
+    }
+
+    #[test]
+    fn polite_peer_and_turn_refresh_rules() {
+        assert!(is_polite_peer("peer_b", "peer_a"));
+        assert!(!is_polite_peer("peer_a", "peer_b"));
+        assert!(!is_polite_peer("peer_a", "peer_a"));
+
+        let expires = 3_600_000u64;
+        assert!(!needs_turn_refresh(3_299_999, expires));
+        assert!(needs_turn_refresh(3_300_000, expires));
+        assert!(needs_turn_refresh(4_000_000, expires));
+        assert!(needs_turn_refresh(0, 100_000));
+    }
+
+    #[test]
+    fn video_tap_sets_keyframe_and_config_reset_on_change() {
+        let handle = VideoTapHandle::register(7);
+        let received = Arc::new(Mutex::new(Vec::<VideoFramePacket>::new()));
+        let rx_clone = Arc::clone(&received);
+        handle.set_callback(Some(Arc::new(move |pkt| {
+            rx_clone.lock().unwrap().push(pkt);
+        })));
+
+        // Frame 1: initial keyframe -> KEYFRAME | CONFIG_RESET
+        dispatch_tapped_frame(VIDEO_CODEC_H264_ANNEXB, true, 1280, 720, 1000, &[0, 0, 0, 1, 0x65]);
+        // Frame 2: same config delta -> flags == 0
+        dispatch_tapped_frame(VIDEO_CODEC_H264_ANNEXB, false, 1280, 720, 2000, &[0, 0, 0, 1, 0x41]);
+        // Frame 3: resolution change -> CONFIG_RESET
+        dispatch_tapped_frame(VIDEO_CODEC_H264_ANNEXB, true, 1920, 1080, 3000, &[0, 0, 0, 1, 0x65]);
+        // Frame 4: codec change -> CONFIG_RESET
+        dispatch_tapped_frame(VIDEO_CODEC_HEVC_ANNEXB, true, 1920, 1080, 4000, &[0, 0, 0, 1, 0x40]);
+
+        let frames = received.lock().unwrap();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0].share_epoch, 7);
+        assert_eq!(frames[0].flags, VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET);
+        assert_eq!(frames[1].flags, 0);
+        assert_eq!(frames[2].flags, VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET);
+        assert_eq!(frames[2].width, 1920);
+        assert_eq!(frames[3].codec, VIDEO_CODEC_HEVC_ANNEXB);
+        assert_eq!(frames[3].flags, VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET);
+
+        // Verify 24B wire header roundtrip
+        let wire = frames[0].encode();
+        assert_eq!(VideoFramePacket::decode(&wire), Some(frames[0].clone()));
+    }
+
+    #[test]
+    fn fair_viewer_bitrate_allocation_is_order_independent() {
+        let a = QualityPresetId::High1440p60.spec(); // min 2000, max 10000
+        let b = QualityPresetId::Saver720p30.spec(); // min 350, max 1200
+
+        // Plenty of uplink -> both get max
+        assert_eq!(compute_fair_viewer_bitrates(20_000, &[a, b]), vec![10_000, 1_200]);
+
+        // Constrained uplink 6000 kbps:
+        // floors = 2000 + 350 = 2350, remaining = 3650
+        // b only needs +850 to reach 1200, a gets remaining +2800 -> 4800
+        let alloc_ab = compute_fair_viewer_bitrates(6_000, &[a, b]);
+        let alloc_ba = compute_fair_viewer_bitrates(6_000, &[b, a]);
+        assert_eq!(alloc_ab, vec![4_800, 1_200]);
+        assert_eq!(alloc_ba, vec![1_200, 4_800]);
+    }
+}

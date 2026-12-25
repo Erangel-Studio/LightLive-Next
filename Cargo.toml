@@ -9,6 +9,7 @@ members = [
   "crates/ll-media",
   "crates/ll-input",
   "crates/ll-updater",
+  "crates/ll-e2e-smoke",
   "probes/webrtc-annexb",
 ]
 exclude = ["vendor/webrtc-sys"]

@@ -1,0 +1,914 @@
+//! Per-peer `libwebrtc` `PeerConnection` wrapper:
+//! - Perfect Negotiation (Polite vs Impolite peer) + `dtlsProof` verification
+//! - 4 pre-negotiated SCTP DataChannels (`0=chat`, `1=ctrl-reliable`, `2=ctrl-realtime`, `3=file`)
+//! - H.264 codec preference & 6-preset bitrate/framerate/degradation control
+//! - 1 Hz `MediaStatsSummary` extraction
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use libwebrtc::data_channel::{DataChannel, DataChannelInit, DataChannelState};
+use libwebrtc::ice_candidate::IceCandidate;
+use libwebrtc::media_stream_track::MediaStreamTrack;
+use libwebrtc::peer_connection::{
+    AnswerOptions, BitrateSettings, OfferOptions, PeerConnection, PeerConnectionState,
+    SignalingState,
+};
+use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+use libwebrtc::peer_connection_factory::{PeerConnectionFactory, RtcConfiguration};
+use libwebrtc::rtp_sender::RtpSender;
+use libwebrtc::session_description::{SdpType, SessionDescription};
+use libwebrtc::stats::{IceCandidatePairState, IceCandidateType, QualityLimitationReason, RtcStats};
+use libwebrtc::video_source::native::NativeVideoSource;
+use libwebrtc::video_source::VideoResolution;
+use libwebrtc::MediaType;
+use ll_proto::{
+    CtrlRealtimePacket, CtrlReliableMsg, ErrorCode, LlError, MediaEpoch, MediaStatsSummary,
+    PeerId, QualityPresetId,
+};
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+use zeroize::Zeroizing;
+
+use crate::chat_dc::{ChatDcSession, ChatInboundAction, CompletedChatImage};
+use crate::video::{
+    effective_viewer_preset, extract_sdp_dtls_fingerprint, map_degradation_preference,
+};
+
+pub const DC_ID_CHAT: i32 = 0;
+pub const DC_ID_CTRL_RELIABLE: i32 = 1;
+pub const DC_ID_CTRL_REALTIME: i32 = 2;
+pub const DC_ID_FILE: i32 = 3;
+
+pub const DC_LABEL_CHAT: &str = "chat";
+pub const DC_LABEL_CTRL_RELIABLE: &str = "ctrl-reliable";
+pub const DC_LABEL_CTRL_REALTIME: &str = "ctrl-realtime";
+pub const DC_LABEL_FILE: &str = "file";
+
+const SCTP_BACKPRESSURE_THRESHOLD_BYTES: u64 = 128 * 1024;
+const SCTP_BACKPRESSURE_MAX_WAIT_ITERS: usize = 400; // up to ~2s per chunk
+
+/// Cryptographic room identity used to compute and verify `dtlsProof` on every SDP exchange.
+#[derive(Clone)]
+pub struct RoomMediaAuth {
+    pub room_id: String,
+    pub self_peer_id: PeerId,
+    pub room_auth_key: Arc<Zeroizing<[u8; 32]>>,
+}
+
+impl std::fmt::Debug for RoomMediaAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoomMediaAuth")
+            .field("room_id", &self.room_id)
+            .field("self_peer_id", &self.self_peer_id)
+            .field("room_auth_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Wire-serializable ICE candidate payload for signaling transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceCandidatePayload {
+    pub sdp_mid: String,
+    pub sdp_mline_index: i32,
+    pub candidate: String,
+}
+
+/// Outbound signaling messages emitted by `ll-media` for forwarding via `workers/signaling`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundSignal {
+    Sdp {
+        to_peer_id: PeerId,
+        media_epoch: MediaEpoch,
+        sdp_type: String,
+        sdp: String,
+        dtls_proof: Option<String>,
+    },
+    IceCandidate {
+        to_peer_id: PeerId,
+        media_epoch: MediaEpoch,
+        candidate: IceCandidatePayload,
+    },
+}
+
+/// Inbound events decoded from remote SCTP DataChannels and PeerConnection state transitions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InboundMediaEvent {
+    ChatText {
+        peer_id: PeerId,
+        msg_id: String,
+        sent_at_ms: u64,
+        body: String,
+    },
+    ChatImage(CompletedChatImage),
+    ChatAck {
+        peer_id: PeerId,
+        msg_id: String,
+        ok: bool,
+    },
+    CtrlReliable {
+        peer_id: PeerId,
+        msg: CtrlReliableMsg,
+    },
+    CtrlRealtime {
+        peer_id: PeerId,
+        packet: CtrlRealtimePacket,
+    },
+    FileChunk {
+        peer_id: PeerId,
+        bytes: Vec<u8>,
+    },
+    PeerConnectionStateChanged {
+        peer_id: PeerId,
+        state: String,
+    },
+    DataChannelOpen {
+        peer_id: PeerId,
+        label: String,
+    },
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn negotiated_dc_init(id: i32, ordered: bool, max_retransmits: Option<i32>) -> DataChannelInit {
+    DataChannelInit {
+        ordered,
+        max_retransmit_time: None,
+        max_retransmits,
+        protocol: String::new(),
+        negotiated: true,
+        id,
+        priority: None,
+    }
+}
+
+/// Parameters for creating a [`PeerSession`].
+pub struct PeerSessionParams {
+    pub rtc_config: RtcConfiguration,
+    pub peer_id: PeerId,
+    pub polite: bool,
+    pub media_epoch: MediaEpoch,
+    pub chat_session: Arc<Mutex<ChatDcSession>>,
+    pub outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
+    pub inbound_event_tx: mpsc::UnboundedSender<InboundMediaEvent>,
+}
+
+/// Manages a single `PeerConnection` to one remote peer and its 4 negotiated SCTP DataChannels.
+pub struct PeerSession {
+    pub peer_id: PeerId,
+    pub polite: bool,
+    pub media_epoch: MediaEpoch,
+    pc: PeerConnection,
+    dc_chat: DataChannel,
+    dc_ctrl_reliable: DataChannel,
+    dc_ctrl_realtime: DataChannel,
+    dc_file: DataChannel,
+    video_sender: Option<RtpSender>,
+    viewer_max_preset: Option<QualityPresetId>,
+    remote_description_set: bool,
+    making_offer: bool,
+    pending_remote_ice: Vec<IceCandidatePayload>,
+}
+
+impl PeerSession {
+    pub fn new(
+        factory: &PeerConnectionFactory,
+        params: PeerSessionParams,
+    ) -> Result<Self, LlError> {
+        let PeerSessionParams {
+            rtc_config,
+            peer_id,
+            polite,
+            media_epoch,
+            chat_session,
+            outbound_signal_tx,
+            inbound_event_tx,
+        } = params;
+        let pc = factory.create_peer_connection(rtc_config).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("create_peer_connection: {e}"))
+        })?;
+
+        // Wire ICE candidates -> outbound signaling
+        let ice_peer = peer_id.clone();
+        let ice_tx = outbound_signal_tx;
+        pc.on_ice_candidate(Some(Box::new(move |cand| {
+            let _ = ice_tx.send(OutboundSignal::IceCandidate {
+                to_peer_id: ice_peer.clone(),
+                media_epoch,
+                candidate: IceCandidatePayload {
+                    sdp_mid: cand.sdp_mid(),
+                    sdp_mline_index: cand.sdp_mline_index(),
+                    candidate: cand.candidate(),
+                },
+            });
+        })));
+
+        // Wire PeerConnection state -> inbound events
+        let state_peer = peer_id.clone();
+        let state_tx = inbound_event_tx.clone();
+        pc.on_connection_state_change(Some(Box::new(move |state| {
+            let state_str = match state {
+                PeerConnectionState::New => "new",
+                PeerConnectionState::Connecting => "connecting",
+                PeerConnectionState::Connected => "connected",
+                PeerConnectionState::Disconnected => "disconnected",
+                PeerConnectionState::Failed => "failed",
+                PeerConnectionState::Closed => "closed",
+            };
+            let _ = state_tx.send(InboundMediaEvent::PeerConnectionStateChanged {
+                peer_id: state_peer.clone(),
+                state: state_str.to_owned(),
+            });
+        })));
+
+        // Pre-create all 4 negotiated SCTP DataChannels (zero DCEP handshake latency)
+        let dc_chat = pc
+            .create_data_channel(DC_LABEL_CHAT, negotiated_dc_init(DC_ID_CHAT, true, None))
+            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("create dc chat: {e}")))?;
+
+        let dc_ctrl_reliable = pc
+            .create_data_channel(
+                DC_LABEL_CTRL_RELIABLE,
+                negotiated_dc_init(DC_ID_CTRL_RELIABLE, true, None),
+            )
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("create dc ctrl-reliable: {e}"))
+            })?;
+
+        let dc_ctrl_realtime = pc
+            .create_data_channel(
+                DC_LABEL_CTRL_REALTIME,
+                negotiated_dc_init(DC_ID_CTRL_REALTIME, false, Some(0)),
+            )
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("create dc ctrl-realtime: {e}"))
+            })?;
+
+        let dc_file = pc
+            .create_data_channel(DC_LABEL_FILE, negotiated_dc_init(DC_ID_FILE, true, None))
+            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("create dc file: {e}")))?;
+
+        Self::wire_chat_dc(&dc_chat, &peer_id, chat_session, inbound_event_tx.clone());
+        Self::wire_ctrl_reliable_dc(&dc_ctrl_reliable, &peer_id, inbound_event_tx.clone());
+        Self::wire_ctrl_realtime_dc(&dc_ctrl_realtime, &peer_id, inbound_event_tx.clone());
+        Self::wire_file_dc(&dc_file, &peer_id, inbound_event_tx);
+
+        Ok(Self {
+            peer_id,
+            polite,
+            media_epoch,
+            pc,
+            dc_chat,
+            dc_ctrl_reliable,
+            dc_ctrl_realtime,
+            dc_file,
+            video_sender: None,
+            viewer_max_preset: None,
+            remote_description_set: false,
+            making_offer: false,
+            pending_remote_ice: Vec::new(),
+        })
+    }
+
+    fn wire_open_event(
+        dc: &DataChannel,
+        peer_id: &str,
+        label: &'static str,
+        tx: mpsc::UnboundedSender<InboundMediaEvent>,
+    ) {
+        let peer = peer_id.to_owned();
+        dc.on_state_change(Some(Box::new(move |state| {
+            if state == DataChannelState::Open {
+                let _ = tx.send(InboundMediaEvent::DataChannelOpen {
+                    peer_id: peer.clone(),
+                    label: label.to_owned(),
+                });
+            }
+        })));
+    }
+
+    fn wire_chat_dc(
+        dc: &DataChannel,
+        peer_id: &str,
+        chat_session: Arc<Mutex<ChatDcSession>>,
+        tx: mpsc::UnboundedSender<InboundMediaEvent>,
+    ) {
+        Self::wire_open_event(dc, peer_id, DC_LABEL_CHAT, tx.clone());
+        let peer = peer_id.to_owned();
+        let dc_for_ack = dc.clone();
+        dc.on_message(Some(Box::new(move |buf| {
+            let now = now_unix_ms();
+            let dispatch = {
+                let Ok(mut guard) = chat_session.lock() else {
+                    return;
+                };
+                guard.on_incoming_frame(&peer, buf.data, buf.binary, now)
+            };
+
+            match dispatch {
+                Ok(res) => {
+                    if let Some(ack_json) = res.reply_ack_json {
+                        let _ = dc_for_ack.send(ack_json.as_bytes(), false);
+                    }
+                    if let Some(action) = res.action {
+                        let event = match action {
+                            ChatInboundAction::Text {
+                                peer_id,
+                                msg_id,
+                                sent_at_ms,
+                                body,
+                            } => InboundMediaEvent::ChatText {
+                                peer_id,
+                                msg_id,
+                                sent_at_ms,
+                                body,
+                            },
+                            ChatInboundAction::Image(img) => InboundMediaEvent::ChatImage(img),
+                            ChatInboundAction::Ack {
+                                peer_id,
+                                msg_id,
+                                ok,
+                            } => InboundMediaEvent::ChatAck {
+                                peer_id,
+                                msg_id,
+                                ok,
+                            },
+                        };
+                        let _ = tx.send(event);
+                    }
+                }
+                Err(err) => {
+                    warn!(peer = %peer, error = %err, "dropped invalid chat DC frame");
+                }
+            }
+        })));
+    }
+
+    fn wire_ctrl_reliable_dc(
+        dc: &DataChannel,
+        peer_id: &str,
+        tx: mpsc::UnboundedSender<InboundMediaEvent>,
+    ) {
+        Self::wire_open_event(dc, peer_id, DC_LABEL_CTRL_RELIABLE, tx.clone());
+        let peer = peer_id.to_owned();
+        dc.on_message(Some(Box::new(move |buf| {
+            if buf.binary {
+                return;
+            }
+            if let Ok(msg) = serde_json::from_slice::<CtrlReliableMsg>(buf.data) {
+                let _ = tx.send(InboundMediaEvent::CtrlReliable {
+                    peer_id: peer.clone(),
+                    msg,
+                });
+            }
+        })));
+    }
+
+    fn wire_ctrl_realtime_dc(
+        dc: &DataChannel,
+        peer_id: &str,
+        tx: mpsc::UnboundedSender<InboundMediaEvent>,
+    ) {
+        Self::wire_open_event(dc, peer_id, DC_LABEL_CTRL_REALTIME, tx.clone());
+        let peer = peer_id.to_owned();
+        dc.on_message(Some(Box::new(move |buf| {
+            if let Some(packet) = CtrlRealtimePacket::decode(buf.data) {
+                let _ = tx.send(InboundMediaEvent::CtrlRealtime {
+                    peer_id: peer.clone(),
+                    packet,
+                });
+            }
+        })));
+    }
+
+    fn wire_file_dc(
+        dc: &DataChannel,
+        peer_id: &str,
+        tx: mpsc::UnboundedSender<InboundMediaEvent>,
+    ) {
+        Self::wire_open_event(dc, peer_id, DC_LABEL_FILE, tx.clone());
+        let peer = peer_id.to_owned();
+        dc.on_message(Some(Box::new(move |buf| {
+            let _ = tx.send(InboundMediaEvent::FileChunk {
+                peer_id: peer.clone(),
+                bytes: buf.data.to_vec(),
+            });
+        })));
+    }
+
+    pub fn set_configuration(&self, config: RtcConfiguration) -> Result<(), LlError> {
+        self.pc.set_configuration(config).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("set_configuration: {e}"))
+        })
+    }
+
+    pub fn data_channel_open(&self, label: &str) -> bool {
+        let dc = match label {
+            DC_LABEL_CHAT => &self.dc_chat,
+            DC_LABEL_CTRL_RELIABLE => &self.dc_ctrl_reliable,
+            DC_LABEL_CTRL_REALTIME => &self.dc_ctrl_realtime,
+            DC_LABEL_FILE => &self.dc_file,
+            _ => return false,
+        };
+        dc.state() == DataChannelState::Open
+    }
+
+    /// Attaches a screen `NativeVideoSource`, enforces H.264 codec preference on the video
+    /// transceiver, and applies the preset bitrate/framerate/degradation parameters.
+    pub fn attach_video_track(
+        &mut self,
+        factory: &PeerConnectionFactory,
+        source: &NativeVideoSource,
+        share_preset: QualityPresetId,
+    ) -> Result<(), LlError> {
+        if self.video_sender.is_some() {
+            return self.apply_video_preset(share_preset, Some(source.video_resolution()));
+        }
+
+        let track = factory.create_video_track("screen", source.clone());
+        let sender = self
+            .pc
+            .add_track(MediaStreamTrack::Video(track), &["screen-stream"])
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("add video track: {e}"))
+            })?;
+
+        self.prefer_h264_on_video_transceivers(factory);
+        self.video_sender = Some(sender);
+        self.apply_video_preset(share_preset, Some(source.video_resolution()))
+    }
+
+    /// Removes the attached screen video track if present.
+    pub fn detach_video_track(&mut self) -> Result<(), LlError> {
+        if let Some(sender) = self.video_sender.take() {
+            self.pc.remove_track(sender).map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("remove video track: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn prefer_h264_on_video_transceivers(&self, factory: &PeerConnectionFactory) {
+        let sender_caps = factory.get_rtp_sender_capabilities(MediaType::Video);
+        let h264_codecs: Vec<_> = sender_caps
+            .codecs
+            .into_iter()
+            .filter(|c| c.mime_type.eq_ignore_ascii_case("video/H264"))
+            .collect();
+        if h264_codecs.is_empty() {
+            warn!(peer = %self.peer_id, "no H.264 sender codecs reported by libwebrtc");
+            return;
+        }
+        for tr in self.pc.transceivers() {
+            if matches!(tr.sender().track(), Some(MediaStreamTrack::Video(_))) {
+                if let Err(e) = tr.set_codec_preferences(h264_codecs.clone()) {
+                    warn!(peer = %self.peer_id, error = %e, "set_codec_preferences(H264) failed");
+                }
+            }
+        }
+    }
+
+    pub fn set_viewer_max_preset(
+        &mut self,
+        max_preset: QualityPresetId,
+        share_preset: QualityPresetId,
+        source_resolution: Option<VideoResolution>,
+    ) -> Result<(), LlError> {
+        self.viewer_max_preset = Some(max_preset);
+        self.apply_video_preset(share_preset, source_resolution)
+    }
+
+    /// Applies preset bitrate/framerate/degradation parameters to this peer's video `RtpSender`
+    /// and connection-level bandwidth estimator.
+    pub fn apply_video_preset(
+        &self,
+        share_preset: QualityPresetId,
+        source_resolution: Option<VideoResolution>,
+    ) -> Result<(), LlError> {
+        let eff_preset = effective_viewer_preset(share_preset, self.viewer_max_preset);
+        let spec = eff_preset.spec();
+
+        let Some(sender) = &self.video_sender else {
+            return Ok(());
+        };
+
+        let mut params = sender.parameters();
+        params.set_degradation_preference(map_degradation_preference(spec.degradation));
+
+        let scale_down = source_resolution.and_then(|res| {
+            if res.width > spec.width && spec.width > 0 {
+                Some((res.width as f64 / spec.width as f64).max(1.0))
+            } else {
+                None
+            }
+        });
+
+        for enc in &mut params.encodings {
+            enc.active = true;
+            enc.max_bitrate = Some(spec.max_bitrate_kbps as u64 * 1000);
+            enc.max_framerate = Some(spec.fps as f64);
+            enc.scale_resolution_down_by = scale_down;
+        }
+
+        if !params.encodings.is_empty() {
+            sender.set_parameters(params).map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("sender set_parameters: {e}"))
+            })?;
+        }
+
+        // Also guide PeerConnection bandwidth estimator floor/cap.
+        let min_bps = spec.min_bitrate_kbps as u64 * 1000;
+        let max_bps = spec.max_bitrate_kbps as u64 * 1000;
+        let _ = self.pc.set_bitrate(BitrateSettings {
+            min_bitrate_bps: Some(min_bps),
+            start_bitrate_bps: None,
+            max_bitrate_bps: Some(max_bps),
+        });
+
+        Ok(())
+    }
+
+    /// Creates an SDP offer, sets local description, and computes `dtlsProof` when `auth` is present.
+    pub async fn create_offer(
+        &mut self,
+        auth: Option<&RoomMediaAuth>,
+        ice_restart: bool,
+    ) -> Result<OutboundSignal, LlError> {
+        self.making_offer = true;
+        let opts = OfferOptions {
+            ice_restart,
+            offer_to_receive_audio: None,
+            offer_to_receive_video: None,
+        };
+        let offer_res = self.pc.create_offer(opts).await;
+        let offer = match offer_res {
+            Ok(o) => o,
+            Err(e) => {
+                self.making_offer = false;
+                return Err(LlError::with_detail(
+                    ErrorCode::Internal,
+                    format!("create_offer: {e}"),
+                ));
+            }
+        };
+
+        let sdp_str = offer.to_string();
+        let set_res = self.pc.set_local_description(offer).await;
+        self.making_offer = false;
+        set_res.map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("set_local_description: {e}"))
+        })?;
+
+        let dtls_proof = Self::compute_local_proof(&sdp_str, auth)?;
+
+        Ok(OutboundSignal::Sdp {
+            to_peer_id: self.peer_id.clone(),
+            media_epoch: self.media_epoch,
+            sdp_type: "offer".to_owned(),
+            sdp: sdp_str,
+            dtls_proof,
+        })
+    }
+
+    /// Verifies remote `dtlsProof` (BEFORE `setRemoteDescription`), handles Perfect Negotiation
+    /// glare, applies the remote SDP, flushes buffered ICE candidates, and returns an Answer when
+    /// processing an Offer.
+    pub async fn handle_remote_sdp(
+        &mut self,
+        from_peer_id: &str,
+        media_epoch: MediaEpoch,
+        sdp_type_str: &str,
+        sdp: &str,
+        dtls_proof: Option<&str>,
+        auth: Option<&RoomMediaAuth>,
+    ) -> Result<Option<OutboundSignal>, LlError> {
+        // Hard security gate: verify DTLS fingerprint HMAC BEFORE touching libwebrtc.
+        if let Some(auth_ctx) = auth {
+            let proof = dtls_proof.ok_or_else(|| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
+            let remote_fp = extract_sdp_dtls_fingerprint(sdp)
+                .ok_or_else(|| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
+            ll_crypto::verify_dtls_proof(
+                &auth_ctx.room_auth_key,
+                &auth_ctx.room_id,
+                from_peer_id,
+                &remote_fp,
+                proof,
+            )?;
+        }
+
+        let sdp_type: SdpType = sdp_type_str.parse().map_err(|_| {
+            LlError::with_detail(
+                ErrorCode::InvalidState,
+                format!("unknown SDP type: {sdp_type_str}"),
+            )
+        })?;
+
+        let desc = SessionDescription::parse(sdp, sdp_type).map_err(|e| {
+            LlError::with_detail(ErrorCode::InvalidState, format!("parse remote SDP: {e}"))
+        })?;
+
+        let is_offer = sdp_type == SdpType::Offer;
+        let offer_collision = is_offer
+            && (self.making_offer || self.pc.signaling_state() != SignalingState::Stable);
+
+        if offer_collision {
+            if !self.polite {
+                debug!(peer = %self.peer_id, "impolite peer ignoring colliding remote offer");
+                return Ok(None);
+            }
+            debug!(peer = %self.peer_id, "polite peer rolling back local offer on glare");
+            if let Ok(rollback) = SessionDescription::parse("", SdpType::Rollback) {
+                let _ = self.pc.set_local_description(rollback).await;
+            }
+        }
+
+        if media_epoch > self.media_epoch {
+            self.media_epoch = media_epoch;
+        }
+
+        self.pc.set_remote_description(desc).await.map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("set_remote_description: {e}"))
+        })?;
+        self.remote_description_set = true;
+
+        // Drain any remote ICE candidates that arrived before remote description.
+        let buffered = std::mem::take(&mut self.pending_remote_ice);
+        for cand in buffered {
+            let _ = self.apply_ice_candidate_now(&cand).await;
+        }
+
+        if is_offer {
+            let answer = self
+                .pc
+                .create_answer(AnswerOptions::default())
+                .await
+                .map_err(|e| {
+                    LlError::with_detail(ErrorCode::Internal, format!("create_answer: {e}"))
+                })?;
+            let answer_sdp = answer.to_string();
+            self.pc.set_local_description(answer).await.map_err(|e| {
+                LlError::with_detail(
+                    ErrorCode::Internal,
+                    format!("set_local_description(answer): {e}"),
+                )
+            })?;
+            let proof = Self::compute_local_proof(&answer_sdp, auth)?;
+            return Ok(Some(OutboundSignal::Sdp {
+                to_peer_id: self.peer_id.clone(),
+                media_epoch: self.media_epoch,
+                sdp_type: "answer".to_owned(),
+                sdp: answer_sdp,
+                dtls_proof: proof,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    fn compute_local_proof(
+        sdp: &str,
+        auth: Option<&RoomMediaAuth>,
+    ) -> Result<Option<String>, LlError> {
+        let Some(auth_ctx) = auth else {
+            return Ok(None);
+        };
+        let local_fp = extract_sdp_dtls_fingerprint(sdp).ok_or_else(|| {
+            LlError::with_detail(ErrorCode::Internal, "local SDP missing DTLS fingerprint")
+        })?;
+        Ok(Some(ll_crypto::compute_dtls_proof(
+            &auth_ctx.room_auth_key,
+            &auth_ctx.room_id,
+            &auth_ctx.self_peer_id,
+            &local_fp,
+        )))
+    }
+
+    pub async fn add_remote_ice_candidate(
+        &mut self,
+        candidate: IceCandidatePayload,
+    ) -> Result<(), LlError> {
+        if !self.remote_description_set {
+            self.pending_remote_ice.push(candidate);
+            return Ok(());
+        }
+        self.apply_ice_candidate_now(&candidate).await
+    }
+
+    async fn apply_ice_candidate_now(
+        &self,
+        candidate: &IceCandidatePayload,
+    ) -> Result<(), LlError> {
+        let parsed = IceCandidate::parse(
+            &candidate.sdp_mid,
+            candidate.sdp_mline_index,
+            &candidate.candidate,
+        )
+        .map_err(|e| {
+            LlError::with_detail(ErrorCode::InvalidState, format!("parse ICE candidate: {e}"))
+        })?;
+        self.pc.add_ice_candidate(parsed).await.map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("add_ice_candidate: {e}"))
+        })
+    }
+
+    pub fn send_chat_json(&self, json: &str) -> Result<(), LlError> {
+        if self.dc_chat.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                format!("chat DataChannel not open for peer {}", self.peer_id),
+            ));
+        }
+        self.dc_chat.send(json.as_bytes(), false).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("send chat text: {e}"))
+        })
+    }
+
+    /// Sends one binary image chunk over `chat` DC, applying gentle SCTP backpressure
+    /// so large (up to 10 MiB) image transfers never overflow the SCTP send buffer.
+    pub async fn send_chat_binary_chunk(&self, chunk: &[u8]) -> Result<(), LlError> {
+        if self.dc_chat.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                format!("chat DataChannel not open for peer {}", self.peer_id),
+            ));
+        }
+        for _ in 0..SCTP_BACKPRESSURE_MAX_WAIT_ITERS {
+            if self.dc_chat.buffered_amount() <= SCTP_BACKPRESSURE_THRESHOLD_BYTES {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.dc_chat.send(chunk, true).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("send chat chunk: {e}"))
+        })
+    }
+
+    pub fn send_ctrl_reliable(&self, msg: &CtrlReliableMsg) -> Result<(), LlError> {
+        if self.dc_ctrl_reliable.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                format!("ctrl-reliable DataChannel not open for peer {}", self.peer_id),
+            ));
+        }
+        let json = serde_json::to_string(msg).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("serialize ctrl-reliable: {e}"))
+        })?;
+        self.dc_ctrl_reliable
+            .send(json.as_bytes(), false)
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("send ctrl-reliable: {e}"))
+            })
+    }
+
+    pub fn send_ctrl_realtime(&self, pkt: &CtrlRealtimePacket) -> Result<(), LlError> {
+        if self.dc_ctrl_realtime.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                format!("ctrl-realtime DataChannel not open for peer {}", self.peer_id),
+            ));
+        }
+        let encoded = pkt.encode();
+        self.dc_ctrl_realtime.send(&encoded, true).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("send ctrl-realtime: {e}"))
+        })
+    }
+
+    pub fn send_file_bytes(&self, bytes: &[u8]) -> Result<(), LlError> {
+        if self.dc_file.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                format!("file DataChannel not open for peer {}", self.peer_id),
+            ));
+        }
+        self.dc_file.send(bytes, true).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("send file bytes: {e}"))
+        })
+    }
+
+    pub fn connection_state(&self) -> PeerConnectionState {
+        self.pc.connection_state()
+    }
+
+    /// Collects WebRTC stats for this peer and maps them into `MediaStatsSummary`.
+    pub async fn collect_stats(&self, preset: QualityPresetId) -> Option<MediaStatsSummary> {
+        let stats = self.pc.get_stats().await.ok()?;
+        let mut local_cands: HashMap<String, Option<IceCandidateType>> = HashMap::new();
+        let mut remote_cands: HashMap<String, Option<IceCandidateType>> = HashMap::new();
+
+        for st in &stats {
+            match st {
+                RtcStats::LocalCandidate(lc) => {
+                    local_cands.insert(lc.rtc.id.clone(), lc.local_candidate.candidate_type);
+                }
+                RtcStats::RemoteCandidate(rc) => {
+                    remote_cands.insert(rc.rtc.id.clone(), rc.remote_candidate.candidate_type);
+                }
+                _ => {}
+            }
+        }
+
+        let mut connection_type = "direct".to_owned();
+        let mut rtt_ms = 0u32;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut fps = 0u32;
+        let mut bitrate_kbps = 0u32;
+        let mut loss_pct = 0.0f32;
+        let mut limited = false;
+
+        for st in &stats {
+            match st {
+                RtcStats::CandidatePair(cp)
+                    if cp.candidate_pair.nominated
+                        || cp.candidate_pair.state == Some(IceCandidatePairState::Succeeded) =>
+                {
+                    let local_is_relay = local_cands
+                        .get(&cp.candidate_pair.local_candidate_id)
+                        .copied()
+                        .flatten()
+                        == Some(IceCandidateType::Relay);
+                    let remote_is_relay = remote_cands
+                        .get(&cp.candidate_pair.remote_candidate_id)
+                        .copied()
+                        .flatten()
+                        == Some(IceCandidateType::Relay);
+                    if local_is_relay || remote_is_relay {
+                        connection_type = "relay".to_owned();
+                    }
+                    if cp.candidate_pair.current_round_trip_time > 0.0 {
+                        rtt_ms = (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32;
+                    }
+                }
+                RtcStats::OutboundRtp(ob) if ob.stream.kind == "video" => {
+                    if ob.outbound.frame_width > 0 {
+                        width = ob.outbound.frame_width;
+                        height = ob.outbound.frame_height;
+                    }
+                    if ob.outbound.frames_per_second > 0.0 {
+                        fps = ob.outbound.frames_per_second.round() as u32;
+                    }
+                    if ob.outbound.target_bitrate > 0.0 {
+                        bitrate_kbps = (ob.outbound.target_bitrate / 1000.0).round() as u32;
+                    }
+                    if ob.outbound.quality_limitation_reason != QualityLimitationReason::None {
+                        limited = true;
+                    }
+                }
+                RtcStats::InboundRtp(ib) if ib.stream.kind == "video" => {
+                    if width == 0 && ib.inbound.frame_width > 0 {
+                        width = ib.inbound.frame_width;
+                        height = ib.inbound.frame_height;
+                    }
+                    if fps == 0 && ib.inbound.frames_per_second > 0.0 {
+                        fps = ib.inbound.frames_per_second.round() as u32;
+                    }
+                    let total = ib.received.packets_received as i64 + ib.received.packets_lost.max(0);
+                    if total > 0 {
+                        loss_pct = (ib.received.packets_lost.max(0) as f32 / total as f32) * 100.0;
+                    }
+                }
+                RtcStats::RemoteInboundRtp(rib) if rib.stream.kind == "video" => {
+                    if rtt_ms == 0 && rib.remote_inbound.round_trip_time > 0.0 {
+                        rtt_ms = (rib.remote_inbound.round_trip_time * 1000.0).round() as u32;
+                    }
+                    if rib.remote_inbound.fraction_lost > 0.0 {
+                        loss_pct = loss_pct.max((rib.remote_inbound.fraction_lost * 100.0) as f32);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let quality_state = if limited || loss_pct >= 5.0 || rtt_ms >= 250 {
+            "degraded".to_owned()
+        } else {
+            "stable".to_owned()
+        };
+
+        Some(MediaStatsSummary {
+            preset: effective_viewer_preset(preset, self.viewer_max_preset),
+            connection_type,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            rtt_ms,
+            loss_pct,
+            quality_state,
+        })
+    }
+
+    pub fn close(&self) {
+        self.dc_chat.close();
+        self.dc_ctrl_reliable.close();
+        self.dc_ctrl_realtime.close();
+        self.dc_file.close();
+        self.pc.close();
+    }
+}

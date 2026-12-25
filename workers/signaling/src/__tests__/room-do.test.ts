@@ -1,0 +1,776 @@
+import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import {
+  type ErrorPayload,
+  type PeerCapabilities,
+  type RoomCoordSnapshot,
+  SCOPE_GAMEPAD,
+  SCOPE_KM,
+  type ShareStartPayload,
+  type StateSyncPayload,
+  type WelcomePayload,
+  type WsEnvelope,
+} from "../protocol";
+
+const DEFAULT_CAPS: PeerCapabilities = {
+  canShareAudio: true,
+  canBeControlledKm: true,
+  canBeControlledGamepad: false,
+  canDecodeHevc: true,
+  appVersion: "1.0.0",
+};
+
+const DISPLAY_SHARE: ShareStartPayload = {
+  presetId: "office_1080p30",
+  sourceKind: "display",
+  sourceDisplayId: "DISPLAY-1",
+  displayWidth: 1920,
+  displayHeight: 1080,
+  hasAudio: true,
+};
+
+let roomCounter = 0;
+
+function makeRoomId(tag: string): string {
+  roomCounter += 1;
+  const raw = `${tag}_${roomCounter}_${"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"}`;
+  return raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 43).padEnd(43, "a");
+}
+
+class TestClient {
+  readonly ws: WebSocket;
+  private readonly queue: string[] = [];
+  private readonly waiters: Array<(msg: string) => void> = [];
+  closed = false;
+  closeCode: number | null = null;
+  private closeResolvers: Array<(code: number) => void> = [];
+
+  constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.accept();
+    ws.addEventListener("message", (event) => {
+      const data = typeof event.data === "string" ? event.data : "";
+      const waiter = this.waiters.shift();
+      if (waiter) {
+        waiter(data);
+      } else {
+        this.queue.push(data);
+      }
+    });
+    ws.addEventListener("close", (event) => {
+      this.closed = true;
+      this.closeCode = event.code;
+      for (const resolve of this.closeResolvers) {
+        resolve(event.code);
+      }
+      this.closeResolvers = [];
+    });
+  }
+
+  sendRaw(text: string): void {
+    this.ws.send(text);
+  }
+
+  send(type: string, payload: unknown, opts?: { reqId?: string; stateEpoch?: number }): void {
+    const envMsg: Record<string, unknown> = { v: 1, type, payload };
+    if (opts?.reqId !== undefined) envMsg.reqId = opts.reqId;
+    if (opts?.stateEpoch !== undefined) envMsg.stateEpoch = opts.stateEpoch;
+    this.ws.send(JSON.stringify(envMsg));
+  }
+
+  nextRaw(timeoutMs = 3000): Promise<string> {
+    const queued = this.queue.shift();
+    if (queued !== undefined) return Promise.resolve(queued);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.indexOf(onMsg);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for WS message (${timeoutMs}ms)`));
+      }, timeoutMs);
+      const onMsg = (msg: string) => {
+        clearTimeout(timer);
+        resolve(msg);
+      };
+      this.waiters.push(onMsg);
+    });
+  }
+
+  async nextJson<T = unknown>(timeoutMs = 3000): Promise<WsEnvelope<T>> {
+    const raw = await this.nextRaw(timeoutMs);
+    return JSON.parse(raw) as WsEnvelope<T>;
+  }
+
+  async nextOfType<T = unknown>(expectedType: string, timeoutMs = 3000): Promise<WsEnvelope<T>> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const remaining = Math.max(50, deadline - Date.now());
+      const msg = await this.nextJson<T>(remaining);
+      if (msg.type === expectedType) return msg;
+    }
+  }
+
+  waitForClose(timeoutMs = 3000): Promise<number> {
+    if (this.closed && this.closeCode !== null) return Promise.resolve(this.closeCode);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`Timed out waiting for WS close (${timeoutMs}ms)`)),
+        timeoutMs,
+      );
+      this.closeResolvers.push((code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+  }
+
+  close(): void {
+    try {
+      this.ws.close(1000, "test done");
+    } catch {
+      // already closed
+    }
+  }
+}
+
+async function connectClient(roomId: string): Promise<TestClient> {
+  const res = await SELF.fetch(`https://signaling.test/v1/rooms/${roomId}/ws`, {
+    headers: { Upgrade: "websocket" },
+  });
+  expect(res.status).toBe(101);
+  expect(res.webSocket).toBeTruthy();
+  return new TestClient(res.webSocket!);
+}
+
+async function joinPeer(
+  roomId: string,
+  opts: {
+    nickname?: string;
+    platform?: "windows" | "macos";
+    resumePeerId?: string;
+    resumeToken?: string;
+  } = {},
+): Promise<{
+  client: TestClient;
+  peerId: string;
+  resumeToken: string;
+  snapshot: RoomCoordSnapshot;
+}> {
+  const client = await connectClient(roomId);
+  client.send("hello", {
+    nickname: opts.nickname,
+    platform: opts.platform ?? "macos",
+    capabilities: DEFAULT_CAPS,
+    resumePeerId: opts.resumePeerId,
+    resumeToken: opts.resumeToken,
+  });
+  const welcome = await client.nextJson<WelcomePayload>();
+  expect(welcome.type).toBe("welcome");
+  return {
+    client,
+    peerId: welcome.payload.selfPeerId,
+    resumeToken: welcome.payload.resumeToken,
+    snapshot: welcome.payload.snapshot,
+  };
+}
+
+describe("Signaling Worker HTTP routes & rate limiting (W1-A1)", () => {
+  it("serves GET /v1/health and rejects wrong methods / unknown paths", async () => {
+    const res = await SELF.fetch("https://signaling.test/v1/health");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, protoVersion: 1 });
+
+    const badMethod = await SELF.fetch("https://signaling.test/v1/health", { method: "POST" });
+    expect(badMethod.status).toBe(405);
+
+    const notFound = await SELF.fetch("https://signaling.test/v1/unknown");
+    expect(notFound.status).toBe(404);
+  });
+
+  it("validates 43-char roomId on /v1/rooms/:roomId/ws and requires WebSocket upgrade", async () => {
+    const shortRes = await SELF.fetch("https://signaling.test/v1/rooms/too-short/ws", {
+      headers: { Upgrade: "websocket" },
+    });
+    expect(shortRes.status).toBe(400);
+
+    const validId = makeRoomId("ws_upgrade");
+    const noUpgrade = await SELF.fetch(`https://signaling.test/v1/rooms/${validId}/ws`);
+    expect(noUpgrade.status).toBe(426);
+  });
+
+  it("validates roomId, returns STUN fallback with expiresAtMs, and enforces 10/min per-IP rate limit on /v1/turn-credentials", async () => {
+    const badRes = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.1" },
+      body: JSON.stringify({ roomId: "invalid-short" }),
+    });
+    expect(badRes.status).toBe(400);
+
+    const roomId = makeRoomId("turn_limit");
+    const beforeMs = Date.now();
+    for (let i = 0; i < 10; i++) {
+      const okRes = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+        body: JSON.stringify({ roomId }),
+      });
+      expect(okRes.status).toBe(200);
+      const data = (await okRes.json()) as {
+        iceServers: Array<{ urls: string[] }>;
+        expiresAtMs: number;
+      };
+      expect(data.iceServers).toEqual([{ urls: ["stun:stun.cloudflare.com:3478"] }]);
+      expect(data.expiresAtMs).toBeGreaterThanOrEqual(beforeMs + 3_500_000);
+    }
+
+    // 11th request from same IP must be rate-limited.
+    const limited = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+      body: JSON.stringify({ roomId }),
+    });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+
+    // Distinct IP is unaffected.
+    const otherIp = await SELF.fetch("https://signaling.test/v1/turn-credentials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.99" },
+      body: JSON.stringify({ roomId }),
+    });
+    expect(otherIp.status).toBe(200);
+  });
+});
+
+describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () => {
+  it("supports edge ping/pong, 3-peer join, rejects 4th with LL_E_ROOM_FULL, and never leaks resumeToken", async () => {
+    const roomId = makeRoomId("max_peers");
+    const p1 = await joinPeer(roomId, { nickname: "" });
+    expect(p1.resumeToken).toMatch(/^[0-9a-f]{32}$/);
+    expect(p1.snapshot.coordinatorPeerId).toBe(p1.peerId);
+    expect(p1.snapshot.peers[0]?.nickname).toBe("成员 A");
+    expect(p1.snapshot.peers[0]?.avatarSlot).toBe(0);
+    expect(p1.snapshot.peers[0]?.voiceMuted).toBe(true);
+    expect("resumeToken" in (p1.snapshot.peers[0] as unknown as Record<string, unknown>)).toBe(false);
+
+    // Verify Hibernation ping/pong auto-response.
+    p1.client.sendRaw("ping");
+    expect(await p1.client.nextRaw()).toBe("pong");
+
+    const p2 = await joinPeer(roomId, { nickname: "Bob" });
+    const sync1For2 = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(sync1For2.payload.snapshot.peers).toHaveLength(2);
+    expect(p2.snapshot.peers.map((p) => p.avatarSlot)).toEqual([0, 1]);
+
+    const p3 = await joinPeer(roomId, { nickname: "Charlie" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(p3.snapshot.peers).toHaveLength(3);
+    expect(p3.snapshot.peers.map((p) => p.avatarSlot)).toEqual([0, 1, 2]);
+
+    // 4th peer must be rejected with LL_E_ROOM_FULL.
+    const p4 = await connectClient(roomId);
+    p4.send(
+      "hello",
+      { nickname: "Intruder", platform: "windows", capabilities: DEFAULT_CAPS },
+      { reqId: "req-full" },
+    );
+    const errMsg = await p4.nextJson<ErrorPayload>();
+    expect(errMsg.type).toBe("error");
+    expect(errMsg.reqId).toBe("req-full");
+    expect(errMsg.payload.code).toBe("LL_E_ROOM_FULL");
+    expect(await p4.waitForClose()).toBe(4000);
+
+    // Verify voice_state & point-to-point rtc_signal relay (with authoritative fromPeerId).
+    p2.client.send("voice_state", { muted: false });
+    const vs1 = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(vs1.payload.snapshot.peers.find((p) => p.peerId === p2.peerId)?.voiceMuted).toBe(false);
+
+    p1.client.send("rtc_signal", {
+      toPeerId: p3.peerId,
+      fromPeerId: "spoofed_peer",
+      mediaEpoch: 1,
+      kind: "offer",
+      data: { sdp: "v=0..." },
+      dtlsProof: "hmac-proof-hex",
+    });
+    const relayed = await p3.client.nextOfType<{
+      fromPeerId: string;
+      toPeerId: string;
+      dtlsProof: string;
+    }>("rtc_signal");
+    expect(relayed.payload.fromPeerId).toBe(p1.peerId);
+    expect(relayed.payload.toPeerId).toBe(p3.peerId);
+    expect(relayed.payload.dtlsProof).toBe("hmac-proof-hex");
+
+    p1.client.close();
+    p2.client.close();
+    p3.client.close();
+  });
+
+  it("handles valid resumeToken takeover vs forged resumeToken safely", async () => {
+    const roomId = makeRoomId("resume_tok");
+    const p1 = await joinPeer(roomId, { nickname: "Alice" });
+    const p2 = await joinPeer(roomId, { nickname: "Bob" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+
+    // Case 1: Forged resumeToken with room having space -> MUST NOT kick Alice; allocates brand new peer.
+    const forger = await joinPeer(roomId, {
+      nickname: "Forger",
+      resumePeerId: p1.peerId,
+      resumeToken: "00000000000000000000000000000000",
+    });
+    expect(forger.peerId).not.toBe(p1.peerId);
+    expect(forger.snapshot.peers).toHaveLength(3);
+    expect(p1.client.closed).toBe(false);
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+
+    // Case 2: Forged resumeToken when room is full (3/3) -> rejected LL_E_ROOM_FULL, Alice untouched.
+    const fullForger = await connectClient(roomId);
+    fullForger.send("hello", {
+      nickname: "FullForger",
+      platform: "macos",
+      capabilities: DEFAULT_CAPS,
+      resumePeerId: p1.peerId,
+      resumeToken: "ffffffffffffffffffffffffffffffff",
+    });
+    const forgedErr = await fullForger.nextJson<ErrorPayload>();
+    expect(forgedErr.type).toBe("error");
+    expect(forgedErr.payload.code).toBe("LL_E_ROOM_FULL");
+    expect(p1.client.closed).toBe(false);
+
+    // Case 3: Valid resumeToken when room is full (3/3) -> succeeds, reuses Alice's slot, kicks stale socket cleanly.
+    const oldClosePromise = p1.client.waitForClose();
+    const p1Resumed = await joinPeer(roomId, {
+      nickname: "Alice",
+      resumePeerId: p1.peerId,
+      resumeToken: p1.resumeToken,
+    });
+    expect(p1Resumed.peerId).toBe(p1.peerId);
+    expect(p1Resumed.resumeToken).toBe(p1.resumeToken);
+    expect(p1Resumed.snapshot.coordinatorPeerId).toBe(p1.peerId);
+    expect(p1Resumed.snapshot.peers).toHaveLength(3);
+    expect(p1Resumed.snapshot.peers.find((p) => p.peerId === p1.peerId)?.avatarSlot).toBe(0);
+    expect(await oldClosePromise).toBe(4001);
+
+    const syncAfterResume = await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(syncAfterResume.payload.reason).toBe("peer_resumed");
+    expect(syncAfterResume.payload.snapshot.peers).toHaveLength(3);
+
+    p1Resumed.client.close();
+    p2.client.close();
+    forger.client.close();
+  });
+
+  it("supports 2-phase atomic swap_share commit and zero-interruption cancel", async () => {
+    const roomId = makeRoomId("swap_share");
+    const p1 = await joinPeer(roomId, { nickname: "Alice" });
+    const p2 = await joinPeer(roomId, { nickname: "Bob" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+
+    // Alice starts sharing.
+    p1.client.send("share_start", DISPLAY_SHARE);
+    const sStart1 = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(sStart1.payload.snapshot.share.status).toBe("active");
+    expect(sStart1.payload.snapshot.share.shareEpoch).toBe(1);
+    expect(sStart1.payload.snapshot.share.sharerPeerId).toBe(p1.peerId);
+
+    // Phase 1 + Cancel: Bob requests swap, Alice approves, Bob cancels -> ZERO interruption to Alice.
+    p2.client.send("share_swap_req", { targetShareEpoch: 1 });
+    const swapReq1 = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    const cancelSwapId = swapReq1.payload.snapshot.share.pendingSwap!.swapId;
+    expect(swapReq1.payload.snapshot.share.pendingSwap!.approved).toBe(false);
+
+    p1.client.send("share_swap_decide", { swapId: cancelSwapId, decision: "approve" });
+    const swapAppr1 = await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(swapAppr1.payload.snapshot.share.pendingSwap!.approved).toBe(true);
+    expect(swapAppr1.payload.snapshot.share.sharerPeerId).toBe(p1.peerId);
+    expect(swapAppr1.payload.snapshot.share.shareEpoch).toBe(1);
+
+    p2.client.send("share_swap_cancel", { swapId: cancelSwapId });
+    const swapCanceled = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(swapCanceled.payload.snapshot.share.pendingSwap).toBeNull();
+    expect(swapCanceled.payload.snapshot.share.status).toBe("active");
+    expect(swapCanceled.payload.snapshot.share.sharerPeerId).toBe(p1.peerId);
+    expect(swapCanceled.payload.snapshot.share.shareEpoch).toBe(1);
+
+    // Phase 2 Commit: Bob requests again, Alice approves, Bob commits -> atomic switch to Bob, shareEpoch=2.
+    p2.client.send("share_swap_req", { targetShareEpoch: 1 });
+    const swapReq2 = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    const commitSwapId = swapReq2.payload.snapshot.share.pendingSwap!.swapId;
+
+    p1.client.send("share_swap_decide", { swapId: commitSwapId, decision: "approve" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+
+    p2.client.send("share_swap_commit", {
+      swapId: commitSwapId,
+      presetId: "game_1080p60",
+      sourceKind: "display",
+      sourceDisplayId: "DISPLAY-BOB",
+      displayWidth: 2560,
+      displayHeight: 1440,
+      hasAudio: false,
+    });
+    const committed = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(committed.payload.snapshot.share.status).toBe("active");
+    expect(committed.payload.snapshot.share.sharerPeerId).toBe(p2.peerId);
+    expect(committed.payload.snapshot.share.shareEpoch).toBe(2);
+    expect(committed.payload.snapshot.share.pendingSwap).toBeNull();
+    expect(committed.payload.snapshot.share.presetId).toBe("game_1080p60");
+
+    p1.client.close();
+    p2.client.close();
+  });
+
+  it("clears expired pendingSwap and pendingRequest via 30s DO alarm and broadcasts state_sync", async () => {
+    const roomId = makeRoomId("alarm_ttl");
+    const p1 = await joinPeer(roomId, { nickname: "Alice" });
+    const p2 = await joinPeer(roomId, { nickname: "Bob" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+
+    const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+
+    // 1) pendingSwap expiration via alarm.
+    p1.client.send("share_start", DISPLAY_SHARE);
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+
+    p2.client.send("share_swap_req", { targetShareEpoch: 1 });
+    const swapSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(swapSync.payload.snapshot.share.pendingSwap).not.toBeNull();
+
+    const ranSwapAlarm = await runDurableObjectAlarm(stub);
+    expect(ranSwapAlarm).toBe(true);
+
+    const afterSwapAlarm1 = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(afterSwapAlarm1.payload.reason).toContain("swap_expired");
+    expect(afterSwapAlarm1.payload.snapshot.share.pendingSwap).toBeNull();
+    expect(afterSwapAlarm1.payload.snapshot.share.status).toBe("active");
+
+    // 2) pendingRequest expiration via alarm.
+    p2.client.send("ctrl_req", { targetPeerId: p1.peerId, requestedScope: SCOPE_KM });
+    const ctrlReqSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(ctrlReqSync.payload.snapshot.control.status).toBe("pending");
+    expect(ctrlReqSync.payload.snapshot.control.pendingRequest).not.toBeNull();
+
+    const ranCtrlAlarm = await runDurableObjectAlarm(stub);
+    expect(ranCtrlAlarm).toBe(true);
+
+    const afterCtrlAlarm = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(afterCtrlAlarm.payload.reason).toContain("ctrl_req_expired");
+    expect(afterCtrlAlarm.payload.snapshot.control.status).toBe("none");
+    expect(afterCtrlAlarm.payload.snapshot.control.pendingRequest).toBeNull();
+
+    p1.client.close();
+    p2.client.close();
+  });
+
+  it("enforces ctrl_decide privilege escalation guard, blockFuture, cooldown, 3-peer conflict, L1->L3 atomic share, and host-only pause/resume", async () => {
+    const roomId = makeRoomId("ctrl_guard");
+    const p1 = await joinPeer(roomId, { nickname: "HostA" });
+    const p2 = await joinPeer(roomId, { nickname: "CtrlB" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    const p3 = await joinPeer(roomId, { nickname: "PeerC" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+
+    // L1 -> L3 request from B to A requesting ONLY SCOPE_KM.
+    p2.client.send("ctrl_req", { targetPeerId: p1.peerId, requestedScope: SCOPE_KM });
+    const reqSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    const reqId1 = reqSync.payload.snapshot.control.pendingRequest!.requestId;
+
+    // Privilege escalation attempt: host tries granting SCOPE_KM | SCOPE_GAMEPAD when only SCOPE_KM was requested.
+    p1.client.send(
+      "ctrl_decide",
+      {
+        requestId: reqId1,
+        decision: "approve",
+        grantedScope: SCOPE_KM | SCOPE_GAMEPAD,
+        sharePayload: DISPLAY_SHARE,
+      },
+      { reqId: "esc-1" },
+    );
+    const escErr = await p1.client.nextOfType<ErrorPayload>("error");
+    expect(escErr.reqId).toBe("esc-1");
+    expect(escErr.payload.code).toBe("LL_E_CTRL_PRIVILEGE_ESCALATION");
+
+    // Valid L1 -> L3 atomic approval (share + control activated together).
+    p1.client.send("ctrl_decide", {
+      requestId: reqId1,
+      decision: "approve",
+      grantedScope: SCOPE_KM,
+      sharePayload: DISPLAY_SHARE,
+    });
+    const approvedSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(approvedSync.payload.snapshot.share.status).toBe("active");
+    expect(approvedSync.payload.snapshot.share.sharerPeerId).toBe(p1.peerId);
+    expect(approvedSync.payload.snapshot.control.status).toBe("active");
+    expect(approvedSync.payload.snapshot.control.hostPeerId).toBe(p1.peerId);
+    expect(approvedSync.payload.snapshot.control.controllerPeerId).toBe(p2.peerId);
+    const epoch1 = approvedSync.payload.snapshot.control.controlEpoch;
+    expect(epoch1).toBe(1);
+
+    // 3-person conflict check: C requests control of B while A is sharing -> LL_E_CTRL_CONFLICT_SHARER.
+    p3.client.send("ctrl_req", { targetPeerId: p2.peerId, requestedScope: SCOPE_KM }, { reqId: "c-conf" });
+    const confErr = await p3.client.nextOfType<ErrorPayload>("error");
+    expect(confErr.reqId).toBe("c-conf");
+    expect(confErr.payload.code).toBe("LL_E_CTRL_CONFLICT_SHARER");
+
+    // Host-only pause/resume enforcement: controller B cannot pause.
+    p2.client.send("ctrl_pause", { controlEpoch: epoch1 }, { reqId: "b-pause" });
+    const bPauseErr = await p2.client.nextOfType<ErrorPayload>("error");
+    expect(bPauseErr.reqId).toBe("b-pause");
+    expect(bPauseErr.payload.code).toBe("LL_E_CTRL_HOST_ONLY");
+
+    // Host A pauses -> succeeds, bumps controlEpoch.
+    p1.client.send("ctrl_pause", { controlEpoch: epoch1 });
+    const pausedSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(pausedSync.payload.snapshot.control.status).toBe("paused");
+    const epoch2 = pausedSync.payload.snapshot.control.controlEpoch;
+    expect(epoch2).toBe(2);
+
+    // Controller B cannot resume either.
+    p2.client.send("ctrl_resume", { controlEpoch: epoch2 }, { reqId: "b-resume" });
+    const bResumeErr = await p2.client.nextOfType<ErrorPayload>("error");
+    expect(bResumeErr.payload.code).toBe("LL_E_CTRL_HOST_ONLY");
+
+    // Host A resumes.
+    p1.client.send("ctrl_resume", { controlEpoch: epoch2 });
+    const resumedSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(resumedSync.payload.snapshot.control.status).toBe("active");
+    const epoch3 = resumedSync.payload.snapshot.control.controlEpoch;
+    expect(epoch3).toBe(3);
+
+    // Controller B cannot revoke to L1 (host only), but CAN revoke to L2 (keeps share active).
+    p2.client.send(
+      "ctrl_revoke",
+      { controlEpoch: epoch3, reason: "user", nextLevel: "L1" },
+      { reqId: "b-l1" },
+    );
+    expect((await p2.client.nextOfType<ErrorPayload>("error")).payload.code).toBe("LL_E_CTRL_HOST_ONLY");
+
+    p2.client.send("ctrl_revoke", { controlEpoch: epoch3, reason: "user", nextLevel: "L2" });
+    const revokedSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(revokedSync.payload.snapshot.control.status).toBe("none");
+    expect(revokedSync.payload.snapshot.share.status).toBe("active");
+
+    // Host A rejects C with blockFuture=true -> subsequent ctrl_req from C gets LL_E_CTRL_BLOCKED_BY_HOST.
+    p3.client.send("ctrl_req", { targetPeerId: p1.peerId, requestedScope: SCOPE_KM });
+    const cReqSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    const cReqId = cReqSync.payload.snapshot.control.pendingRequest!.requestId;
+
+    p1.client.send("ctrl_decide", {
+      requestId: cReqId,
+      decision: "reject",
+      grantedScope: 0,
+      blockFuture: true,
+    });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+
+    p3.client.send("ctrl_req", { targetPeerId: p1.peerId, requestedScope: SCOPE_KM }, { reqId: "c-blk" });
+    const blkErr = await p3.client.nextOfType<ErrorPayload>("error");
+    expect(blkErr.reqId).toBe("c-blk");
+    expect(blkErr.payload.code).toBe("LL_E_CTRL_BLOCKED_BY_HOST");
+
+    // Host A rejects B without blockFuture -> B hits 60s cooldown (LL_E_CTRL_COOLDOWN).
+    p2.client.send("ctrl_req", { targetPeerId: p1.peerId, requestedScope: SCOPE_KM });
+    const bReqSync = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    const bReqId = bReqSync.payload.snapshot.control.pendingRequest!.requestId;
+
+    p1.client.send("ctrl_decide", {
+      requestId: bReqId,
+      decision: "reject",
+      grantedScope: 0,
+      blockFuture: false,
+    });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+
+    p2.client.send("ctrl_req", { targetPeerId: p1.peerId, requestedScope: SCOPE_KM }, { reqId: "b-cd" });
+    const cdErr = await p2.client.nextOfType<ErrorPayload>("error");
+    expect(cdErr.reqId).toBe("b-cd");
+    expect(cdErr.payload.code).toBe("LL_E_CTRL_COOLDOWN");
+
+    p1.client.close();
+    p2.client.close();
+    p3.client.close();
+  });
+
+  it("performs coordinator auto-failover and wipes DO storage with deleteAll() when last socket closes", async () => {
+    const roomId = makeRoomId("failover_clean");
+    const p1 = await joinPeer(roomId, { nickname: "First" });
+    const p2 = await joinPeer(roomId, { nickname: "Second" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    const p3 = await joinPeer(roomId, { nickname: "Third" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+
+    // First starts sharing; verify storage is populated.
+    p1.client.send("share_start", DISPLAY_SHARE);
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+
+    const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    const keysBeforeLeave = await runInDurableObject(stub, async (_instance, state) => {
+      const entries = await state.storage.list();
+      return entries.size;
+    });
+    expect(keysBeforeLeave).toBeGreaterThan(0);
+
+    // Coordinator (p1) leaves -> p2 becomes coordinator, p1's share resets to idle.
+    p1.client.close();
+    const syncAfterP1 = await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(syncAfterP1.payload.reason).toBe("peer_left");
+    expect(syncAfterP1.payload.snapshot.coordinatorPeerId).toBe(p2.peerId);
+    expect(syncAfterP1.payload.snapshot.share.status).toBe("idle");
+    expect(syncAfterP1.payload.snapshot.peers).toHaveLength(2);
+
+    // Second (p2) leaves -> p3 becomes coordinator.
+    p2.client.close();
+    const syncAfterP2 = await p3.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(syncAfterP2.payload.snapshot.coordinatorPeerId).toBe(p3.peerId);
+    expect(syncAfterP2.payload.snapshot.peers).toHaveLength(1);
+
+    // Last peer (p3) leaves -> DO storage must be completely wiped via deleteAll().
+    p3.client.close();
+    // Allow close event propagation into the DO.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const keysAfterEmpty = await runInDurableObject(stub, async (_instance, state) => {
+      const entries = await state.storage.list();
+      return entries.size;
+    });
+    expect(keysAfterEmpty).toBe(0);
+  });
+
+  it("handles ctrl_cancel, downgrade_share_only, ctrl_grant_direct, window-only deny, share_source_change atomic revoke, share_takeover_coord, and optimistic stateEpoch", async () => {
+    const roomId = makeRoomId("extra_edges");
+    const p1 = await joinPeer(roomId, { nickname: "Host" });
+    const p2 = await joinPeer(roomId, { nickname: "Guest" });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+
+    // Optimistic stateEpoch mismatch rejected.
+    p1.client.send("voice_state", { muted: false }, { reqId: "stale-ep", stateEpoch: 999 });
+    const staleErr = await p1.client.nextOfType<ErrorPayload>("error");
+    expect(staleErr.reqId).toBe("stale-ep");
+    expect(staleErr.payload.code).toBe("LL_E_INVALID_STATE");
+
+    // ctrl_req + ctrl_cancel clears pendingRequest cleanly.
+    p2.client.send("ctrl_req", { targetPeerId: p1.peerId, requestedScope: SCOPE_KM });
+    const req1 = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    const cancelId = req1.payload.snapshot.control.pendingRequest!.requestId;
+
+    p2.client.send("ctrl_cancel", { requestId: cancelId });
+    const canceled = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(canceled.payload.snapshot.control.status).toBe("none");
+    expect(canceled.payload.snapshot.control.pendingRequest).toBeNull();
+
+    // L1 -> L2 downgrade_share_only activates share without granting control.
+    p2.client.send("ctrl_req", { targetPeerId: p1.peerId, requestedScope: SCOPE_KM });
+    const req2 = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    const downgradeId = req2.payload.snapshot.control.pendingRequest!.requestId;
+
+    p1.client.send("ctrl_decide", {
+      requestId: downgradeId,
+      decision: "downgrade_share_only",
+      grantedScope: 0,
+      sharePayload: {
+        presetId: "office_1080p30",
+        sourceKind: "window",
+        sourceDisplayId: null,
+        displayWidth: 1280,
+        displayHeight: 720,
+        hasAudio: false,
+      },
+    });
+    const downgraded = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(downgraded.payload.snapshot.share.status).toBe("active");
+    expect(downgraded.payload.snapshot.share.sourceKind).toBe("window");
+    expect(downgraded.payload.snapshot.control.status).toBe("none");
+
+    // Window-only share rejects direct KM grant with LL_E_CTRL_WINDOW_ONLY_DENY.
+    p1.client.send(
+      "ctrl_grant_direct",
+      { controllerPeerId: p2.peerId, grantedScope: SCOPE_KM },
+      { reqId: "win-deny" },
+    );
+    const winErr = await p1.client.nextOfType<ErrorPayload>("error");
+    expect(winErr.reqId).toBe("win-deny");
+    expect(winErr.payload.code).toBe("LL_E_CTRL_WINDOW_ONLY_DENY");
+
+    // Switch to full display -> ctrl_grant_direct succeeds -> share_source_change atomically revokes control.
+    p1.client.send("share_source_change", {
+      sourceKind: "display",
+      sourceDisplayId: "DISPLAY-1",
+      displayWidth: 1920,
+      displayHeight: 1080,
+      hasAudio: true,
+    });
+    await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+
+    p1.client.send("ctrl_grant_direct", { controllerPeerId: p2.peerId, grantedScope: SCOPE_KM });
+    const granted = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(granted.payload.snapshot.control.status).toBe("active");
+    const epochBeforeSwitch = granted.payload.snapshot.control.controlEpoch;
+
+    p1.client.send("share_source_change", {
+      sourceKind: "display",
+      sourceDisplayId: "DISPLAY-2",
+      displayWidth: 2560,
+      displayHeight: 1440,
+      hasAudio: false,
+    });
+    const afterSwitch = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(afterSwitch.payload.snapshot.control.status).toBe("none");
+    expect(afterSwitch.payload.snapshot.control.controlEpoch).toBe(epochBeforeSwitch + 1);
+    expect(afterSwitch.payload.snapshot.share.sourceDisplayId).toBe("DISPLAY-2");
+
+    // Orphan recovery via share_takeover_coord resets share back to idle.
+    p2.client.send("share_takeover_coord", { reason: "orphan_recovery" });
+    const recovered = await p1.client.nextOfType<StateSyncPayload>("state_sync");
+    await p2.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(recovered.payload.snapshot.share.status).toBe("idle");
+
+    p1.client.close();
+    p2.client.close();
+  });
+});

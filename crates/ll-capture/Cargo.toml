@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 ll-proto = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

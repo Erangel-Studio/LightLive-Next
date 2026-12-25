@@ -1,0 +1,1874 @@
+//! All Tauri v2 IPC commands frozen in `docs/06-Detailed-Design.md § 6.3`.
+//!
+//! Business logic is exposed via `*_impl` functions operating on `&AppRuntime` so it can be
+//! verified directly in headless unit tests, while `#[tauri::command]` wrappers emit
+//! `ll://state_snapshot` after state transitions.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use ll_crypto::{derive_room_keys, generate_random_room_key, validate_room_key};
+use ll_proto::ports::{AudioDeviceList, CaptureSourceInfo};
+use ll_proto::{
+    AppUiSnapshot, ControlCoordState, ControlCoordStatus, ControlScopeMask, ControlViewMode,
+    ErrorCode, LlError, LocalSettings, MicPermState, PeerCapabilities, PeerId, PeerSummary,
+    PendingControlRequest, PendingSwapState, Platform, QualityPresetId, RoomCoordSnapshot,
+    RoomPhase, ShareCoordState, ShareCoordStatus, ShareEpoch, ShareSourceKind, ThemeMode,
+    UpdateChannel, UpdateManifest, UpdaterStatusKind, WindowBoundsSetting, REQUEST_TTL_MS,
+    SCOPE_KM, SCOPE_NONE,
+};
+use ll_room::{ChatStore, RevokeReason};
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Emitter, Manager, State};
+use uuid::Uuid;
+
+use crate::protocols::platform_img_base_url;
+use crate::settings::{
+    apply_partial_settings, save_settings_atomic, PartialAdvancedSettings, PartialAudioSettings,
+    PartialLocalSettings, PartialUpdaterSettings,
+};
+use crate::wiring::{os_version_string, AppRuntime};
+
+pub const EVENT_STATE_SNAPSHOT: &str = "ll://state_snapshot";
+
+fn emit_snapshot(app: &AppHandle, snapshot: &AppUiSnapshot) {
+    let _ = app.emit(EVENT_STATE_SNAPSHOT, snapshot);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionsStatus {
+    pub mic: MicPermState,
+    pub screen: MicPermState,
+    pub accessibility: MicPermState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapPayload {
+    pub version: String,
+    pub platform: Platform,
+    pub os_version: String,
+    pub settings: LocalSettings,
+    pub permissions: PermissionsStatus,
+    pub ui_snapshot: AppUiSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomLeaveResult {
+    pub ui_snapshot: AppUiSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevealKeyResult {
+    pub raw_key: String,
+    pub expires_in_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagExportResult {
+    pub json: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+}
+
+// ============================================================================
+// 1. Bootstrap & Settings
+// ============================================================================
+
+pub async fn perm_check_all_impl(runtime: &AppRuntime) -> PermissionsStatus {
+    let mic = runtime
+        .audio
+        .list_devices()
+        .await
+        .map(|d| d.perm_state)
+        .unwrap_or(MicPermState::Unknown);
+    PermissionsStatus {
+        mic,
+        screen: MicPermState::Unknown,
+        accessibility: MicPermState::Unknown,
+    }
+}
+
+pub async fn app_get_bootstrap_impl(runtime: &AppRuntime) -> BootstrapPayload {
+    let settings = runtime
+        .settings
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let permissions = perm_check_all_impl(runtime).await;
+    let ui_snapshot = runtime.ui_snapshot();
+    BootstrapPayload {
+        version: runtime.app_version.clone(),
+        platform: AppRuntime::current_platform(),
+        os_version: os_version_string(),
+        settings,
+        permissions,
+        ui_snapshot,
+    }
+}
+
+#[tauri::command]
+pub async fn app_get_bootstrap(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<BootstrapPayload, LlError> {
+    Ok(app_get_bootstrap_impl(&runtime).await)
+}
+
+pub fn settings_update_impl(
+    runtime: &AppRuntime,
+    patch: PartialLocalSettings,
+) -> Result<LocalSettings, LlError> {
+    let updated = {
+        let mut guard = runtime
+            .settings
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        apply_partial_settings(&mut guard, patch);
+        guard.clone()
+    };
+    save_settings_atomic(&runtime.settings_path, &updated)?;
+    if let Some(r2) = &runtime.r2_updater {
+        r2.update_policy(
+            updated.updater.skipped_version.clone(),
+            updated.updater.snooze_until_ms,
+        );
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn settings_update(
+    runtime: State<'_, Arc<AppRuntime>>,
+    patch: Option<PartialLocalSettings>,
+    theme: Option<ThemeMode>,
+    self_nickname: Option<String>,
+    window_bounds: Option<Option<WindowBoundsSetting>>,
+    audio: Option<PartialAudioSettings>,
+    advanced: Option<PartialAdvancedSettings>,
+    updater: Option<PartialUpdaterSettings>,
+) -> Result<LocalSettings, LlError> {
+    let merged = match patch {
+        Some(p) => p,
+        None => PartialLocalSettings {
+            theme,
+            self_nickname,
+            window_bounds,
+            audio,
+            advanced,
+            updater,
+        },
+    };
+    settings_update_impl(&runtime, merged)
+}
+
+#[tauri::command]
+pub async fn window_set_fullscreen(app: AppHandle, enabled: bool) -> Result<(), LlError> {
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| LlError::with_detail(ErrorCode::Internal, "main window not found"))?;
+    win.set_fullscreen(enabled).map_err(|e| {
+        LlError::with_detail(ErrorCode::Internal, format!("set_fullscreen failed: {e}"))
+    })?;
+    Ok(())
+}
+
+// ============================================================================
+// 2. Room & Key Management
+// ============================================================================
+
+#[tauri::command]
+pub fn room_generate_key() -> String {
+    generate_random_room_key()
+}
+
+pub async fn room_join_impl(
+    runtime: &AppRuntime,
+    raw_key: String,
+    nickname: Option<String>,
+) -> Result<AppUiSnapshot, LlError> {
+    let effective_key = if raw_key.trim().is_empty() {
+        generate_random_room_key()
+    } else {
+        raw_key
+    };
+    let validated = validate_room_key(&effective_key)?;
+    let key_for_kdf = (*validated).clone();
+
+    let derived = tokio::task::spawn_blocking(move || derive_room_keys(&key_for_kdf))
+        .await
+        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("kdf join: {e}")))??;
+
+    let nonce = runtime.rotate_nonce();
+    let img_base_url = platform_img_base_url(&nonce);
+
+    let effective_nick = nickname
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            runtime
+                .settings
+                .read()
+                .ok()
+                .map(|s| s.self_nickname.clone())
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_else(|| "成员 A".to_owned());
+
+    let self_peer_id = format!("peer-{}", &Uuid::now_v7().simple().to_string()[..8]);
+    let now_ms = AppRuntime::now_ms();
+
+    {
+        let mut key_slot = runtime
+            .raw_room_key
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        *key_slot = Some(validated);
+    }
+    {
+        let mut rid_slot = runtime
+            .derived_room_id
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        *rid_slot = Some(derived.room_id);
+    }
+
+    let snapshot = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.begin_join("••••-••••".to_owned(), img_base_url);
+
+        let coord = RoomCoordSnapshot {
+            proto_version: 1,
+            state_epoch: 1,
+            coordinator_peer_id: self_peer_id.clone(),
+            peers: vec![PeerSummary {
+                peer_id: self_peer_id.clone(),
+                avatar_slot: 0,
+                nickname: effective_nick,
+                platform: AppRuntime::current_platform(),
+                capabilities: PeerCapabilities {
+                    can_share_audio: true,
+                    can_be_controlled_km: true,
+                    can_be_controlled_gamepad: false,
+                    can_decode_hevc: true,
+                    app_version: runtime.app_version.clone(),
+                },
+                voice_muted: true,
+                joined_at_ms: now_ms,
+            }],
+            share: ShareCoordState::default(),
+            control: ControlCoordState::default(),
+        };
+        sess.on_welcome(self_peer_id, coord);
+        sess.ui_snapshot()
+    };
+
+    let _ = runtime.audio.set_muted(true).await;
+    runtime.refresh_wake_lock();
+    runtime.record_event("info", "room.joined", None);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn room_join(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    raw_key: String,
+    nickname: Option<String>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = room_join_impl(&runtime, raw_key, nickname).await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+pub async fn room_cancel_join_impl(runtime: &AppRuntime) -> AppUiSnapshot {
+    runtime.shutdown_all().await;
+    runtime.record_event("info", "room.join_cancelled", None);
+    runtime.ui_snapshot()
+}
+
+#[tauri::command]
+pub async fn room_cancel_join(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = room_cancel_join_impl(&runtime).await;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+pub async fn room_leave_impl(runtime: &AppRuntime, keep_key: bool) -> RoomLeaveResult {
+    let kept_key = if keep_key {
+        runtime
+            .raw_room_key
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|z| (**z).clone()))
+    } else {
+        None
+    };
+
+    runtime.shutdown_all().await;
+    runtime.record_event("info", "room.left", None);
+    RoomLeaveResult {
+        ui_snapshot: runtime.ui_snapshot(),
+        kept_key,
+    }
+}
+
+#[tauri::command]
+pub async fn room_leave(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    keep_key: bool,
+) -> Result<RoomLeaveResult, LlError> {
+    let res = room_leave_impl(&runtime, keep_key).await;
+    emit_snapshot(&app, &res.ui_snapshot);
+    Ok(res)
+}
+
+pub async fn room_reset_reconnect_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
+    let raw_key = runtime
+        .raw_room_key
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|z| (**z).clone()))
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+
+    let _ = runtime.capture.stop_capture().await;
+    let _ = runtime.audio.stop_share_audio().await;
+    let _ = runtime.audio.set_muted(true).await;
+    runtime.media.shutdown_all().await;
+
+    {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.on_network_reconnecting();
+        let _ = sess.set_muted(true);
+    }
+
+    let snap = room_join_impl(runtime, raw_key, None).await?;
+    runtime.record_event("info", "room.reset_reconnect", None);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn room_reset_reconnect(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = room_reset_reconnect_impl(&runtime).await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+pub fn room_reveal_key_impl(runtime: &AppRuntime) -> Result<RevealKeyResult, LlError> {
+    {
+        let sess = runtime
+            .session
+            .read()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.request_reveal_key()?;
+    }
+    let raw_key = runtime
+        .raw_room_key
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|z| (**z).clone()))
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+
+    runtime
+        .key_reveal_generation
+        .fetch_add(1, Ordering::SeqCst);
+    Ok(RevealKeyResult {
+        raw_key,
+        expires_in_ms: 10_000,
+    })
+}
+
+#[tauri::command]
+pub async fn room_reveal_key(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<RevealKeyResult, LlError> {
+    room_reveal_key_impl(&runtime)
+}
+
+// ============================================================================
+// 3. Audio Controls
+// ============================================================================
+
+pub async fn audio_set_muted_impl(
+    runtime: &AppRuntime,
+    muted: bool,
+) -> Result<AppUiSnapshot, LlError> {
+    {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.set_muted(muted)?;
+    }
+    runtime.audio.set_muted(muted).await?;
+    runtime.refresh_wake_lock();
+    Ok(runtime.ui_snapshot())
+}
+
+#[tauri::command]
+pub async fn audio_set_muted(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    muted: bool,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = audio_set_muted_impl(&runtime, muted).await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn audio_list_devices(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AudioDeviceList, LlError> {
+    runtime.audio.list_devices().await
+}
+
+#[tauri::command]
+pub async fn audio_set_devices(
+    runtime: State<'_, Arc<AppRuntime>>,
+    input_id: Option<String>,
+    output_id: Option<String>,
+    mac_app_pid: Option<u32>,
+) -> Result<(), LlError> {
+    if let Some(id) = input_id {
+        let opt = if id.is_empty() { None } else { Some(id) };
+        runtime.audio.set_input_device(opt).await?;
+    }
+    if let Some(id) = output_id {
+        let opt = if id.is_empty() { None } else { Some(id) };
+        runtime.audio.set_output_device(opt).await?;
+        runtime.output_switched_count.fetch_add(1, Ordering::SeqCst);
+    }
+    if let Some(pid) = mac_app_pid {
+        runtime.audio.start_share_audio(Some(pid)).await?;
+    }
+    Ok(())
+}
+
+pub async fn audio_set_gains_impl(
+    runtime: &AppRuntime,
+    peer_volumes: Option<BTreeMap<PeerId, f32>>,
+    peer_muted: Option<BTreeMap<PeerId, bool>>,
+    send_share_gain: Option<f32>,
+    recv_share_gain: Option<f32>,
+) -> Result<AppUiSnapshot, LlError> {
+    if let Some(vols) = &peer_volumes {
+        for (peer_id, &gain) in vols {
+            let clamped = gain.clamp(0.0, 2.0);
+            runtime.audio.set_peer_volume(peer_id, clamped).await?;
+        }
+    }
+    if let Some(mutes) = &peer_muted {
+        for (peer_id, &muted) in mutes {
+            runtime.audio.set_peer_muted(peer_id, muted).await?;
+        }
+    }
+    if let Some(g) = send_share_gain {
+        runtime
+            .audio
+            .set_send_share_gain(g.clamp(0.0, 1.0))
+            .await?;
+    }
+    if let Some(g) = recv_share_gain {
+        runtime
+            .audio
+            .set_recv_share_gain(g.clamp(0.0, 1.0))
+            .await?;
+    }
+
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if let Some(vols) = peer_volumes {
+            for (peer_id, gain) in vols {
+                sess.set_peer_volume(peer_id, gain);
+            }
+        }
+        if let Some(mutes) = peer_muted {
+            for (peer_id, muted) in mutes {
+                sess.local_voice.peer_muted.insert(peer_id, muted);
+            }
+        }
+        sess.set_share_gains(send_share_gain, recv_share_gain);
+        sess.ui_snapshot()
+    };
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn audio_set_gains(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    peer_volumes: Option<BTreeMap<PeerId, f32>>,
+    peer_muted: Option<BTreeMap<PeerId, bool>>,
+    send_share_gain: Option<f32>,
+    recv_share_gain: Option<f32>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap =
+        audio_set_gains_impl(&runtime, peer_volumes, peer_muted, send_share_gain, recv_share_gain)
+            .await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+// ============================================================================
+// 4. Ephemeral Chat
+// ============================================================================
+
+pub async fn chat_send_text_impl(runtime: &AppRuntime, text: String) -> Result<String, LlError> {
+    ChatStore::validate_text(&text)?;
+    let msg_id = Uuid::now_v7().to_string();
+    let now_ms = AppRuntime::now_ms();
+
+    let (target_peers, _self_id) = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if sess.phase != RoomPhase::Active {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        let self_id = sess
+            .self_peer_id
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let targets: Vec<PeerId> = sess
+            .coord
+            .as_ref()
+            .map(|c| {
+                c.peers
+                    .iter()
+                    .filter(|p| p.peer_id != self_id)
+                    .map(|p| p.peer_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        sess.chat
+            .push_text(msg_id.clone(), self_id.clone(), now_ms, text.clone(), &targets, true)?;
+        (targets, self_id)
+    };
+
+    runtime
+        .media
+        .send_chat_text(&target_peers, &msg_id, &text)
+        .await?;
+    Ok(msg_id)
+}
+
+#[tauri::command]
+pub async fn chat_send_text(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    text: String,
+) -> Result<String, LlError> {
+    let msg_id = chat_send_text_impl(&runtime, text).await?;
+    emit_snapshot(&app, &runtime.ui_snapshot());
+    Ok(msg_id)
+}
+
+pub async fn chat_send_image_impl(
+    runtime: &AppRuntime,
+    file_path: Option<String>,
+    bytes: Option<Vec<u8>>,
+    mime: String,
+) -> Result<String, LlError> {
+    let payload = match (bytes, file_path) {
+        (Some(b), _) => b,
+        (None, Some(path)) => tokio::fs::read(&path).await.map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("read image file: {e}"))
+        })?,
+        (None, None) => return Err(LlError::new(ErrorCode::InvalidState)),
+    };
+
+    ChatStore::validate_image(&mime, payload.len())?;
+    let msg_id = Uuid::now_v7().to_string();
+    let now_ms = AppRuntime::now_ms();
+
+    let target_peers = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if sess.phase != RoomPhase::Active {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        let self_id = sess
+            .self_peer_id
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let targets: Vec<PeerId> = sess
+            .coord
+            .as_ref()
+            .map(|c| {
+                c.peers
+                    .iter()
+                    .filter(|p| p.peer_id != self_id)
+                    .map(|p| p.peer_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        sess.chat.push_image(
+            msg_id.clone(),
+            self_id,
+            now_ms,
+            mime.clone(),
+            0,
+            0,
+            payload.clone(),
+            payload.clone(),
+            &targets,
+            true,
+        )?;
+        targets
+    };
+
+    runtime
+        .media
+        .send_chat_image(&target_peers, &msg_id, &mime, &payload)
+        .await?;
+    Ok(msg_id)
+}
+
+#[tauri::command]
+pub async fn chat_send_image(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    file_path: Option<String>,
+    bytes: Option<Vec<u8>>,
+    mime: String,
+) -> Result<String, LlError> {
+    let msg_id = chat_send_image_impl(&runtime, file_path, bytes, mime).await?;
+    emit_snapshot(&app, &runtime.ui_snapshot());
+    Ok(msg_id)
+}
+
+pub async fn chat_retry_or_delete_impl(
+    runtime: &AppRuntime,
+    msg_id: String,
+    action: String,
+) -> Result<AppUiSnapshot, LlError> {
+    match action.as_str() {
+        "delete" => {
+            let mut sess = runtime
+                .session
+                .write()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?;
+            if !sess.chat.delete_failed(&msg_id) {
+                return Err(LlError::new(ErrorCode::InvalidState));
+            }
+            Ok(sess.ui_snapshot())
+        }
+        "retry" => {
+            let (targets, text_opt, img_opt) = {
+                let mut sess = runtime
+                    .session
+                    .write()
+                    .map_err(|_| LlError::new(ErrorCode::Internal))?;
+                let targets = sess
+                    .chat
+                    .prepare_retry(&msg_id)
+                    .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+                let text = sess
+                    .chat
+                    .messages_meta()
+                    .into_iter()
+                    .find(|m| m.msg_id == msg_id)
+                    .and_then(|m| m.text);
+                let img = sess.chat.read_full_or_thumb(&msg_id);
+                (targets, text, img)
+            };
+            if let Some(text) = text_opt {
+                runtime
+                    .media
+                    .send_chat_text(&targets, &msg_id, &text)
+                    .await?;
+            } else if let Some(img) = img_opt {
+                runtime
+                    .media
+                    .send_chat_image(&targets, &msg_id, &img.mime, &img.bytes)
+                    .await?;
+            }
+            Ok(runtime.ui_snapshot())
+        }
+        _ => Err(LlError::new(ErrorCode::InvalidState)),
+    }
+}
+
+#[tauri::command]
+pub async fn chat_retry_or_delete(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    msg_id: String,
+    action: String,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = chat_retry_or_delete_impl(&runtime, msg_id, action).await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+pub async fn chat_save_image_impl(
+    runtime: &AppRuntime,
+    msg_id: String,
+    save_path: Option<String>,
+) -> Result<String, LlError> {
+    let img = {
+        let sess = runtime
+            .session
+            .read()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.chat
+            .read_full_or_thumb(&msg_id)
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?
+    };
+
+    let ext = match img.mime.as_str() {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+
+    let dest = match save_path {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => std::env::temp_dir().join(format!("lightlive-{msg_id}.{ext}")),
+    };
+
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("create save dir: {e}"))
+        })?;
+    }
+    tokio::fs::write(&dest, &img.bytes).await.map_err(|e| {
+        LlError::with_detail(ErrorCode::Internal, format!("write image: {e}"))
+    })?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn chat_save_image(
+    runtime: State<'_, Arc<AppRuntime>>,
+    msg_id: String,
+    save_path: Option<String>,
+) -> Result<String, LlError> {
+    chat_save_image_impl(&runtime, msg_id, save_path).await
+}
+
+// ============================================================================
+// 5. Screen Share & Video Channel
+// ============================================================================
+
+#[tauri::command]
+pub async fn share_list_sources(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<CaptureSourceInfo>, LlError> {
+    runtime.capture.list_sources().await
+}
+
+pub async fn share_start_impl(
+    runtime: &AppRuntime,
+    preset_id: QualityPresetId,
+    source_kind: ShareSourceKind,
+    source_id: String,
+    with_audio: bool,
+    mac_app_pid: Option<u32>,
+) -> Result<AppUiSnapshot, LlError> {
+    let src = runtime
+        .capture
+        .start_capture(source_kind, &source_id, preset_id)
+        .await?;
+    runtime.media.set_share_preset(preset_id).await?;
+    if with_audio {
+        runtime.audio.start_share_audio(mac_app_pid).await?;
+    }
+    let hide_mirror = source_kind == ShareSourceKind::Display
+        && runtime.capture.is_self_window_on_display(&source_id);
+
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let self_id = sess
+            .self_peer_id
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        if let Some(mut coord) = sess.coord.clone() {
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.share = ShareCoordState {
+                status: ShareCoordStatus::Active,
+                share_epoch: coord.share.share_epoch.saturating_add(1),
+                sharer_peer_id: Some(self_id),
+                preset_id,
+                source_kind: Some(source_kind),
+                source_display_id: if source_kind == ShareSourceKind::Display {
+                    Some(source_id)
+                } else {
+                    None
+                },
+                display_width: src.bounds.width.max(0) as u32,
+                display_height: src.bounds.height.max(0) as u32,
+                has_audio: with_audio,
+                pending_swap: None,
+            };
+            sess.apply_coord_snapshot(coord);
+        }
+        sess.local_share.hide_local_mirror = hide_mirror;
+        sess.ui_snapshot()
+    };
+
+    runtime.refresh_wake_lock();
+    runtime.record_event("info", "share.started", None);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn share_start(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    preset_id: QualityPresetId,
+    source_kind: ShareSourceKind,
+    source_id: String,
+    with_audio: bool,
+    mac_app_pid: Option<u32>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap =
+        share_start_impl(&runtime, preset_id, source_kind, source_id, with_audio, mac_app_pid)
+            .await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+pub async fn share_switch_source_impl(
+    runtime: &AppRuntime,
+    source_kind: ShareSourceKind,
+    source_id: String,
+    with_audio: bool,
+    mac_app_pid: Option<u32>,
+) -> Result<AppUiSnapshot, LlError> {
+    let preset = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        // Switching source MUST revoke any active remote control first.
+        let _ = sess.guard.revoke(RevokeReason::SourceChanged);
+        if let Some(mut coord) = sess.coord.clone() {
+            if coord.control.status != ControlCoordStatus::None {
+                coord.control.status = ControlCoordStatus::None;
+                coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
+                coord.control.controller_peer_id = None;
+                coord.control.granted_scope = SCOPE_NONE;
+                sess.apply_coord_snapshot(coord);
+            }
+        }
+        sess.coord
+            .as_ref()
+            .map(|c| c.share.preset_id)
+            .unwrap_or_default()
+    };
+
+    let src = runtime
+        .capture
+        .start_capture(source_kind, &source_id, preset)
+        .await?;
+    if with_audio {
+        runtime.audio.start_share_audio(mac_app_pid).await?;
+    } else {
+        runtime.audio.stop_share_audio().await?;
+    }
+
+    let hide_mirror = source_kind == ShareSourceKind::Display
+        && runtime.capture.is_self_window_on_display(&source_id);
+
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if let Some(mut coord) = sess.coord.clone() {
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.share.source_kind = Some(source_kind);
+            coord.share.source_display_id = if source_kind == ShareSourceKind::Display {
+                Some(source_id)
+            } else {
+                None
+            };
+            coord.share.display_width = src.bounds.width.max(0) as u32;
+            coord.share.display_height = src.bounds.height.max(0) as u32;
+            coord.share.has_audio = with_audio;
+            sess.apply_coord_snapshot(coord);
+        }
+        sess.local_share.hide_local_mirror = hide_mirror;
+        sess.ui_snapshot()
+    };
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn share_switch_source(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    source_kind: ShareSourceKind,
+    source_id: String,
+    with_audio: bool,
+    mac_app_pid: Option<u32>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap =
+        share_switch_source_impl(&runtime, source_kind, source_id, with_audio, mac_app_pid).await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
+    let _ = runtime.capture.stop_capture().await;
+    let _ = runtime.audio.stop_share_audio().await;
+
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let _ = sess.guard.revoke(RevokeReason::StopShare);
+        if let Some(mut coord) = sess.coord.clone() {
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.control = ControlCoordState {
+                control_epoch: coord.control.control_epoch.saturating_add(1),
+                ..ControlCoordState::default()
+            };
+            coord.share = ShareCoordState {
+                share_epoch: coord.share.share_epoch,
+                ..ShareCoordState::default()
+            };
+            sess.apply_coord_snapshot(coord);
+        }
+        sess.ui_snapshot()
+    };
+
+    runtime.refresh_wake_lock();
+    runtime.record_event("info", "share.stopped", None);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn share_stop(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = share_stop_impl(&runtime).await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn share_swap_request(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    target_share_epoch: ShareEpoch,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let self_id = sess
+            .self_peer_id
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        if let Some(mut coord) = sess.coord.clone() {
+            if coord.share.status != ShareCoordStatus::Active
+                || coord.share.share_epoch != target_share_epoch
+            {
+                return Err(LlError::new(ErrorCode::InvalidState));
+            }
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.share.pending_swap = Some(PendingSwapState {
+                swap_id: Uuid::now_v7().to_string(),
+                requester_peer_id: self_id,
+                expires_at_ms: AppRuntime::now_ms().saturating_add(REQUEST_TTL_MS),
+                approved: false,
+            });
+            sess.apply_coord_snapshot(coord);
+        }
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn share_swap_decide(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    swap_id: String,
+    decision: String,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if let Some(mut coord) = sess.coord.clone() {
+            if coord
+                .share
+                .pending_swap
+                .as_ref()
+                .is_none_or(|p| p.swap_id != swap_id)
+            {
+                return Err(LlError::new(ErrorCode::InvalidState));
+            }
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            match decision.as_str() {
+                "approve" => {
+                    if let Some(ref mut pending) = coord.share.pending_swap {
+                        pending.approved = true;
+                    }
+                }
+                "reject" => {
+                    coord.share.pending_swap = None;
+                }
+                _ => return Err(LlError::new(ErrorCode::InvalidState)),
+            }
+            sess.apply_coord_snapshot(coord);
+        }
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn share_swap_commit(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    swap_id: String,
+    preset_id: QualityPresetId,
+    source_kind: ShareSourceKind,
+    source_id: String,
+    with_audio: bool,
+    mac_app_pid: Option<u32>,
+) -> Result<AppUiSnapshot, LlError> {
+    {
+        let sess = runtime
+            .session
+            .read()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let approved = sess
+            .coord
+            .as_ref()
+            .and_then(|c| c.share.pending_swap.as_ref())
+            .is_some_and(|p| p.swap_id == swap_id && p.approved);
+        if !approved {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+    }
+    let snap =
+        share_start_impl(&runtime, preset_id, source_kind, source_id, with_audio, mac_app_pid)
+            .await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn share_swap_cancel(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    swap_id: String,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if let Some(mut coord) = sess.coord.clone() {
+            if coord
+                .share
+                .pending_swap
+                .as_ref()
+                .is_some_and(|p| p.swap_id == swap_id)
+            {
+                coord.state_epoch = coord.state_epoch.saturating_add(1);
+                coord.share.pending_swap = None;
+                sess.apply_coord_snapshot(coord);
+            }
+        }
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn share_takeover_coord(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = share_stop_impl(&runtime).await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn share_set_viewer_preset(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    max_preset_id: Option<QualityPresetId>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.set_viewer_max_preset(max_preset_id);
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn video_attach_channel(
+    runtime: State<'_, Arc<AppRuntime>>,
+    on_frame: Channel<Vec<u8>>,
+) -> Result<(), LlError> {
+    runtime
+        .media
+        .set_encoded_video_callback(Some(Arc::new(move |pkt| {
+            let _ = on_frame.send(pkt.encode());
+        })));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn video_request_keyframe(
+    runtime: State<'_, Arc<AppRuntime>>,
+    _share_epoch: ShareEpoch,
+) -> Result<(), LlError> {
+    runtime.media.request_keyframe().await
+}
+
+// ============================================================================
+// 6. Safe Remote Control
+// ============================================================================
+
+#[tauri::command]
+pub async fn ctrl_request(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    target_peer_id: PeerId,
+    requested_scope: ControlScopeMask,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let self_id = sess
+            .self_peer_id
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let now_ms = AppRuntime::now_ms();
+        sess.guard.can_accept_request_from(&self_id, now_ms)?;
+        if let Some(mut coord) = sess.coord.clone() {
+            if coord.share.status == ShareCoordStatus::Active
+                && coord.share.sharer_peer_id.as_deref() != Some(target_peer_id.as_str())
+            {
+                return Err(LlError::new(ErrorCode::CtrlConflictSharer));
+            }
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.control.status = ControlCoordStatus::Pending;
+            coord.control.pending_request = Some(PendingControlRequest {
+                request_id: Uuid::now_v7().to_string(),
+                requester_peer_id: self_id,
+                target_peer_id,
+                requested_scope,
+                expires_at_ms: now_ms.saturating_add(REQUEST_TTL_MS),
+            });
+            sess.apply_coord_snapshot(coord);
+        }
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn ctrl_cancel(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    request_id: String,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if let Some(mut coord) = sess.coord.clone() {
+            if coord
+                .control
+                .pending_request
+                .as_ref()
+                .is_some_and(|r| r.request_id == request_id)
+            {
+                coord.state_epoch = coord.state_epoch.saturating_add(1);
+                coord.control.status = ControlCoordStatus::None;
+                coord.control.pending_request = None;
+                sess.apply_coord_snapshot(coord);
+            }
+        }
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn ctrl_decide(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    request_id: String,
+    decision: String,
+    granted_scope: ControlScopeMask,
+    display_id: Option<String>,
+    block_future: Option<bool>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let now_ms = AppRuntime::now_ms();
+        let mut coord = sess
+            .coord
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let pending = coord
+            .control
+            .pending_request
+            .clone()
+            .filter(|r| r.request_id == request_id)
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+
+        match decision.as_str() {
+            "reject" => {
+                sess.guard.record_rejection(
+                    pending.requester_peer_id,
+                    now_ms,
+                    block_future.unwrap_or(false),
+                );
+                coord.control.status = ControlCoordStatus::None;
+                coord.control.pending_request = None;
+            }
+            "downgrade_share_only" => {
+                coord.control.status = ControlCoordStatus::None;
+                coord.control.pending_request = None;
+            }
+            "approve" => {
+                if (granted_scope & !pending.requested_scope) != 0 || granted_scope == SCOPE_NONE {
+                    return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation));
+                }
+                if (granted_scope & SCOPE_KM) != 0 && display_id.is_none() {
+                    return Err(LlError::new(ErrorCode::CtrlWindowOnlyDeny));
+                }
+                coord.control.status = ControlCoordStatus::Active;
+                coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
+                coord.control.host_peer_id = sess.self_peer_id.clone();
+                coord.control.controller_peer_id = Some(pending.requester_peer_id);
+                coord.control.granted_scope = granted_scope;
+                coord.control.pending_request = None;
+            }
+            _ => return Err(LlError::new(ErrorCode::InvalidState)),
+        }
+        coord.state_epoch = coord.state_epoch.saturating_add(1);
+        sess.apply_coord_snapshot(coord);
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn ctrl_grant_direct(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    controller_peer_id: PeerId,
+    granted_scope: ControlScopeMask,
+    display_id: Option<String>,
+) -> Result<AppUiSnapshot, LlError> {
+    if (granted_scope & SCOPE_KM) != 0 && display_id.is_none() {
+        return Err(LlError::new(ErrorCode::CtrlWindowOnlyDeny));
+    }
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let mut coord = sess
+            .coord
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        coord.state_epoch = coord.state_epoch.saturating_add(1);
+        coord.control.status = ControlCoordStatus::Active;
+        coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
+        coord.control.host_peer_id = sess.self_peer_id.clone();
+        coord.control.controller_peer_id = Some(controller_peer_id);
+        coord.control.granted_scope = granted_scope;
+        coord.control.pending_request = None;
+        sess.apply_coord_snapshot(coord);
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn ctrl_set_focus(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    focused: bool,
+    relative_mouse: bool,
+    smart_cross_os_map: Option<bool>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        sess.set_control_focus(focused, relative_mouse)?;
+        if relative_mouse && focused {
+            // Game relative mouse lock forces raw scancodes without cross-OS modifier rewrite.
+            sess.local_control.smart_cross_os_map = false;
+        } else if let Some(smart) = smart_cross_os_map {
+            sess.local_control.smart_cross_os_map = smart;
+        }
+        sess.ui_snapshot()
+    };
+
+    if let Some(win) = app.get_webview_window("main") {
+        let grab = focused && relative_mouse;
+        let _ = win.set_cursor_grab(grab);
+        let _ = win.set_cursor_visible(!grab);
+    }
+
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn ctrl_pause(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let mut coord = sess
+            .coord
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let is_host = coord.control.host_peer_id.as_deref() == sess.self_peer_id.as_deref();
+        if !is_host {
+            return Err(LlError::new(ErrorCode::CtrlHostOnly));
+        }
+        let _ = sess.guard.pause(true);
+        coord.state_epoch = coord.state_epoch.saturating_add(1);
+        coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
+        coord.control.status = ControlCoordStatus::Paused;
+        sess.apply_coord_snapshot(coord);
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn ctrl_resume(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let mut coord = sess
+            .coord
+            .clone()
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let is_host = coord.control.host_peer_id.as_deref() == sess.self_peer_id.as_deref();
+        if !is_host {
+            return Err(LlError::new(ErrorCode::CtrlHostOnly));
+        }
+        let _ = sess.guard.resume(true, AppRuntime::now_ms());
+        coord.state_epoch = coord.state_epoch.saturating_add(1);
+        coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
+        coord.control.status = ControlCoordStatus::Active;
+        sess.apply_coord_snapshot(coord);
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn ctrl_revoke_only(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = {
+        let mut sess = runtime
+            .session
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let _ = sess.guard.revoke(RevokeReason::UserRevokeOnly);
+        if let Some(mut coord) = sess.coord.clone() {
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.control = ControlCoordState {
+                control_epoch: coord.control.control_epoch.saturating_add(1),
+                ..ControlCoordState::default()
+            };
+            sess.apply_coord_snapshot(coord);
+        }
+        sess.ui_snapshot()
+    };
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn ctrl_stop_all(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = share_stop_impl(&runtime).await?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+pub fn ctrl_dismiss_emergency_banner_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
+    let mut sess = runtime
+        .session
+        .write()
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    sess.dismiss_emergency_banner();
+    Ok(sess.ui_snapshot())
+}
+
+#[tauri::command]
+pub async fn ctrl_dismiss_emergency_banner(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = ctrl_dismiss_emergency_banner_impl(&runtime)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+pub fn ctrl_report_decoder_stall_impl(
+    runtime: &AppRuntime,
+    stalled_ms: u64,
+) -> Result<AppUiSnapshot, LlError> {
+    let mut sess = runtime
+        .session
+        .write()
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    if stalled_ms >= 2_000 && sess.local_control.view_mode == ControlViewMode::L3bActive {
+        let _ = sess.set_control_focus(false, false);
+    }
+    Ok(sess.ui_snapshot())
+}
+
+#[tauri::command]
+pub async fn ctrl_report_decoder_stall(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    stalled_ms: u64,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = ctrl_report_decoder_stall_impl(&runtime, stalled_ms)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+// ============================================================================
+// 7. Diagnostics, Permissions & Updater
+// ============================================================================
+
+pub async fn diag_export_sanitized_impl(
+    runtime: &AppRuntime,
+    mode: String,
+    save_path: Option<String>,
+) -> Result<DiagExportResult, LlError> {
+    let json = runtime.build_sanitized_diagnostic_json().await;
+    let saved_path = if mode == "saveFile" {
+        let dest = match save_path {
+            Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => std::env::temp_dir().join(format!(
+                "lightlive-diagnostic-{}.json",
+                AppRuntime::now_ms()
+            )),
+        };
+        tokio::fs::write(&dest, json.as_bytes()).await.map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("write diagnostic: {e}"))
+        })?;
+        Some(dest.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    Ok(DiagExportResult { json, saved_path })
+}
+
+#[tauri::command]
+pub async fn diag_export_sanitized(
+    runtime: State<'_, Arc<AppRuntime>>,
+    mode: String,
+    save_path: Option<String>,
+) -> Result<DiagExportResult, LlError> {
+    diag_export_sanitized_impl(&runtime, mode, save_path).await
+}
+
+#[tauri::command]
+pub async fn perm_check_all(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<PermissionsStatus, LlError> {
+    Ok(perm_check_all_impl(&runtime).await)
+}
+
+#[tauri::command]
+pub async fn perm_open_settings(kind: String) -> Result<(), LlError> {
+    #[cfg(target_os = "macos")]
+    {
+        let uri = match kind.as_str() {
+            "mic" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+            "screen" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+            "accessibility" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            _ => return Err(LlError::new(ErrorCode::InvalidState)),
+        };
+        std::process::Command::new("open")
+            .arg(uri)
+            .spawn()
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("open system settings: {e}"))
+            })?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let uri = match kind.as_str() {
+            "mic" => "ms-settings:privacy-microphone",
+            "screen" => "ms-settings:display",
+            "accessibility" => "ms-settings:easeofaccess",
+            _ => return Err(LlError::new(ErrorCode::InvalidState)),
+        };
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", uri])
+            .spawn()
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("open system settings: {e}"))
+            })?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = kind;
+        Ok(())
+    }
+}
+
+pub async fn updater_check_impl(
+    runtime: &AppRuntime,
+    channel: Option<UpdateChannel>,
+) -> Result<Option<UpdateManifest>, LlError> {
+    let ch = channel.unwrap_or_else(|| {
+        runtime
+            .settings
+            .read()
+            .map(|s| s.updater.channel)
+            .unwrap_or_default()
+    });
+
+    if let Ok(mut sess) = runtime.session.write() {
+        sess.updater.status = UpdaterStatusKind::Checking;
+        sess.updater.error_code = None;
+    }
+
+    match runtime.updater.check(ch).await {
+        Ok(Some(manifest)) => {
+            if let Ok(mut slot) = runtime.latest_manifest.write() {
+                *slot = Some(manifest.clone());
+            }
+            if let Ok(mut sess) = runtime.session.write() {
+                sess.updater.status = UpdaterStatusKind::Available;
+                sess.updater.latest_version = Some(manifest.version.clone());
+                sess.updater.download_pct = None;
+                sess.updater.error_code = None;
+            }
+            Ok(Some(manifest))
+        }
+        Ok(None) => {
+            if let Ok(mut sess) = runtime.session.write() {
+                sess.updater.status = UpdaterStatusKind::Idle;
+                sess.updater.latest_version = None;
+                sess.updater.error_code = None;
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            if let Ok(mut sess) = runtime.session.write() {
+                sess.updater.status = if err.code == ErrorCode::UpdateUnconfigured {
+                    UpdaterStatusKind::Unconfigured
+                } else {
+                    UpdaterStatusKind::Error
+                };
+                sess.updater.error_code = serde_json::to_value(err.code)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+            }
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn updater_check(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    channel: Option<UpdateChannel>,
+) -> Result<Option<UpdateManifest>, LlError> {
+    let res = updater_check_impl(&runtime, channel).await;
+    emit_snapshot(&app, &runtime.ui_snapshot());
+    res
+}
+
+pub async fn updater_download_impl(
+    runtime: &AppRuntime,
+    manifest: Option<UpdateManifest>,
+) -> Result<String, LlError> {
+    let target = match manifest {
+        Some(m) => m,
+        None => runtime
+            .latest_manifest
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
+    };
+
+    if let Ok(mut sess) = runtime.session.write() {
+        sess.updater.status = UpdaterStatusKind::Downloading;
+        sess.updater.download_pct = Some(0);
+        sess.updater.error_code = None;
+    }
+
+    match runtime.updater.download(&target).await {
+        Ok(path) => {
+            if let Ok(mut slot) = runtime.downloaded_installer_path.write() {
+                *slot = Some(path.clone());
+            }
+            if let Ok(mut sess) = runtime.session.write() {
+                sess.updater.status = UpdaterStatusKind::Ready;
+                sess.updater.download_pct = Some(100);
+            }
+            Ok(path)
+        }
+        Err(err) => {
+            if let Ok(mut sess) = runtime.session.write() {
+                sess.updater.status = UpdaterStatusKind::Error;
+                sess.updater.error_code = serde_json::to_value(err.code)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+            }
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn updater_download(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    manifest: Option<UpdateManifest>,
+) -> Result<String, LlError> {
+    let res = updater_download_impl(&runtime, manifest).await;
+    emit_snapshot(&app, &runtime.ui_snapshot());
+    res
+}
+
+#[tauri::command]
+pub async fn updater_cancel(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<(), LlError> {
+    runtime.updater.cancel_download().await?;
+    if let Ok(mut sess) = runtime.session.write() {
+        sess.updater.status = UpdaterStatusKind::Idle;
+        sess.updater.download_pct = None;
+    }
+    emit_snapshot(&app, &runtime.ui_snapshot());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn updater_install(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    installer_path: Option<String>,
+) -> Result<(), LlError> {
+    let path = match installer_path {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => runtime
+            .downloaded_installer_path
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
+    };
+    runtime.shutdown_all().await;
+    runtime.updater.install_and_restart(&path).await?;
+    app.exit(0);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_runtime(tag: &str) -> (AppRuntime, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ll-tauri-cmd-{tag}-{nanos}"));
+        let rt = AppRuntime::new_with_defaults(
+            dir.join("settings.json"),
+            dir.join("downloads"),
+            false,
+        );
+        (rt, dir)
+    }
+
+    #[tokio::test]
+    async fn room_lifecycle_key_reveal_share_and_sanitized_diag() {
+        let (rt, dir) = test_runtime("lifecycle");
+
+        // Short key rejected
+        let err = room_join_impl(&rt, "abc".into(), None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::KeyTooShort);
+
+        // Join with valid key
+        let secret_key = "TEAM-SECRET-2026";
+        let snap = room_join_impl(&rt, secret_key.into(), Some("AliceDev".into()))
+            .await
+            .unwrap();
+        assert_eq!(snap.phase, RoomPhase::Active);
+        assert!(snap.can_reveal_key);
+        assert!(snap.img_base_url.is_some());
+        assert!(snap.local_voice.muted);
+        assert!(!rt.wake_lock.is_active());
+
+        // Reveal key allowed in L1 voice-only
+        let revealed = room_reveal_key_impl(&rt).unwrap();
+        assert_eq!(revealed.raw_key, secret_key);
+        assert_eq!(revealed.expires_in_ms, 10_000);
+
+        // Unmute activates wake lock
+        let snap_unmuted = audio_set_muted_impl(&rt, false).await.unwrap();
+        assert!(!snap_unmuted.local_voice.muted);
+        assert!(rt.wake_lock.is_active());
+
+        // Start screen share blocks key reveal & sets mirror protection
+        let snap_share = share_start_impl(
+            &rt,
+            QualityPresetId::Office1080p30,
+            ShareSourceKind::Display,
+            "display-1".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!snap_share.can_reveal_key);
+        assert!(snap_share.local_share.hide_local_mirror);
+        assert_eq!(
+            room_reveal_key_impl(&rt).unwrap_err().code,
+            ErrorCode::KeyHiddenInShare
+        );
+
+        // Emergency banner persists until explicit ctrl_dismiss_emergency_banner
+        {
+            let mut sess = rt.session.write().unwrap();
+            let _ = sess.on_emergency_hotkey();
+            assert!(sess.local_control.emergency_still_sharing_banner);
+        }
+        let dismissed = ctrl_dismiss_emergency_banner_impl(&rt).unwrap();
+        assert!(!dismissed.local_control.emergency_still_sharing_banner);
+
+        // Sanitized diagnostic report MUST NOT leak room key or nickname
+        let diag = diag_export_sanitized_impl(&rt, "clipboard".into(), None)
+            .await
+            .unwrap();
+        assert!(!diag.json.contains(secret_key));
+        assert!(!diag.json.contains("AliceDev"));
+
+        // Leave room with keep_key=true wipes session/nonce/wake_lock and returns form key
+        let left = room_leave_impl(&rt, true).await;
+        assert_eq!(left.ui_snapshot.phase, RoomPhase::Lobby);
+        assert_eq!(left.kept_key.as_deref(), Some(secret_key));
+        assert!(rt.active_nonce.read().unwrap().is_none());
+        assert!(!rt.wake_lock.is_active());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn updater_check_unconfigured_sets_unconfigured_state() {
+        let (rt, dir) = test_runtime("upd-unconf");
+        let err = updater_check_impl(&rt, Some(UpdateChannel::Stable))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UpdateUnconfigured);
+        assert_eq!(
+            rt.ui_snapshot().updater.status,
+            UpdaterStatusKind::Unconfigured
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

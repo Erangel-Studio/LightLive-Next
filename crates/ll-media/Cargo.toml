@@ -6,7 +6,15 @@ license.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+hex = { workspace = true }
 libwebrtc = { workspace = true }
+ll-crypto = { workspace = true }
 ll-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
 webrtc-sys = { workspace = true }
+zeroize = { workspace = true }

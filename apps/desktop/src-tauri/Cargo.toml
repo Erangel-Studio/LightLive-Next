@@ -1,0 +1,40 @@
+[workspace]
+
+[package]
+name = "lightlive-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "lightlive_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+async-trait = "0.1"
+hex = "0.4"
+ll-audio = { path = "../../../crates/ll-audio" }
+ll-capture = { path = "../../../crates/ll-capture" }
+ll-crypto = { path = "../../../crates/ll-crypto" }
+ll-media = { path = "../../../crates/ll-media" }
+ll-proto = { path = "../../../crates/ll-proto" }
+ll-room = { path = "../../../crates/ll-room" }
+ll-updater = { path = "../../../crates/ll-updater" }
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+tokio = { version = "1.44", features = ["sync", "macros", "time", "rt-multi-thread", "fs", "io-util"] }
+tracing = "0.1"
+uuid = { version = "1.16", features = ["v7", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[patch.crates-io]
+webrtc-sys = { path = "../../../vendor/webrtc-sys" }

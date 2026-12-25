@@ -1,0 +1,496 @@
+//! Concrete [`CaptureManager`] implementing [`ll_proto::VideoCapturePort`].
+
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use ll_proto::ports::CaptureSourceInfo;
+use ll_proto::{
+    DisplayBounds, ErrorCode, LlError, QualityPresetId, ShareSourceKind, VideoCapturePort,
+};
+
+use crate::anti_mirror::is_window_mostly_on_display;
+use crate::backend::{
+    CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, FrameCallback,
+};
+
+#[cfg(target_os = "macos")]
+pub type NativeCaptureBackend = crate::mac_sck::MacSckBackend;
+
+#[cfg(target_os = "windows")]
+pub type NativeCaptureBackend = crate::win_wgc::WinWgcBackend;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub type NativeCaptureBackend = crate::mock::MockCaptureBackend;
+
+#[derive(Default)]
+struct ManagerState {
+    self_window_bounds: Option<DisplayBounds>,
+    cached_sources: Vec<CaptureSourceInfo>,
+    active_source: Option<CaptureSourceInfo>,
+    active_preset: Option<QualityPresetId>,
+    frame_callback: Option<FrameCallback>,
+    event_callback: Option<CaptureEventCallback>,
+}
+
+/// High-level screen/window capture manager wrapping any [`CaptureOsBackend`].
+///
+/// Tracks the application's own window bounds for anti-Hall-of-Mirrors checks,
+/// caches enumerated display bounds, and dispatches captured raw frames and
+/// source-closed events to registered callbacks.
+pub struct CaptureManager<B: CaptureOsBackend> {
+    backend: B,
+    state: Arc<RwLock<ManagerState>>,
+}
+
+impl CaptureManager<NativeCaptureBackend> {
+    /// Creates a [`CaptureManager`] backed by the current OS native implementation
+    /// (`MacSckBackend` on macOS, `WinWgcBackend` on Windows).
+    pub fn new_native() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::new_with_backend(crate::mac_sck::MacSckBackend::new())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::new_with_backend(crate::win_wgc::WinWgcBackend::new())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::new_with_backend(crate::mock::MockCaptureBackend::default())
+        }
+    }
+}
+
+impl<B: CaptureOsBackend> CaptureManager<B> {
+    /// Creates a [`CaptureManager`] with an explicit backend (e.g., [`crate::mock::MockCaptureBackend`]).
+    pub fn new_with_backend(backend: B) -> Self {
+        Self {
+            backend,
+            state: Arc::new(RwLock::new(ManagerState::default())),
+        }
+    }
+
+    /// Returns a reference to the underlying OS or mock backend.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Returns whether OS screen capture permission is currently granted.
+    pub fn has_screen_capture_permission(&self) -> bool {
+        self.backend.has_screen_capture_permission()
+    }
+
+    /// Updates the current bounds of LightLive's own window for anti-Hall-of-Mirrors checks.
+    pub fn set_self_window_bounds(&self, bounds: Option<DisplayBounds>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.self_window_bounds = bounds;
+        }
+    }
+
+    /// Returns the last configured self-window bounds, or the backend's OS-reported fallback.
+    pub fn self_window_bounds(&self) -> Option<DisplayBounds> {
+        let configured = self.state.read().ok().and_then(|g| g.self_window_bounds);
+        configured.or_else(|| self.backend.query_self_window_bounds())
+    }
+
+    /// Registers or clears the callback receiving raw captured frames.
+    pub fn set_frame_callback(&self, cb: Option<FrameCallback>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.frame_callback = cb;
+        }
+    }
+
+    /// Registers or clears the callback receiving capture lifecycle events (e.g., `SourceClosed`).
+    pub fn set_event_callback(&self, cb: Option<CaptureEventCallback>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.event_callback = cb;
+        }
+    }
+
+    /// Returns the currently captured source, if a capture session is active.
+    pub fn active_source(&self) -> Option<CaptureSourceInfo> {
+        self.state.read().ok().and_then(|g| g.active_source.clone())
+    }
+
+    /// Returns the active quality preset, if a capture session is active.
+    pub fn active_preset(&self) -> Option<QualityPresetId> {
+        self.state.read().ok().and_then(|g| g.active_preset)
+    }
+
+    fn resolve_display_bounds(&self, display_id: &str) -> Option<DisplayBounds> {
+        if let Ok(guard) = self.state.read() {
+            if let Some(active) = &guard.active_source {
+                if active.kind == ShareSourceKind::Display && active.id == display_id {
+                    return Some(active.bounds);
+                }
+            }
+            if let Some(cached) = guard
+                .cached_sources
+                .iter()
+                .find(|s| s.kind == ShareSourceKind::Display && s.id == display_id)
+            {
+                return Some(cached.bounds);
+            }
+        }
+        self.backend.find_display_bounds(display_id)
+    }
+}
+
+#[async_trait]
+impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
+    async fn list_sources(&self) -> Result<Vec<CaptureSourceInfo>, LlError> {
+        let sources = self.backend.list_sources().await?;
+        if let Ok(mut guard) = self.state.write() {
+            guard.cached_sources = sources.clone();
+        }
+        Ok(sources)
+    }
+
+    async fn start_capture(
+        &self,
+        source_kind: ShareSourceKind,
+        source_id: &str,
+        preset: QualityPresetId,
+    ) -> Result<CaptureSourceInfo, LlError> {
+        let state_for_frame = Arc::clone(&self.state);
+        let on_frame: FrameCallback = Arc::new(move |frame: CapturedRawFrame| {
+            let cb = state_for_frame
+                .read()
+                .ok()
+                .and_then(|g| g.frame_callback.clone());
+            if let Some(callback) = cb {
+                callback(frame);
+            }
+        });
+
+        let state_for_event = Arc::clone(&self.state);
+        let on_event: CaptureEventCallback = Arc::new(move |event: CaptureEvent| {
+            let cb = {
+                let mut guard = match state_for_event.write() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                match event {
+                    CaptureEvent::SourceClosed {
+                        source_id: ref closed_id,
+                    } => {
+                        if guard
+                            .active_source
+                            .as_ref()
+                            .map(|s| s.id == *closed_id)
+                            .unwrap_or(false)
+                        {
+                            guard.active_source = None;
+                            guard.active_preset = None;
+                        }
+                        guard.cached_sources.retain(|s| s.id != *closed_id);
+                    }
+                }
+                guard.event_callback.clone()
+            };
+            if let Some(callback) = cb {
+                callback(event);
+            }
+        });
+
+        let source = self
+            .backend
+            .start_capture(source_kind, source_id, preset, on_frame, on_event)
+            .await?;
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned"))?;
+        guard.active_source = Some(source.clone());
+        guard.active_preset = Some(preset);
+        if let Some(existing) = guard
+            .cached_sources
+            .iter_mut()
+            .find(|s| s.kind == source.kind && s.id == source.id)
+        {
+            *existing = source.clone();
+        } else {
+            guard.cached_sources.push(source.clone());
+        }
+
+        Ok(source)
+    }
+
+    async fn stop_capture(&self) -> Result<(), LlError> {
+        self.backend.stop_capture().await?;
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned"))?;
+        guard.active_source = None;
+        guard.active_preset = None;
+        Ok(())
+    }
+
+    fn is_self_window_on_display(&self, display_id: &str) -> bool {
+        let Some(window_bounds) = self.self_window_bounds() else {
+            return false;
+        };
+        let Some(display_bounds) = self.resolve_display_bounds(display_id) else {
+            return false;
+        };
+        is_window_mostly_on_display(window_bounds, display_bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use ll_proto::DisplayCoordSpace;
+
+    use super::*;
+    use crate::mock::MockCaptureBackend;
+
+    #[tokio::test]
+    async fn mock_multi_monitor_negative_coord_listing_and_anti_mirror() {
+        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        let sources = manager.list_sources().await.expect("list sources");
+
+        let left_2k = sources
+            .iter()
+            .find(|s| s.id == "display:win-left-2k")
+            .expect("left 2K display present");
+        assert_eq!(left_2k.bounds.x, -2560);
+        assert_eq!(left_2k.bounds.width, 2560);
+        assert_eq!(left_2k.bounds.height, 1440);
+        assert_eq!(left_2k.bounds.coord_space, DisplayCoordSpace::WinVirtualPx);
+        assert!(!left_2k.is_primary);
+
+        let primary_4k = sources
+            .iter()
+            .find(|s| s.id == "display:win-primary")
+            .expect("primary 4K display present");
+        assert_eq!(primary_4k.bounds.x, 0);
+        assert_eq!(primary_4k.bounds.width, 3840);
+        assert_eq!(primary_4k.bounds.height, 2160);
+        assert!(primary_4k.is_primary);
+
+        // No self window bounds configured yet -> false
+        assert!(!manager.is_self_window_on_display("display:win-primary"));
+        assert!(!manager.is_self_window_on_display("display:win-left-2k"));
+
+        // Move LightLive window mostly onto the left negative-coord monitor
+        manager.set_self_window_bounds(Some(DisplayBounds {
+            x: -1800,
+            y: 200,
+            width: 1280,
+            height: 800,
+            coord_space: DisplayCoordSpace::WinVirtualPx,
+        }));
+        assert!(manager.is_self_window_on_display("display:win-left-2k"));
+        assert!(!manager.is_self_window_on_display("display:win-primary"));
+
+        // Move LightLive window to straddle boundary with 70% on primary
+        manager.set_self_window_bounds(Some(DisplayBounds {
+            x: -300,
+            y: 200,
+            width: 1000,
+            height: 800,
+            coord_space: DisplayCoordSpace::WinVirtualPx,
+        }));
+        assert!(!manager.is_self_window_on_display("display:win-left-2k"));
+        assert!(manager.is_self_window_on_display("display:win-primary"));
+    }
+
+    #[tokio::test]
+    async fn macos_retina_mock_preserves_logical_points_and_scale_factor() {
+        let manager =
+            CaptureManager::new_with_backend(MockCaptureBackend::new_macos_retina_dual_monitor());
+        let sources = manager.list_sources().await.expect("list mac sources");
+
+        let retina = sources
+            .iter()
+            .find(|s| s.id == "display:mac-1")
+            .expect("retina display");
+        assert_eq!(retina.bounds.coord_space, DisplayCoordSpace::MacGlobalPt);
+        assert_eq!(retina.bounds.width, 1512);
+        assert_eq!(retina.bounds.height, 982);
+        assert_eq!(retina.scale_factor_pct, 200);
+
+        // Window on Retina in MacGlobalPt
+        manager.set_self_window_bounds(Some(DisplayBounds {
+            x: 100,
+            y: 100,
+            width: 1200,
+            height: 760,
+            coord_space: DisplayCoordSpace::MacGlobalPt,
+        }));
+        assert!(manager.is_self_window_on_display("display:mac-1"));
+        assert!(!manager.is_self_window_on_display("display:mac-2"));
+    }
+
+    #[test]
+    fn anti_mirror_works_before_list_sources_via_backend_fallback() {
+        let backend = MockCaptureBackend::new_windows_dual_monitor();
+        backend.set_self_window_bounds(Some(DisplayBounds {
+            x: -2000,
+            y: 100,
+            width: 1200,
+            height: 800,
+            coord_space: DisplayCoordSpace::WinVirtualPx,
+        }));
+        let manager = CaptureManager::new_with_backend(backend);
+
+        assert!(manager.is_self_window_on_display("display:win-left-2k"));
+        assert!(!manager.is_self_window_on_display("display:win-primary"));
+    }
+
+    #[tokio::test]
+    async fn start_stop_capture_lifecycle_and_frame_delivery() {
+        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        let frames: Arc<Mutex<Vec<CapturedRawFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let frames_sink = Arc::clone(&frames);
+        manager.set_frame_callback(Some(Arc::new(move |frame| {
+            frames_sink.lock().unwrap().push(frame);
+        })));
+
+        let started = manager
+            .start_capture(
+                ShareSourceKind::Display,
+                "display:win-primary",
+                QualityPresetId::Game1080p60,
+            )
+            .await
+            .expect("start capture");
+        assert_eq!(started.id, "display:win-primary");
+        assert_eq!(manager.active_preset(), Some(QualityPresetId::Game1080p60));
+        assert!(manager.backend().is_capturing());
+
+        // Emit one more synthetic frame deterministically
+        let extra = manager
+            .backend()
+            .emit_synthetic_frame()
+            .expect("extra synthetic frame");
+        assert_eq!(extra.width, 1920);
+        assert_eq!(extra.height, 1080);
+        assert_eq!(extra.i420_or_bgra.len(), extra.expected_byte_len());
+
+        {
+            let captured = frames.lock().unwrap();
+            assert_eq!(captured.len(), 2);
+            assert!(captured[1].timestamp_us > captured[0].timestamp_us);
+        }
+
+        // Switching capture source to left 2K with I420 format
+        manager.backend().set_frame_format(crate::backend::RawFrameFormat::I420);
+        let switched = manager
+            .start_capture(
+                ShareSourceKind::Display,
+                "display:win-left-2k",
+                QualityPresetId::Saver720p30,
+            )
+            .await
+            .expect("switch capture source");
+        assert_eq!(switched.id, "display:win-left-2k");
+        assert_eq!(manager.active_preset(), Some(QualityPresetId::Saver720p30));
+        {
+            let captured = frames.lock().unwrap();
+            let last = captured.last().expect("i420 frame delivered");
+            assert_eq!(last.format, crate::backend::RawFrameFormat::I420);
+            assert_eq!(last.width, 1280);
+            assert_eq!(last.height, 720);
+            assert_eq!(last.i420_or_bgra.len(), last.expected_byte_len());
+        }
+
+        manager.stop_capture().await.expect("stop capture");
+        assert!(manager.active_source().is_none());
+        assert!(manager.active_preset().is_none());
+        assert!(!manager.backend().is_capturing());
+
+        // Stopping again is idempotent
+        manager.stop_capture().await.expect("idempotent stop");
+    }
+
+    #[tokio::test]
+    async fn source_closed_event_clears_active_capture() {
+        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        let events: Arc<Mutex<Vec<CaptureEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        manager.set_event_callback(Some(Arc::new(move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        })));
+
+        manager
+            .start_capture(
+                ShareSourceKind::Window,
+                "window:game-1001",
+                QualityPresetId::Office1080p30,
+            )
+            .await
+            .expect("start window capture");
+        assert!(manager.active_source().is_some());
+
+        manager.backend().simulate_source_closed("window:game-1001");
+
+        assert!(manager.active_source().is_none());
+        assert!(manager.active_preset().is_none());
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            recorded.as_slice(),
+            &[CaptureEvent::SourceClosed {
+                source_id: "window:game-1001".to_owned()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn source_not_found_and_permission_denied_errors() {
+        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+
+        // Unknown source ID
+        let err = manager
+            .start_capture(
+                ShareSourceKind::Display,
+                "display:non-existent",
+                QualityPresetId::Office1080p30,
+            )
+            .await
+            .expect_err("unknown display should fail");
+        assert_eq!(err.code, ErrorCode::InvalidState);
+
+        // Wrong source kind for an existing display ID
+        let err_kind = manager
+            .start_capture(
+                ShareSourceKind::Window,
+                "display:win-primary",
+                QualityPresetId::Office1080p30,
+            )
+            .await
+            .expect_err("mismatched kind should fail");
+        assert_eq!(err_kind.code, ErrorCode::InvalidState);
+
+        // Permission denied
+        manager.backend().set_permission_granted(false);
+        assert!(!manager.has_screen_capture_permission());
+        let err_perm = manager
+            .start_capture(
+                ShareSourceKind::Display,
+                "display:win-primary",
+                QualityPresetId::Office1080p30,
+            )
+            .await
+            .expect_err("permission denied should fail");
+        assert_eq!(err_perm.code, ErrorCode::ScreenPermDenied);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_macos_manager_lists_sources_without_panic() {
+        let manager = CaptureManager::new_native();
+        let sources = manager
+            .list_sources()
+            .await
+            .expect("native macOS source listing should succeed");
+        for src in sources.iter().filter(|s| s.kind == ShareSourceKind::Display) {
+            assert_eq!(src.bounds.coord_space, DisplayCoordSpace::MacGlobalPt);
+            assert!(src.bounds.width > 0 && src.bounds.height > 0);
+        }
+    }
+}

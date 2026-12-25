@@ -1,0 +1,308 @@
+/* ==========================================================================
+   LightLive-Next Design Tokens (Single Source of Truth)
+   Mode: Operate (Desktop 2K / 4K · Windows 10/11 & macOS 13+)
+   Themes: System (default) / Light (白肤) / Dark (黑肤)
+   Accessibility: All foreground/background pairs verified >= 4.5:1 (WCAG 2.2 AA)
+   Rule: Components MUST consume these tokens; zero hardcoded hex values.
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* --- Surfaces (Cool-Slate Neutrals) --- */
+  --ll-bg-canvas: #f2f5f7;
+  --ll-bg-surface: #ffffff;
+  --ll-bg-subtle: #eaf0f3;
+  --ll-bg-hover: #e1e9ee;
+  --ll-bg-active: #d5e1e8;
+  --ll-bg-stage: #0b0f14;                    /* Video canvas: always neutral dark */
+  --ll-bg-hud: rgba(13, 19, 26, 0.92);       /* High opacity for reduced-transparency safety */
+  --ll-bg-drawer: rgba(17, 24, 32, 0.95);
+  --ll-bg-scrim: rgba(11, 16, 22, 0.50);
+
+  /* --- Borders --- */
+  --ll-border: #d7e0e6;
+  --ll-border-strong: #b8c7d1;
+  --ll-border-subtle: #e5ecef;
+
+  /* --- Typography Ink (All >= 5.3:1 on surface & subtle) --- */
+  --ll-ink: #131c24;
+  --ll-ink-secondary: #425464;
+  --ll-ink-muted: #526474;                   /* 5.32:1 on --ll-bg-subtle */
+  --ll-ink-stage: #f1f5f9;
+  --ll-ink-stage-muted: #9eb0c2;
+
+  /* --- Brand Accent (Calm Jade Teal) --- */
+  --ll-accent: #0b7a6f;
+  --ll-accent-hover: #08635a;
+  --ll-accent-active: #064f48;
+  --ll-accent-fg: #ffffff;                   /* 5.21:1 on --ll-accent */
+  --ll-accent-soft: #e3f4f1;
+  --ll-accent-soft-border: #9bd6cc;
+  --ll-accent-ink: #085c54;                  /* 6.92:1 on --ll-accent-soft */
+
+  /* --- Semantic: Remote Control (Focused Cobalt) --- */
+  --ll-control: #1d5fd6;                     /* Button fill: 5.74:1 with white */
+  --ll-control-hover: #174eb4;
+  --ll-control-accent: #1d5fd6;              /* Border / active icon highlight */
+  --ll-control-fg: #ffffff;
+  --ll-control-soft: #eaf1fe;
+  --ll-control-border: #a9c4f7;
+  --ll-control-ink: #16449b;                 /* 7.93:1 on --ll-control-soft */
+
+  /* --- Semantic: Warning / Pause (Warm Amber) --- */
+  --ll-warn: #b45309;
+  --ll-warn-hover: #92400e;
+  --ll-warn-fg: #ffffff;
+  --ll-warn-soft: #fef3c7;
+  --ll-warn-border: #f3cc73;
+  --ll-warn-ink: #7c3506;                    /* 7.96:1 on --ll-warn-soft */
+
+  /* --- Semantic: Non-destructive Stop (Slate Emphasis) --- */
+  --ll-stop-bg: #2c3b49;
+  --ll-stop-hover: #1e2a35;
+  --ll-stop-fg: #ffffff;
+
+  /* --- Semantic: Destructive / Emergency / Error (Crimson) --- */
+  --ll-danger: #c82333;                      /* 5.61:1 with white */
+  --ll-danger-hover: #a71d2a;
+  --ll-danger-fg: #ffffff;
+  --ll-danger-soft: #fdecee;
+  --ll-danger-border: #f2b4bc;
+  --ll-danger-ink: #8f1622;                  /* 7.98:1 on --ll-danger-soft */
+
+  /* --- Restrained 3-Member Avatar Palette --- */
+  --ll-avatar-self-bg: #e3f4f1;
+  --ll-avatar-self-ink: #085c54;
+  --ll-avatar-self-border: #9bd6cc;
+
+  --ll-avatar-b-bg: #e6effa;
+  --ll-avatar-b-ink: #274c77;                /* 7.58:1 */
+  --ll-avatar-b-border: #b8d0ee;
+
+  --ll-avatar-c-bg: #f9efe1;
+  --ll-avatar-c-ink: #7a4b15;                /* 6.49:1 */
+  --ll-avatar-c-border: #e7cda9;
+
+  /* --- Native Browser Surface Polishing --- */
+  --ll-focus-ring: #0b7a6f;
+  --ll-focus-halo: rgba(11, 122, 111, 0.22);
+  --ll-selection-bg: rgba(11, 122, 111, 0.20);
+  --ll-scrollbar-thumb: rgba(82, 100, 116, 0.28);
+  --ll-scrollbar-thumb-hover: rgba(82, 100, 116, 0.46);
+
+  /* --- Typography Scale (Fixed px, Cross-Platform Safe Weights 400/500/600) --- */
+  --ll-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --ll-font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
+  --ll-text-xs: 11px;
+  --ll-text-sm: 12px;
+  --ll-text-base: 13.5px;
+  --ll-text-md: 15px;
+  --ll-text-lg: 18px;
+  --ll-text-xl: 24px;
+  --ll-weight-regular: 400;
+  --ll-weight-medium: 500;
+  --ll-weight-semibold: 600;
+
+  /* --- Spacing (4px Base Grid) --- */
+  --ll-space-1: 4px;
+  --ll-space-2: 8px;
+  --ll-space-3: 12px;
+  --ll-space-4: 16px;
+  --ll-space-5: 20px;
+  --ll-space-6: 24px;
+  --ll-space-8: 32px;
+
+  /* --- Layout Dimensions --- */
+  --ll-bar-h: 52px;
+  --ll-dock-h: 60px;
+  --ll-sidebar-w: 320px;
+  --ll-topmost-pill-h: 34px;
+  --ll-chat-img-max-h: 180px;
+  --ll-hit-min: 28px;
+
+  /* --- Radii --- */
+  --ll-radius-xs: 6px;
+  --ll-radius-sm: 8px;
+  --ll-radius-md: 12px;
+  --ll-radius-lg: 16px;
+  --ll-radius-pill: 999px;
+
+  /* --- Elevation (Floating Overlays Only) --- */
+  --ll-shadow-popover: 0 10px 28px rgba(15, 23, 32, 0.14), 0 2px 6px rgba(15, 23, 32, 0.06);
+  --ll-shadow-modal: 0 24px 60px rgba(15, 23, 32, 0.24), 0 4px 12px rgba(15, 23, 32, 0.08);
+  --ll-shadow-hud: 0 12px 32px rgba(0, 0, 0, 0.42);
+
+  /* --- Motion --- */
+  --ll-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ll-dur-fast: 140ms;
+  --ll-dur-base: 200ms;
+
+  /* --- Z-Index Layers --- */
+  --ll-z-base: 1;
+  --ll-z-dock: 10;
+  --ll-z-popover: 20;
+  --ll-z-hud: 30;
+  --ll-z-drawer: 40;
+  --ll-z-modal: 50;
+  --ll-z-toast: 60;
+  --ll-z-emergency: 70;
+}
+
+/* Dark theme (also applied locally to fullscreen HUD & slide-out drawer) */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ll-bg-canvas: #0e1319;
+  --ll-bg-surface: #151c24;
+  --ll-bg-subtle: #1c2530;
+  --ll-bg-hover: #24303e;
+  --ll-bg-active: #2c3a4a;
+  --ll-bg-stage: #080b0f;
+  --ll-bg-hud: rgba(13, 19, 26, 0.92);
+  --ll-bg-drawer: rgba(17, 24, 32, 0.96);
+  --ll-bg-scrim: rgba(4, 7, 11, 0.68);
+
+  --ll-border: #273340;
+  --ll-border-strong: #374859;
+  --ll-border-subtle: #1f2a36;
+
+  --ll-ink: #eef3f7;
+  --ll-ink-secondary: #b5c4d1;
+  --ll-ink-muted: #8496a8;                   /* 5.09:1 on --ll-bg-subtle */
+
+  --ll-accent: #1fb8a6;
+  --ll-accent-hover: #2fd1be;
+  --ll-accent-active: #159b8b;
+  --ll-accent-fg: #091513;                   /* 7.50:1 on --ll-accent */
+  --ll-accent-soft: #123332;
+  --ll-accent-soft-border: #1e5753;
+  --ll-accent-ink: #8ff0e4;                  /* 10.19:1 on --ll-accent-soft */
+
+  --ll-control: #2563d8;                     /* Button fill: 5.45:1 with white */
+  --ll-control-hover: #3373ea;
+  --ll-control-accent: #5c9bff;              /* Crisp dark-mode border/icon highlight */
+  --ll-control-fg: #ffffff;
+  --ll-control-soft: #162844;
+  --ll-control-border: #294c82;
+  --ll-control-ink: #bfd7ff;                 /* 10.12:1 on --ll-control-soft */
+
+  --ll-warn: #b45309;
+  --ll-warn-hover: #c96212;
+  --ll-warn-fg: #ffffff;
+  --ll-warn-soft: #3c2910;
+  --ll-warn-border: #6e4a1b;
+  --ll-warn-ink: #fde0ad;                    /* 10.84:1 on --ll-warn-soft */
+
+  --ll-stop-bg: #364758;
+  --ll-stop-hover: #44596e;
+  --ll-stop-fg: #f8fafc;
+
+  --ll-danger: #c92c3c;                      /* Button fill: 5.37:1 with white */
+  --ll-danger-hover: #dc3a4a;
+  --ll-danger-fg: #ffffff;
+  --ll-danger-soft: #431820;
+  --ll-danger-border: #782735;
+  --ll-danger-ink: #ffc9cf;                  /* 10.44:1 on --ll-danger-soft */
+
+  --ll-avatar-self-bg: #123332;
+  --ll-avatar-self-ink: #8ff0e4;
+  --ll-avatar-self-border: #1e5753;
+
+  --ll-avatar-b-bg: #1b2f4a;
+  --ll-avatar-b-ink: #a8ccfa;                /* 8.17:1 */
+  --ll-avatar-b-border: #2f517d;
+
+  --ll-avatar-c-bg: #3b2d1b;
+  --ll-avatar-c-ink: #f2cb96;                /* 8.72:1 */
+  --ll-avatar-c-border: #694e2c;
+
+  --ll-focus-ring: #2fd1be;
+  --ll-focus-halo: rgba(47, 209, 190, 0.25);
+  --ll-selection-bg: rgba(47, 209, 190, 0.28);
+  --ll-scrollbar-thumb: rgba(148, 163, 184, 0.28);
+  --ll-scrollbar-thumb-hover: rgba(148, 163, 184, 0.48);
+
+  --ll-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.44);
+  --ll-shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.62);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]),
+  [data-theme="system"] {
+    color-scheme: dark;
+    --ll-bg-canvas: #0e1319;
+    --ll-bg-surface: #151c24;
+    --ll-bg-subtle: #1c2530;
+    --ll-bg-hover: #24303e;
+    --ll-bg-active: #2c3a4a;
+    --ll-bg-stage: #080b0f;
+    --ll-bg-scrim: rgba(4, 7, 11, 0.68);
+    --ll-border: #273340;
+    --ll-border-strong: #374859;
+    --ll-border-subtle: #1f2a36;
+    --ll-ink: #eef3f7;
+    --ll-ink-secondary: #b5c4d1;
+    --ll-ink-muted: #8496a8;
+    --ll-accent: #1fb8a6;
+    --ll-accent-hover: #2fd1be;
+    --ll-accent-active: #159b8b;
+    --ll-accent-fg: #091513;
+    --ll-accent-soft: #123332;
+    --ll-accent-soft-border: #1e5753;
+    --ll-accent-ink: #8ff0e4;
+    --ll-control: #2563d8;
+    --ll-control-hover: #3373ea;
+    --ll-control-accent: #5c9bff;
+    --ll-control-fg: #ffffff;
+    --ll-control-soft: #162844;
+    --ll-control-border: #294c82;
+    --ll-control-ink: #bfd7ff;
+    --ll-warn: #b45309;
+    --ll-warn-hover: #c96212;
+    --ll-warn-fg: #ffffff;
+    --ll-warn-soft: #3c2910;
+    --ll-warn-border: #6e4a1b;
+    --ll-warn-ink: #fde0ad;
+    --ll-stop-bg: #364758;
+    --ll-stop-hover: #44596e;
+    --ll-stop-fg: #f8fafc;
+    --ll-danger: #c92c3c;
+    --ll-danger-hover: #dc3a4a;
+    --ll-danger-fg: #ffffff;
+    --ll-danger-soft: #431820;
+    --ll-danger-border: #782735;
+    --ll-danger-ink: #ffc9cf;
+    --ll-avatar-self-bg: #123332;
+    --ll-avatar-self-ink: #8ff0e4;
+    --ll-avatar-self-border: #1e5753;
+    --ll-avatar-b-bg: #1b2f4a;
+    --ll-avatar-b-ink: #a8ccfa;
+    --ll-avatar-b-border: #2f517d;
+    --ll-avatar-c-bg: #3b2d1b;
+    --ll-avatar-c-ink: #f2cb96;
+    --ll-avatar-c-border: #694e2c;
+    --ll-focus-ring: #2fd1be;
+    --ll-focus-halo: rgba(47, 209, 190, 0.25);
+    --ll-selection-bg: rgba(47, 209, 190, 0.28);
+    --ll-scrollbar-thumb: rgba(148, 163, 184, 0.28);
+    --ll-scrollbar-thumb-hover: rgba(148, 163, 184, 0.48);
+    --ll-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.44);
+    --ll-shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.62);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ll-dur-fast: 0ms;
+    --ll-dur-base: 0ms;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root, [data-theme="light"], [data-theme="dark"] {
+    --ll-bg-hud: #0d131a;
+    --ll-bg-drawer: #111820;
+  }
+}

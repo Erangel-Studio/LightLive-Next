@@ -1,3 +1,7 @@
 packages:
   - "apps/*"
   - "workers/*"
+
+allowBuilds:
+  esbuild: true
+  workerd: true

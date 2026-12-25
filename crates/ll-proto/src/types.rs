@@ -45,14 +45,19 @@ pub enum ThemeMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum QualityPresetId {
     #[default]
+    #[serde(rename = "office_1080p30")]
     Office1080p30,
+    #[serde(rename = "game_720p60")]
     Game720p60,
+    #[serde(rename = "game_1080p60")]
     Game1080p60,
+    #[serde(rename = "high_1440p60")]
     High1440p60,
+    #[serde(rename = "ultra_4k60")]
     Ultra4k60,
+    #[serde(rename = "saver_720p30")]
     Saver720p30,
 }
 

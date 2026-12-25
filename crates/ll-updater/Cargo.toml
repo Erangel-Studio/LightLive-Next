@@ -6,8 +6,17 @@ license.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
 ll-crypto = { workspace = true }
 ll-proto = { workspace = true }
 reqwest = { workspace = true }
 semver = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }

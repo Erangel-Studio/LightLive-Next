@@ -1,2 +1,20 @@
 //! Wave 1 Agent C1 crate: Native screen/window capture (Win WGC / Mac SCK) & anti-mirror detection.
+
+pub mod anti_mirror;
+pub mod backend;
+#[cfg(target_os = "macos")]
+pub mod mac_sck;
+pub mod manager;
+pub mod mock;
+#[cfg(target_os = "windows")]
+pub mod win_wgc;
+
+pub use anti_mirror::{intersection_area, is_window_mostly_on_display, window_overlap_ratio};
+pub use backend::{
+    fit_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
+    CapturedRawFrame, FrameCallback, RawFrameFormat,
+};
+pub use ll_proto::ports::CaptureSourceInfo;
 pub use ll_proto::VideoCapturePort;
+pub use manager::{CaptureManager, NativeCaptureBackend};
+pub use mock::MockCaptureBackend;
