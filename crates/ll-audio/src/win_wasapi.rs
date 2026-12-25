@@ -192,7 +192,7 @@ pub struct WinWasapiBackend {
     state: Arc<Mutex<WinWasapiState>>,
     callback: Arc<Mutex<Option<AudioEventCallback>>>,
     watcher: Mutex<Option<DeviceWatcher>>,
-    share_control: Mutex<()>,
+    share_control: Mutex<u64>,
     share_capture: Mutex<Option<WinLoopbackCapture>>,
     share_pcm_callback: Mutex<Option<PcmCallback>>,
 }
@@ -218,7 +218,7 @@ impl WinWasapiBackend {
             state: Arc::new(Mutex::new(state)),
             callback: Arc::new(Mutex::new(None)),
             watcher: Mutex::new(None),
-            share_control: Mutex::new(()),
+            share_control: Mutex::new(0),
             share_capture: Mutex::new(None),
             share_pcm_callback: Mutex::new(None),
         }
@@ -365,14 +365,11 @@ impl AudioOsBackend for WinWasapiBackend {
         Ok(())
     }
     fn start_share_audio(&self, _mac_app_pid: Option<u32>) -> Result<(), LlError> {
-        let _control = self.share_control.lock().unwrap_or_else(|e| e.into_inner());
-        let generation = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .share_generation
+        let mut control = self.share_control.lock().unwrap_or_else(|e| e.into_inner());
+        *control = control
             .checked_add(1)
             .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let generation = *control; // Reserved even when startup fails.
         let sink = self
             .share_pcm_callback
             .lock()

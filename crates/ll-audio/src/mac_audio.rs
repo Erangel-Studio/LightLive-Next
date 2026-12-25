@@ -565,7 +565,7 @@ pub struct MacAudioBackend {
     state: Arc<Mutex<MacAudioState>>,
     callback: Arc<Mutex<Option<AudioEventCallback>>>,
     listener_reg: Mutex<Option<ListenerRegistration>>,
-    share_control: Mutex<()>,
+    share_control: Mutex<u64>,
     share_capture: Mutex<Option<MacShareCapture>>,
     share_pcm_callback: Mutex<Option<PcmCallback>>,
 }
@@ -605,7 +605,7 @@ impl MacAudioBackend {
             state: Arc::new(Mutex::new(state)),
             callback: Arc::new(Mutex::new(None)),
             listener_reg: Mutex::new(None),
-            share_control: Mutex::new(()),
+            share_control: Mutex::new(0),
             share_capture: Mutex::new(None),
             share_pcm_callback: Mutex::new(None),
         }
@@ -842,17 +842,12 @@ impl AudioOsBackend for MacAudioBackend {
     }
 
     fn start_share_audio(&self, mac_app_pid: Option<u32>) -> Result<(), LlError> {
-        let _control = self.share_control.lock().unwrap_or_else(|e| e.into_inner());
-        let (version, generation) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.os_version,
-                guard
-                    .share_generation
-                    .checked_add(1)
-                    .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
-            )
-        };
+        let mut control = self.share_control.lock().unwrap_or_else(|e| e.into_inner());
+        *control = control
+            .checked_add(1)
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let generation = *control; // Reserved even when startup fails; late callbacks cannot match a retry.
+        let version = self.os_version();
         if !is_sck_audio_supported(version) {
             return Err(LlError::new(ErrorCode::AudioMacVerLimit));
         }
