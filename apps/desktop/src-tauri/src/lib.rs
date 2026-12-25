@@ -10,13 +10,14 @@
 pub mod commands;
 pub mod protocols;
 pub mod remote_pill;
+pub mod remote_safety;
 pub mod settings;
 pub mod wiring;
 
 use std::sync::Arc;
 
 use ll_proto::WindowBoundsSetting;
-use tauri::{LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
+use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
 
 use crate::protocols::{build_http_response, resolve_ll_img_request};
 use crate::settings::{
@@ -93,20 +94,23 @@ fn persist_current_window_bounds(window: &tauri::WebviewWindow, runtime: &AppRun
         monitor_name,
     };
 
-    let updated = {
+    {
         let Ok(mut guard) = runtime.settings.write() else {
             return;
         };
-        guard.window_bounds = Some(bounds);
-        guard.clone()
+        let mut next = guard.clone();
+        next.window_bounds = Some(bounds);
+        if save_settings_atomic(&runtime.settings_path, &next).is_ok() { *guard = next; }
     };
-    let _ = save_settings_atomic(&runtime.settings_path, &updated);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    let mut builder = builder.plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -145,6 +149,24 @@ pub fn run() {
             ));
             runtime.set_app_handle(app.handle().clone());
             runtime.start_inbound_media_pump();
+            runtime.bind_capture_events();
+            runtime.bind_share_audio();
+            runtime.bind_updater_progress();
+            #[cfg(any(target_os = "macos",target_os = "windows"))]
+            {
+                let weak = Arc::downgrade(&runtime);
+                let registered = remote_safety::register_emergency_shortcut(app.handle(), move || {
+                    if let Some(rt) = weak.upgrade() { rt.emergency_remote_stop(); }
+                });
+                if let Ok(mut session) = runtime.session.write() {
+                    session.guard.set_hotkey_registered(registered.is_ok());
+                }
+            }
+            runtime.start_remote_watchdog();
+            runtime.start_power_monitor();
+            let pill = remote_pill::ensure_mini_pill_window(app.handle(), &remote_pill::MiniPillSpec::default());
+            runtime.pill_ready.store(pill.is_ok(), std::sync::atomic::Ordering::Release);
+
             runtime.start_stats_emitter();
 
             if let Some(window) = app.get_webview_window("main") {
@@ -185,6 +207,11 @@ pub fn run() {
             }
             match event {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    if let Some(wv) = app.get_webview_window("main") {
+                        if let Ok(actual) = wv.is_fullscreen() {
+                            let _ = app.emit("ll://window_fullscreen", actual);
+                        }
+                    }
                     if let (Some(wv), Some(runtime)) = (
                         app.get_webview_window("main"),
                         app.try_state::<Arc<AppRuntime>>(),
@@ -272,6 +299,7 @@ pub fn run() {
             commands::invite_create,
             commands::invite_revoke,
             commands::room_approval_config,
+            commands::room_entry_decide,
         ]);
 
     #[cfg(all(debug_assertions, feature = "pilot"))]

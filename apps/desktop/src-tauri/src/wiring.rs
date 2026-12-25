@@ -25,7 +25,7 @@ use ll_proto::{
 use ll_audio::AudioPipeline;
 use ll_capture::{CaptureManager, NativeCaptureBackend, RawFrameFormat};
 use ll_input::{
-    create_native_injector, execute_guard_action, GamepadSlotManager, GamepadWatchdog,
+    create_native_injector, GamepadSlotManager, GamepadWatchdog,
     MockInputInjector,
 };
 use ll_media::{
@@ -377,23 +377,34 @@ pub struct AppRuntime {
     pub raw_room_key: RwLock<Option<Zeroizing<String>>>,
     pub derived_room_id: RwLock<Option<String>>,
     pub audio: Arc<dyn AudioPipelinePort>,
+    pub native_audio: Option<Arc<AudioPipeline<ll_audio::NativeAudioBackend>>>,
     pub capture: Arc<dyn VideoCapturePort>,
     pub real_capture: Option<Arc<CaptureManager<NativeCaptureBackend>>>,
+    pub share_audio_pid: Mutex<Option<u32>>,
+
     pub media: Arc<dyn MediaEnginePort>,
     pub real_media: Option<Arc<MediaEngine>>,
     pub outbound_signal_rx: Option<SharedOutboundSignalRx>,
     pub inbound_media_rx: Option<SharedInboundMediaRx>,
     pub signaling_base_url: Option<String>,
     pub signaling: RwLock<Option<Arc<SignalingHandle>>>,
+    pub room_op: AsyncMutex<()>,
+    pub room_generation: tokio::sync::watch::Sender<u64>,
+    pub room_reset: tokio::sync::Notify,
     pub app_handle: RwLock<Option<AppHandle>>,
     pub mic_muted: Arc<AtomicBool>,
     pub peer_speaking_until_ms: Arc<Mutex<BTreeMap<PeerId, u64>>>,
-    #[cfg(target_os = "windows")]
-    pub win_mic: Mutex<Option<ll_audio::win_io::WinMicCapture>>,
-    #[cfg(target_os = "windows")]
-    pub win_speaker: Arc<Mutex<Option<ll_audio::win_io::WinSpeakerPlayback>>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub native_mic: Mutex<Option<ll_audio::NativeMicCapture>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub native_speaker: Arc<Mutex<Option<ll_audio::NativeSpeakerPlayback>>>,
     pub input: Arc<dyn InputInjectorPort>,
+    pub power_monitor: Mutex<Option<ll_input::SessionPowerMonitor>>,
+    pub pending_local_grant: Mutex<Option<crate::remote_safety::LocalGrantConsent>>,
+    pub pill_ready: AtomicBool,
+
     pub updater: Arc<dyn UpdaterPort>,
+    pub update_op: AsyncMutex<()>,
     pub ctrl_input_seq: AtomicU32,
     pub r2_updater: Option<Arc<R2Updater>>,
     pub wake_lock: Arc<WakeLockGuard>,
@@ -441,11 +452,10 @@ impl AppRuntime {
         );
         let updater_port: Arc<dyn UpdaterPort> = r2.clone();
 
-        let audio: Arc<dyn AudioPipelinePort> = if enable_os_hooks {
-            Arc::new(AudioPipeline::new_native())
-        } else {
-            Arc::new(MockAudioPipeline::default())
-        };
+        let native_audio = enable_os_hooks.then(|| Arc::new(AudioPipeline::new_native()));
+        let audio: Arc<dyn AudioPipelinePort> = native_audio.as_ref().map(|p| p.clone() as Arc<dyn AudioPipelinePort>)
+            .unwrap_or_else(|| Arc::new(MockAudioPipeline::default()));
+
         let (capture, real_capture): (
             Arc<dyn VideoCapturePort>,
             Option<Arc<CaptureManager<NativeCaptureBackend>>>,
@@ -511,6 +521,7 @@ impl AppRuntime {
             Some(r2),
             enable_os_hooks,
         );
+        rt.native_audio = native_audio;
         rt.real_capture = real_capture;
         rt.real_media = real_media;
         rt.outbound_signal_rx = outbound_signal_rx;
@@ -548,23 +559,32 @@ impl AppRuntime {
             raw_room_key: RwLock::new(None),
             derived_room_id: RwLock::new(None),
             audio,
+            native_audio: None,
             capture,
             real_capture: None,
+            share_audio_pid: Mutex::new(None),
             media,
             real_media: None,
             outbound_signal_rx: None,
             inbound_media_rx: None,
             signaling_base_url: None,
             signaling: RwLock::new(None),
+            room_op: AsyncMutex::new(()),
+            room_generation: tokio::sync::watch::channel(0).0,
+            room_reset: tokio::sync::Notify::new(),
             app_handle: RwLock::new(None),
             mic_muted: Arc::new(AtomicBool::new(true)),
             peer_speaking_until_ms: Arc::new(Mutex::new(BTreeMap::new())),
-            #[cfg(target_os = "windows")]
-            win_mic: Mutex::new(None),
-            #[cfg(target_os = "windows")]
-            win_speaker: Arc::new(Mutex::new(None)),
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            native_mic: Mutex::new(None),
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            native_speaker: Arc::new(Mutex::new(None)),
             input: Arc::new(MockInputInjector::new(Self::current_platform())),
+            power_monitor: Mutex::new(None),
+            pending_local_grant: Mutex::new(None),
+            pill_ready: AtomicBool::new(false),
             updater,
+            update_op: AsyncMutex::new(()),
             ctrl_input_seq: AtomicU32::new(1),
             r2_updater,
             wake_lock: Arc::new(WakeLockGuard::new(enable_os_hooks)),
@@ -674,7 +694,14 @@ impl AppRuntime {
     pub fn emit_custom_event<S: Serialize + Clone>(&self, event: &str, payload: S) {
         if let Ok(guard) = self.app_handle.read() {
             if let Some(app) = guard.as_ref() {
-                let _ = app.emit(event, payload);
+                if event == EVENT_MEDIA_STATS || event == EVENT_AUDIO_LEVELS {
+                    if let Ok(mut value) = serde_json::to_value(payload) {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.entry("roomSessionId".to_owned()).or_insert_with(|| json!(self.ui_snapshot().img_base_url));
+                        }
+                        let _ = app.emit(event, value);
+                    }
+                } else { let _ = app.emit(event, payload); }
             }
         }
     }
@@ -709,11 +736,269 @@ impl AppRuntime {
         }
     }
 
+    pub fn send_signaling_checked(&self, msg_type: &str, payload: serde_json::Value) -> Result<(), LlError> {
+        if self.send_signaling(msg_type, payload) { Ok(()) } else { Err(LlError::new(ErrorCode::SignalingTimeout)) }
+    }
+
+    pub fn invalidate_room_operation(&self) {
+        self.room_generation.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
     pub fn close_signaling(&self) {
         if let Ok(mut guard) = self.signaling.write() {
             if let Some(handle) = guard.take() {
                 handle.close();
             }
+        }
+    }
+
+    pub fn can_host_control(&self) -> bool {
+        let registered = self.session.read().map(|s| s.guard.host_hotkey_registered).unwrap_or(false);
+        let monitor = self.power_monitor.lock().map(|m| m.is_some()).unwrap_or(false);
+        let screen = self.real_capture.as_ref().is_some_and(|c| c.has_screen_capture_permission());
+        #[cfg(target_os = "macos")]
+        let accessibility = ll_input::mac_inject::is_accessibility_trusted();
+        #[cfg(target_os = "windows")]
+        let accessibility = true;
+        #[cfg(not(any(target_os = "windows",target_os = "macos")))]
+        let accessibility = false;
+        self.real_media.is_some() && registered && monitor && screen && accessibility
+            && self.pill_ready.load(Ordering::Acquire)
+    }
+
+    pub fn hide_control_pill(&self) {
+        if let Ok(handle) = self.app_handle.read() {
+            if let Some(app) = handle.as_ref() { crate::remote_pill::hide_mini_pill(app); }
+        }
+        if let Ok(mut session) = self.session.write() {
+            session.guard.update_pill_rect(None);
+            session.local_control.mini_pill_visible = false;
+        }
+    }
+
+    pub fn clear_local_grant(&self) {
+        if let Ok(mut pending) = self.pending_local_grant.lock() { *pending = None; }
+        self.hide_control_pill();
+    }
+
+    pub async fn prepare_control_grant(&self, controller: PeerId, scope: ll_proto::ControlScopeMask, display_id:&str, expected_epoch: u32) -> Result<(),LlError> {
+        if scope != ll_proto::SCOPE_KM { return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation)); }
+        if !self.can_host_control() { return Err(LlError::new(ErrorCode::CtrlHotkeyConflict)); }
+        let source = self.capture.list_sources().await?.into_iter().find(|source| source.id==display_id && source.kind==ShareSourceKind::Display)
+            .ok_or_else(|| LlError::new(ErrorCode::CtrlWindowOnlyDeny))?;
+        let handle = self.app_handle.read().map_err(|_| LlError::new(ErrorCode::Internal))?.clone()
+            .ok_or_else(|| LlError::new(ErrorCode::Internal))?;
+        let rect = crate::remote_pill::show_mini_pill_on_display(&handle, source.bounds)
+            .map_err(|e| LlError::with_detail(ErrorCode::CtrlHotkeyConflict,e.to_string()))?
+            .ok_or_else(|| LlError::new(ErrorCode::CtrlHotkeyConflict))?;
+        {
+            let mut session = self.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            session.guard.update_pill_rect(Some(rect));
+            session.local_control.mini_pill_visible = true;
+        }
+        *self.pending_local_grant.lock().map_err(|_| LlError::new(ErrorCode::Internal))? = Some(crate::remote_safety::LocalGrantConsent {
+            controller_peer_id:controller, granted_scope:scope, locked_display:source.bounds, expected_epoch,
+        });
+        Ok(())
+    }
+
+    pub fn emergency_remote_stop(&self) {
+        let snapshot = self.ui_snapshot();
+        let host = snapshot.coord.as_ref().is_some_and(|c| c.control.host_peer_id.is_some() && c.control.host_peer_id == snapshot.self_peer_id);
+        let guard_active = self.session.read().map(|s| s.guard.status != ll_room::GuardStatus::Idle).unwrap_or(false);
+        if !host && !guard_active { return; }
+        let epoch = snapshot.coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
+        if let Err(err) = crate::remote_safety::emergency_stop(&self.session, self.input.as_ref()) {
+            self.emit_custom_event("ll://signaling_error", err);
+        }
+        self.notify_remote_revoked(epoch,"emergency_hotkey");
+    }
+
+    fn notify_remote_revoked(&self, epoch: u32, reason: &str) {
+        let _ = self.send_signaling_checked("ctrl_revoke", json!({
+            "controlEpoch": epoch, "reason":reason, "nextLevel":"L2"
+        }));
+        self.clear_local_grant();
+        self.emit_current_snapshot();
+    }
+
+    pub fn start_power_monitor(self: &Arc<Self>) {
+        if self.real_media.is_none() { return; }
+        let weak = Arc::downgrade(self);
+        let monitor = ll_input::SessionPowerMonitor::start(Arc::new(move |_| {
+            let Some(rt) = weak.upgrade() else { return; };
+            rt.emergency_remote_stop();
+            let snap = rt.ui_snapshot();
+            if let Some(coord) = snap.coord.filter(|c| c.share.status == ShareCoordStatus::Active && c.share.sharer_peer_id == snap.self_peer_id) {
+                if let Some(engine) = &rt.real_media {
+                    engine.set_share_owner(coord.share.share_epoch,None);
+                    engine.set_share_audio_active(false);
+                }
+                let generation = *rt.room_generation.borrow();
+                tauri::async_runtime::spawn(async move {
+                    let _op = rt.room_op.lock().await;
+                    if *rt.room_generation.borrow() != generation { return; }
+                    rt.stop_local_share().await;
+                    let _ = rt.send_signaling_checked("share_stop",json!({"shareEpoch":coord.share.share_epoch,"reason":"host_lock_sleep"}));
+                    rt.emit_current_snapshot();
+                });
+            }
+        }));
+        match monitor {
+            Ok(monitor) => { if let Ok(mut slot) = self.power_monitor.lock() { *slot = Some(monitor); } }
+            Err(err) => { if let Ok(mut session) = self.session.write() { session.guard.set_hotkey_registered(false); } self.emit_custom_event("ll://signaling_error", err); }
+        }
+    }
+
+    pub fn start_remote_watchdog(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            let mut last_ping = 0u64;
+            loop {
+                tick.tick().await;
+                let Some(rt) = weak.upgrade() else { break; };
+                let now = Self::now_ms();
+                let snapshot = rt.ui_snapshot();
+                let epoch = snapshot.coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
+                if now.saturating_sub(last_ping) >= 300 {
+                    last_ping = now;
+                    if let Some(c) = snapshot.coord.as_ref().filter(|c| snapshot.phase == RoomPhase::Active
+                        && c.control.status == ll_proto::ControlCoordStatus::Active
+                        && c.control.controller_peer_id.is_some() && c.control.controller_peer_id == snapshot.self_peer_id) {
+                        if let Some(host) = &c.control.host_peer_id {
+                            let packet = CtrlRealtimePacket {flags:0,control_epoch:epoch,
+                                seq:rt.ctrl_input_seq.fetch_add(1,Ordering::Relaxed),
+                                payload:ll_proto::CtrlRealtimePayload::Ping{sent_ts_ms:now as u32}};
+                            let _ = rt.media.send_ctrl_realtime(host,&packet).await;
+                        }
+                    }
+                }
+                match crate::remote_safety::watchdog_tick(&rt.session, rt.input.as_ref(), Self::now_ms()) {
+                    Ok(true) => rt.notify_remote_revoked(epoch, "heartbeat_timeout"),
+                    Ok(false) => {},
+                    Err(err) => { rt.emit_custom_event("ll://signaling_error", err); rt.emergency_remote_stop(); }
+                }
+            }
+        });
+    }
+
+    pub async fn stop_local_share(&self) {
+        self.clear_local_grant();
+        {
+            let result = self.session.write().map(|mut sess| {
+                sess.local_share.hide_local_mirror = false;
+                crate::remote_safety::revoke_locked(&mut sess,self.input.as_ref(),ll_room::RevokeReason::StopShare)
+            });
+            if let Ok(Err(err)) = result { self.emit_custom_event("ll://signaling_error",err); }
+        }
+
+        if let Some(engine) = &self.real_media { engine.set_share_audio_active(false); }
+        if let Ok(mut slot) = self.share_audio_pid.lock() { *slot = None; }
+        let _ = self.capture.stop_capture().await;
+        let _ = self.audio.stop_share_audio().await;
+        if let Some(engine) = &self.real_media { let _ = engine.stop_screen_video().await; }
+
+    }
+
+    pub fn bind_share_audio(self: &Arc<Self>) {
+        if let (Some(pipeline), Some(engine)) = (&self.native_audio, &self.real_media) {
+            let weak = Arc::downgrade(self);
+            let (tx, mut rx) = mpsc::channel::<(u64,Vec<i16>)>(8);
+            let callback_rt = weak.clone();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            pipeline.backend().set_share_pcm_callback(Some(Arc::new(move |pcm| {
+                if let Some(rt) = callback_rt.upgrade() {
+                    let _ = tx.try_send((*rt.room_generation.borrow(),pcm.to_vec()));
+                }
+            })));
+            let media = engine.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some((generation,pcm)) = rx.recv().await {
+                    let Some(rt) = weak.upgrade() else { break; };
+                    if *rt.room_generation.borrow() != generation { continue; }
+                    let snapshot = rt.ui_snapshot();
+                    if snapshot.phase != RoomPhase::Active { continue; }
+                    let gain = snapshot.local_voice.send_share_gain;
+                    let pcm: Vec<i16> = pcm.iter().map(|s| (f32::from(*s) * gain).clamp(-32768.0,32767.0) as i16).collect();
+                    let _ = media.push_share_audio_frame(&pcm).await;
+                }
+            });
+            let weak = Arc::downgrade(self);
+            pipeline.set_event_callback(Some(Arc::new(move |event| {
+                let Some(rt) = weak.upgrade() else { return; };
+                match event {
+                    ll_audio::AudioBackendEvent::ShareSourceLost { error, .. } => {
+                        if let Some(media) = &rt.real_media { media.set_share_audio_active(false); }
+                        rt.emit_custom_event("ll://signaling_error", error);
+                        // Stop screen share as well rather than keep reporting an invalid audio source.
+                        let snapshot=rt.ui_snapshot();
+                        if snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id) {
+                            let generation = *rt.room_generation.borrow();
+                            tauri::async_runtime::spawn(async move {
+                                let _op = rt.room_op.lock().await;
+                                if *rt.room_generation.borrow() == generation {
+                                    let epoch = rt.ui_snapshot().coord.map(|c| c.share.share_epoch).unwrap_or(0);
+                                    rt.stop_local_share().await;
+                                    let _ = rt.send_signaling_checked("share_stop",json!({"shareEpoch":epoch,"reason":"source_closed"}));
+                                }
+                            });
+                        }
+                    }
+                    ll_audio::AudioBackendEvent::DevicesChanged(devices) => { rt.emit_custom_event("ll://audio_devices", devices); }
+                    ll_audio::AudioBackendEvent::DeviceRecovered { is_output, new_device_id } => {
+                        tauri::async_runtime::spawn(async move {
+                            let _op = rt.room_op.lock().await;
+                            if rt.ui_snapshot().phase != RoomPhase::Active { return; }
+                            let result = if is_output { rt.restart_live_audio_output(new_device_id.as_deref()) }
+                                else if !rt.mic_muted.load(Ordering::Acquire) { rt.restart_live_audio_input(new_device_id.as_deref()) }
+                                else { Ok(()) };
+                            if let Err(err) = result { rt.emit_custom_event("ll://signaling_error", err); }
+                        });
+
+                    }
+                }
+            })));
+        }
+    }
+
+    pub fn bind_updater_progress(self: &Arc<Self>) {
+        if let Some(updater) = &self.r2_updater {
+            let weak = Arc::downgrade(self);
+            updater.set_progress_callback(Some(Arc::new(move |progress| {
+                let Some(rt) = weak.upgrade() else { return };
+                if let Ok(mut session) = rt.session.write() {
+                    if session.updater.status == ll_proto::UpdaterStatusKind::Downloading {
+                        session.updater.download_pct = Some(progress.percent);
+                        session.updater.size_bytes = Some(progress.total_bytes);
+                    }
+                }
+                rt.emit_current_snapshot();
+            })));
+        }
+    }
+
+    pub fn bind_capture_events(self: &Arc<Self>) {
+        if let Some(manager) = &self.real_capture {
+            let weak = Arc::downgrade(self);
+            manager.set_event_callback(Some(Arc::new(move |event| {
+                let Some(rt) = weak.upgrade() else { return };
+                let ll_capture::CaptureEvent::SourceClosed { source_id } = event;
+                let generation = *rt.room_generation.borrow();
+                tauri::async_runtime::spawn(async move {
+                    let _operation = rt.room_op.lock().await;
+                    if *rt.room_generation.borrow() != generation { return; }
+                    // Ignore late callbacks for a previously replaced source.
+                    if rt.real_capture.as_ref().and_then(|m| m.active_source()).is_some_and(|s| s.id != source_id) { return; }
+                    let snapshot = rt.ui_snapshot();
+                    if snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id) {
+                        let epoch = snapshot.coord.as_ref().map(|c| c.share.share_epoch).unwrap_or(0);
+                        rt.stop_local_share().await;
+                        rt.send_signaling("share_stop", json!({"shareEpoch":epoch,"reason":"source_closed"}));
+                        rt.emit_current_snapshot();
+                    }
+                });
+            })));
         }
     }
 
@@ -794,36 +1079,23 @@ impl AppRuntime {
                             }
                             continue;
                         }
-                        let action = rt.session.write().ok().and_then(|mut s| {
-                            s.guard.handle_reliable(&peer_id, &msg, Self::now_ms())
-                        });
-                        if let Some(act) = action {
-                            let _ = execute_guard_action(rt.input.as_ref(), &act);
+                        if rt.real_media.is_some() && !rt.can_host_control() { rt.emergency_remote_stop(); continue; }
+                        if let Err(err) = crate::remote_safety::handle_reliable_locked(
+                            &rt.session, rt.input.as_ref(), &peer_id, &msg, Self::now_ms()) {
+                            rt.emit_custom_event("ll://signaling_error",err);
+                            rt.emergency_remote_stop();
                         }
                     }
                     InboundMediaEvent::CtrlRealtime { peer_id, packet } => {
-                        let action = rt.session.write().ok().and_then(|mut s| {
-                            s.guard.handle_realtime(&peer_id, &packet, Self::now_ms())
-                        });
-                        if let Some(act) = action {
-                            match act {
-                                GuardAction::Pong {
-                                    control_epoch,
-                                    seq,
-                                    sent_ts_ms,
-                                } => {
-                                    let pong = CtrlRealtimePacket {
-                                        flags: 0,
-                                        control_epoch,
-                                        seq,
-                                        payload: ll_proto::CtrlRealtimePayload::Pong { sent_ts_ms },
-                                    };
-                                    let _ = rt.media.send_ctrl_realtime(&peer_id, &pong).await;
-                                }
-                                other => {
-                                    let _ = execute_guard_action(rt.input.as_ref(), &other);
-                                }
+                        if rt.real_media.is_some() && !rt.can_host_control() { rt.emergency_remote_stop(); continue; }
+                        match crate::remote_safety::handle_realtime_locked(&rt.session, rt.input.as_ref(), &peer_id, &packet, Self::now_ms()) {
+                            Ok(Some(GuardAction::Pong {control_epoch, seq, sent_ts_ms})) => {
+                                let pong = CtrlRealtimePacket {flags:0, control_epoch, seq,
+                                    payload:ll_proto::CtrlRealtimePayload::Pong{sent_ts_ms}};
+                                let _ = rt.media.send_ctrl_realtime(&peer_id,&pong).await;
                             }
+                            Ok(_) => {},
+                            Err(err) => { rt.emit_custom_event("ll://signaling_error",err); rt.emergency_remote_stop(); }
                         }
                     }
                     InboundMediaEvent::PeerConnectionStateChanged { peer_id, state } => {
@@ -836,263 +1108,118 @@ impl AppRuntime {
         });
     }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .map(|&s| {
-            let v = f64::from(s) / 32768.0;
-            v * v
-        })
-        .sum();
-    (sum_sq / samples.len() as f64).sqrt() as f32
+    if samples.is_empty() { return 0.0; }
+    (samples.iter().map(|&s| (f32::from(s) / 32768.0).powi(2)).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
-    /// Starts real OS microphone capture & speaker playback bound to `MediaEngine`'s Opus tracks.
-    pub fn start_live_audio_io(self: &Arc<Self>) {
-        #[cfg(target_os = "windows")]
+    /// Open speaker only on room entry; mic is opened lazily after explicit unmute.
+    pub fn start_live_audio_io(self: &Arc<Self>) -> Result<(), LlError> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            let Some(engine) = self.real_media.clone() else {
-                return;
-            };
-            let (pref_in, pref_out) = self
-                .settings
-                .read()
-                .map(|s| {
-                    (
-                        s.audio.preferred_input_id.clone(),
-                        s.audio.preferred_output_id.clone(),
-                    )
-                })
-                .unwrap_or((None, None));
-
-            // 1. Open speaker playback and bind remote Opus audio callback -> speaker + peerSpeaking.
-            self.restart_live_audio_output(pref_out.as_deref());
-            let rt_for_remote = Arc::clone(self);
-            let speaker_ref = Arc::clone(&self.win_speaker);
-            let peer_speaking_ref = Arc::clone(&self.peer_speaking_until_ms);
+            let Some(engine) = self.real_media.clone() else { return Ok(()); };
+            let output = self.settings.read().ok().and_then(|s| s.audio.preferred_output_id.clone());
+            self.restart_live_audio_output(output.as_deref())?;
+            let weak = Arc::downgrade(self);
+            let generation = *self.room_generation.borrow();
             engine.set_remote_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
-                let (gain, muted) = rt_for_remote
-                    .session
-                    .read()
-                    .ok()
-                    .map(|s| {
-                        let g = s
-                            .local_voice
-                            .peer_volumes
-                            .get(peer_id)
-                            .copied()
-                            .unwrap_or(1.0);
-                        let m = s
-                            .local_voice
-                            .peer_muted
-                            .get(peer_id)
-                            .copied()
-                            .unwrap_or(false);
-                        (g, m)
-                    })
-                    .unwrap_or((1.0, false));
-                if muted || gain <= 0.001 {
-                    return;
-                }
-                let scaled: Vec<i16> = if (gain - 1.0).abs() < 0.001 {
-                    samples.to_vec()
-                } else {
-                    samples
-                        .iter()
-                        .map(|&s| {
-                            let f = (f32::from(s) / 32768.0) * gain;
-                            (ll_audio::soft_clip(f) * 32767.0).round() as i16
-                        })
-                        .collect()
-                };
-                let rms = Self::compute_pcm_i16_rms(&scaled);
-                if rms >= 0.015 {
-                    if let Ok(mut map) = peer_speaking_ref.lock() {
+                let Some(rt) = weak.upgrade() else { return; };
+                if *rt.room_generation.borrow() != generation { return; }
+                let (gain, muted) = rt.session.read().ok().map(|s| (
+                    s.local_voice.peer_volumes.get(peer_id).copied().unwrap_or(1.0),
+                    s.local_voice.peer_muted.get(peer_id).copied().unwrap_or(false)
+                )).unwrap_or((1.0,false));
+                if muted || gain <= 0.001 { return; }
+                let scaled: Vec<i16> = samples.iter().map(|&s| {
+                    (ll_audio::soft_clip((f32::from(s)/32768.0)*gain)*32767.0).round() as i16
+                }).collect();
+                if Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
+                    if let Ok(mut map) = rt.peer_speaking_until_ms.lock() {
                         map.insert(peer_id.clone(), Self::now_ms().saturating_add(300));
                     }
                 }
-                if let Ok(guard) = speaker_ref.lock() {
-                    if let Some(spk) = guard.as_ref() {
-                        spk.play_pcm(&scaled);
-                    }
-                }
+                if let Ok(guard) = rt.native_speaker.lock() {
+                    if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(peer_id, &scaled); }
+                };
+            })));
+            let weak = Arc::downgrade(self);
+            engine.set_remote_share_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
+                let Some(rt) = weak.upgrade() else { return; };
+                if *rt.room_generation.borrow() != generation { return; }
+                let gain = rt.session.read().map(|s| s.local_voice.recv_share_gain).unwrap_or(0.0);
+                if gain <= 0.001 { return; }
+                let scaled: Vec<i16> = samples.iter().map(|s| (f32::from(*s)*gain).clamp(-32768.0,32767.0) as i16).collect();
+                if let Ok(guard) = rt.native_speaker.lock() {
+                    if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(&format!("screen:{peer_id}"),&scaled); }
+                };
             })));
 
-            // 2. Open microphone capture and bridge 10ms PCM -> WebRTC Opus + 15 Hz ll://audio_levels.
-            self.restart_live_audio_input(pref_in.as_deref());
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = self;
-        }
+        Ok(())
     }
 
-    pub fn restart_live_audio_input(self: &Arc<Self>, device_id: Option<&str>) {
-        #[cfg(target_os = "windows")]
+    pub fn restart_live_audio_input(self: &Arc<Self>, device_id: Option<&str>) -> Result<(), LlError> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            let Some(engine) = self.real_media.clone() else {
-                return;
-            };
-            if let Ok(mut guard) = self.win_mic.lock() {
-                *guard = None;
-            }
+            let Some(engine) = self.real_media.clone() else { return Ok(()); };
             let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(8);
-            let engine_for_send = Arc::clone(&engine);
-            let muted_for_send = Arc::clone(&self.mic_muted);
+            let muted = self.mic_muted.clone();
+            let generation = *self.room_generation.borrow();
+            let weak = Arc::downgrade(self);
+            let weak_send = weak.clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(pcm) = mic_rx.recv().await {
-                    if muted_for_send.load(Ordering::Acquire) {
-                        let silence = [0i16; 480];
-                        let _ = engine_for_send.push_mic_audio_frame(&silence).await;
-                    } else {
-                        let _ = engine_for_send.push_mic_audio_frame(&pcm).await;
+                    let Some(rt) = weak_send.upgrade() else { break; };
+                    if *rt.room_generation.borrow() != generation { break; }
+                    if !muted.load(Ordering::Acquire) {
+                        let _ = engine.push_mic_audio_frame(&pcm).await;
                     }
                 }
             });
-
-            let muted_for_cb = Arc::clone(&self.mic_muted);
-            let rt_for_levels = Arc::clone(self);
-            let last_emit_ms = Arc::new(AtomicU64::new(0));
-            let window_peak_bits = Arc::new(AtomicU32::new(0));
-            let smoothed_rms_bits = Arc::new(AtomicU32::new(0));
-            let self_speaking_until_ms = Arc::new(AtomicU64::new(0));
-            match ll_audio::win_io::WinMicCapture::start(
-                device_id,
-                Arc::new(move |pcm| {
-                    let _ = mic_tx.try_send(pcm.to_vec());
-                    let is_muted = muted_for_cb.load(Ordering::Acquire);
-                    if !is_muted {
-                        let frame_rms = Self::compute_pcm_i16_rms(pcm);
-                        // Keep the peak RMS across all 10ms frames inside each 66ms UI tick.
-                        let mut cur = window_peak_bits.load(Ordering::Relaxed);
-                        while frame_rms > f32::from_bits(cur) {
-                            match window_peak_bits.compare_exchange_weak(
-                                cur,
-                                frame_rms.to_bits(),
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            ) {
-                                Ok(_) => break,
-                                Err(actual) => cur = actual,
-                            }
-                        }
-                    }
-
-                    let now = Self::now_ms();
-                    let prev = last_emit_ms.load(Ordering::Relaxed);
-                    if now.saturating_sub(prev) >= 66 {
-                        last_emit_ms.store(now, Ordering::Relaxed);
-                        let peak_rms = f32::from_bits(window_peak_bits.swap(0, Ordering::Relaxed));
-                        let (display_rms, self_speaking) = if is_muted {
-                            smoothed_rms_bits.store(0, Ordering::Relaxed);
-                            self_speaking_until_ms.store(0, Ordering::Relaxed);
-                            (0.0f32, false)
-                        } else {
-                            // Fast attack + smooth decay so UI green pickup ring never flickers off.
-                            let prev_smooth = f32::from_bits(smoothed_rms_bits.load(Ordering::Relaxed));
-                            let next_smooth = if peak_rms >= prev_smooth {
-                                peak_rms
-                            } else {
-                                (prev_smooth * 0.72).max(peak_rms)
-                            };
-                            let next_smooth = if next_smooth < 0.0005 { 0.0 } else { next_smooth };
-                            smoothed_rms_bits.store(next_smooth.to_bits(), Ordering::Relaxed);
-
-                            // Threshold tuned for real desktop mics (~-48 dBFS, well above ~0.0008 noise floor).
-                            const SELF_SPEAK_THRESHOLD: f32 = 0.004;
-                            const SELF_SPEAK_HOLD_MS: u64 = 320;
-                            if peak_rms >= SELF_SPEAK_THRESHOLD {
-                                self_speaking_until_ms.store(
-                                    now.saturating_add(SELF_SPEAK_HOLD_MS),
-                                    Ordering::Relaxed,
-                                );
-                            }
-                            let speaking = now <= self_speaking_until_ms.load(Ordering::Relaxed);
-                            (next_smooth, speaking)
-                        };
-                        let peer_speaking: BTreeMap<String, bool> = rt_for_levels
-                            .peer_speaking_until_ms
-                            .lock()
-                            .ok()
-                            .map(|map| {
-                                map.iter()
-                                    .map(|(k, &until)| (k.clone(), until >= now))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        rt_for_levels.emit_custom_event(
-                            EVENT_AUDIO_LEVELS,
-                            json!({
-                                "selfRms": display_rms,
-                                "selfSpeaking": self_speaking,
-                                "peerSpeaking": peer_speaking,
-                            }),
-                        );
-                    }
-                }),
-            ) {
-                Ok(cap) => {
-                    eprintln!("[LightLive] Windows mic capture started (device={device_id:?})");
-                    if let Ok(mut guard) = self.win_mic.lock() {
-                        *guard = Some(cap);
-                    }
+            let last_emit_ms = AtomicU64::new(0);
+            let cap = ll_audio::NativeMicCapture::start(device_id, Arc::new(move |pcm| {
+                let Some(rt) = weak.upgrade() else { return; };
+                if *rt.room_generation.borrow() != generation || rt.mic_muted.load(Ordering::Acquire) { return; }
+                let _ = mic_tx.try_send(pcm.to_vec());
+                let now = Self::now_ms();
+                if now.saturating_sub(last_emit_ms.load(Ordering::Relaxed)) >= 66 {
+                    last_emit_ms.store(now, Ordering::Relaxed);
+                    let rms = Self::compute_pcm_i16_rms(pcm);
+                    let peers: BTreeMap<String, bool> = rt.peer_speaking_until_ms.lock().ok()
+                        .map(|m| m.iter().map(|(k,until)| (k.clone(), *until >= now)).collect()).unwrap_or_default();
+                    rt.emit_custom_event(EVENT_AUDIO_LEVELS, json!({"selfRms":rms,"selfSpeaking":rms>=0.004,"peerSpeaking":peers}));
                 }
-                Err(err) => {
-                    eprintln!("[LightLive] Windows mic capture failed: {err}");
-                }
-            }
+            })).map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("mic start: {e}")))?;
+            let mut slot = self.native_mic.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            *slot = Some(cap);
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (self, device_id);
-        }
+        Ok(())
     }
 
-    pub fn restart_live_audio_output(&self, device_id: Option<&str>) {
-        #[cfg(target_os = "windows")]
+    pub fn restart_live_audio_output(&self, device_id: Option<&str>) -> Result<(), LlError> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            if let Ok(mut guard) = self.win_speaker.lock() {
-                *guard = None;
-            }
-            match ll_audio::win_io::WinSpeakerPlayback::start(device_id) {
-                Ok(spk) => {
-                    eprintln!("[LightLive] Windows speaker playback started (device={device_id:?})");
-                    if let Ok(mut guard) = self.win_speaker.lock() {
-                        *guard = Some(spk);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("[LightLive] Windows speaker playback failed: {err}");
-                }
-            }
+            if self.real_media.is_none() { return Ok(()); }
+            let playback = ll_audio::NativeSpeakerPlayback::start(device_id)
+                .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("speaker start: {e}")))?;
+            *self.native_speaker.lock().map_err(|_| LlError::new(ErrorCode::Internal))? = Some(playback);
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = device_id;
-        }
+        Ok(())
+    }
+
+    pub fn stop_live_mic(&self) {
+        self.mic_muted.store(true, Ordering::Release);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Ok(mut slot) = self.native_mic.lock() { *slot = None; }
     }
 
     pub fn stop_live_audio_io(&self) {
-        if let Some(engine) = &self.real_media {
-            engine.set_remote_audio_callback(None);
-        }
-        self.mic_muted.store(true, Ordering::Release);
-        if let Ok(mut map) = self.peer_speaking_until_ms.lock() {
-            map.clear();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Ok(mut guard) = self.win_mic.lock() {
-                *guard = None;
-            }
-            if let Ok(mut guard) = self.win_speaker.lock() {
-                *guard = None;
-            }
-        }
+        self.stop_live_mic();
+        if let Some(engine) = &self.real_media { engine.set_remote_audio_callback(None); engine.set_remote_share_audio_callback(None); }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Ok(mut slot) = self.native_speaker.lock() { *slot = None; }
+        if let Ok(mut peers) = self.peer_speaking_until_ms.lock() { peers.clear(); }
     }
 
     /// Emits `ll://media_stats` at 1 Hz while in an active room.
@@ -1114,10 +1241,14 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 if !in_room {
                     continue;
                 }
+                let identity = rt.ui_snapshot().img_base_url;
+                let generation = *rt.room_generation.borrow();
                 if let Some(stats) = rt.media.collect_stats().await {
+                    if *rt.room_generation.borrow()!=generation || rt.ui_snapshot().img_base_url != identity { continue; }
                     rt.emit_custom_event(
                         EVENT_MEDIA_STATS,
                         json!({
+                            "roomSessionId": identity,
                             "connectionType": stats.connection_type,
                             "rttMs": stats.rtt_ms,
                             "lossPct": stats.loss_pct,
@@ -1237,16 +1368,24 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     /// Full cleanup on room leave or window close: revokes remote control, stops capture & audio,
     /// disconnects media & signaling, wipes chat & keys, rotates nonce, and releases wake lock.
     pub async fn shutdown_all(&self) {
+        self.invalidate_room_operation();
+        let _operation = self.room_op.lock().await;
+        self.shutdown_room_locked().await;
+    }
+
+    pub async fn shutdown_room_locked(&self) {
         self.stop_live_audio_io();
         self.close_signaling();
-        let _ = self.capture.stop_capture().await;
-        let _ = self.audio.stop_share_audio().await;
+        self.stop_local_share().await;
         let _ = self.audio.set_muted(true).await;
         let _ = self.audio.reset_room_gains().await;
         self.media.shutdown_all().await;
 
-        if let Ok(mut sess) = self.session.write() {
-            let _ = sess.leave_room();
+        {
+            if let Ok(mut sess) = self.session.write() {
+                let releases = sess.leave_room();
+                let _ = crate::remote_safety::release_locked(self.input.as_ref(),&releases);
+            }
         }
         if let Ok(mut key) = self.raw_room_key.write() {
             *key = None;

@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use ll_crypto::{derive_room_keys, generate_random_room_key, validate_room_key};
-use ll_media::{connect_and_drive_signaling, SignalingConnectParams, SignalingEvent};
+use ll_media::{connect_and_drive_signaling, connect_and_drive_signaling_with_resume, SignalingConnectParams, SignalingEvent};
 use ll_proto::ports::{AudioDeviceList, CaptureSourceInfo};
 use ll_proto::{
     AppUiSnapshot, ControlCoordState, ControlCoordStatus, ControlScopeMask, ControlViewMode,
@@ -94,11 +94,17 @@ pub async fn perm_check_all_impl(runtime: &AppRuntime) -> PermissionsStatus {
         .await
         .map(|d| d.perm_state)
         .unwrap_or(MicPermState::Unknown);
-    PermissionsStatus {
-        mic,
-        screen: MicPermState::Unknown,
-        accessibility: MicPermState::Unknown,
-    }
+    let screen = runtime.real_capture.as_ref().map(|capture| {
+        if capture.has_screen_capture_permission() { MicPermState::Granted } else { MicPermState::Denied }
+    }).unwrap_or(MicPermState::Unknown);
+    #[cfg(target_os = "macos")]
+    let accessibility = if runtime.real_media.is_some() {
+        if ll_input::mac_inject::is_accessibility_trusted() { MicPermState::Granted } else { MicPermState::Denied }
+    } else { MicPermState::Unknown };
+    #[cfg(not(target_os = "macos"))]
+    let accessibility = MicPermState::Unknown;
+    if let Ok(mut session) = runtime.session.write() { session.local_voice.mic_perm = mic; }
+    PermissionsStatus { mic, screen, accessibility }
 }
 
 pub async fn app_get_bootstrap_impl(runtime: &AppRuntime) -> BootstrapPayload {
@@ -135,10 +141,12 @@ pub fn settings_update_impl(
             .settings
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        apply_partial_settings(&mut guard, patch);
-        guard.clone()
+        let mut next = guard.clone();
+        apply_partial_settings(&mut next, patch);
+        save_settings_atomic(&runtime.settings_path, &next)?;
+        *guard = next.clone();
+        next
     };
-    save_settings_atomic(&runtime.settings_path, &updated)?;
     if let Some(r2) = &runtime.r2_updater {
         r2.update_policy(
             updated.updater.skipped_version.clone(),
@@ -175,14 +183,16 @@ pub async fn settings_update(
 }
 
 #[tauri::command]
-pub async fn window_set_fullscreen(app: AppHandle, enabled: bool) -> Result<(), LlError> {
+pub async fn window_set_fullscreen(app: AppHandle, enabled: bool) -> Result<bool, LlError> {
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| LlError::with_detail(ErrorCode::Internal, "main window not found"))?;
     win.set_fullscreen(enabled).map_err(|e| {
         LlError::with_detail(ErrorCode::Internal, format!("set_fullscreen failed: {e}"))
     })?;
-    Ok(())
+    let actual = win.is_fullscreen().map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("fullscreen query failed: {e}")))?;
+    let _ = app.emit("ll://window_fullscreen", actual);
+    Ok(actual)
 }
 
 // ============================================================================
@@ -289,6 +299,40 @@ pub async fn room_join_live_impl(
     raw_key: String,
     nickname: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
+    room_join_with_invite(runtime, raw_key, nickname, None).await
+}
+
+async fn room_join_with_invite(runtime: &Arc<AppRuntime>, raw_key: String, nickname: Option<String>, invite_code: Option<String>) -> Result<AppUiSnapshot, LlError> {
+    if invite_code.is_some() && raw_key.trim().is_empty() { return Err(LlError::new(ErrorCode::KeyTooShort)); }
+    let _operation = runtime.room_op.try_lock()
+        .map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    if runtime.ui_snapshot().phase != RoomPhase::Lobby {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    let mut expected = 0;
+    runtime.room_generation.send_modify(|g| { *g = g.wrapping_add(1); expected = *g; });
+    let mut generation = runtime.room_generation.subscribe();
+    if *generation.borrow() != expected { return Err(LlError::new(ErrorCode::InvalidState)); }
+    let result = tokio::select! {
+        biased;
+        _ = generation.changed() => Err(LlError::with_detail(ErrorCode::InvalidState, "join cancelled")),
+        result = join_room_locked(runtime, raw_key, nickname, invite_code, expected) => result,
+    };
+    if result.is_err() {
+        runtime.invalidate_room_operation();
+        runtime.shutdown_room_locked().await;
+        runtime.emit_current_snapshot();
+    }
+    result
+}
+
+async fn join_room_locked(
+    runtime: &Arc<AppRuntime>,
+    raw_key: String,
+    nickname: Option<String>,
+    invite_code: Option<String>,
+    expected_generation: u64,
+) -> Result<AppUiSnapshot, LlError> {
     let (Some(base_url), Some(real_media), Some(outbound_sig_rx)) = (
         runtime.effective_signaling_base_url(),
         runtime.real_media.clone(),
@@ -304,14 +348,6 @@ pub async fn room_join_live_impl(
     };
     let validated = validate_room_key(&effective_key)?;
     let key_for_kdf = (*validated).clone();
-
-    let derived = tokio::task::spawn_blocking(move || derive_room_keys(&key_for_kdf))
-        .await
-        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("kdf join: {e}")))??;
-
-    // Tear down any prior signaling session cleanly before starting a new one.
-    runtime.close_signaling();
-    real_media.shutdown_all().await;
 
     let nonce = runtime.rotate_nonce();
     let img_base_url = platform_img_base_url(&nonce);
@@ -338,6 +374,13 @@ pub async fn room_join_live_impl(
     }
     runtime.emit_current_snapshot();
 
+    let derived = tokio::task::spawn_blocking(move || derive_room_keys(&key_for_kdf))
+        .await
+        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("kdf join: {e}")))??;
+    // Tear down any prior signaling session cleanly before starting a new one.
+    runtime.close_signaling();
+    real_media.shutdown_all().await;
+
     let (sig_event_tx, mut sig_event_rx) = mpsc::unbounded_channel();
     let params = SignalingConnectParams {
         base_url,
@@ -347,15 +390,23 @@ pub async fn room_join_live_impl(
         platform: AppRuntime::current_platform(),
         capabilities: PeerCapabilities {
             can_share_audio: true,
-            can_be_controlled_km: true,
-            can_be_controlled_gamepad: cfg!(target_os = "windows"),
+            can_be_controlled_km: false,
+            can_be_controlled_gamepad: false,
             can_decode_hevc: true,
             app_version: runtime.app_version.clone(),
         },
-        invite_code: None,
+        invite_code,
     };
 
-    let handle = match connect_and_drive_signaling(params, real_media, outbound_sig_rx, sig_event_tx).await {
+    let connect = connect_and_drive_signaling(params.clone(), real_media.clone(), outbound_sig_rx.clone(), sig_event_tx);
+    tokio::pin!(connect);
+    let joined = loop {
+        tokio::select! {
+            result = &mut connect => break result,
+            Some(event) = sig_event_rx.recv() => emit_join_event(runtime, event),
+        }
+    };
+    let handle = match joined {
         Ok(h) => Arc::new(h),
         Err(err) => {
             if let Ok(mut sess) = runtime.session.write() {
@@ -398,70 +449,105 @@ pub async fn room_join_live_impl(
         sess.ui_snapshot()
     };
 
-    // Spawn signaling event listener that keeps RoomSession & frontend synced with the DO.
+    // A single generation-bound driver coordinates both automatic and manual reconnect.
     let rt_bg = Arc::clone(runtime);
+    let mut generation = runtime.room_generation.subscribe();
+    if *generation.borrow() != expected_generation { return Err(LlError::new(ErrorCode::InvalidState)); }
+    let mut live_handle = handle.clone();
     tauri::async_runtime::spawn(async move {
-        while let Some(ev) = sig_event_rx.recv().await {
-            match ev {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = generation.changed() => break,
+                _ = rt_bg.room_reset.notified() => SignalingEvent::Disconnected { reason: "manual reset".into() },
+                ev = sig_event_rx.recv() => ev.unwrap_or(SignalingEvent::Disconnected { reason: "driver ended".into() }),
+            };
+            match event {
                 SignalingEvent::StateSync { snapshot, reason } => {
                     let snapshot = *snapshot;
+                    let previous = rt_bg.ui_snapshot();
+                    if previous.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active
+                        && c.share.sharer_peer_id == previous.self_peer_id)
+                        && (snapshot.share.status != ShareCoordStatus::Active || snapshot.share.sharer_peer_id != previous.self_peer_id) {
+                        rt_bg.stop_local_share().await;
+                    }
                     if let Ok(mut sess) = rt_bg.session.write() {
-                        if sess.phase == RoomPhase::Reconnecting {
-                            sess.on_network_reconnected(snapshot);
-                        } else {
-                            sess.apply_coord_snapshot(snapshot);
-                        }
+                        sess.apply_coord_snapshot(snapshot);
                     }
                     rt_bg.refresh_wake_lock();
                     rt_bg.record_event("info", &format!("room.sync.{reason}"), None);
                     rt_bg.emit_current_snapshot();
                 }
-                SignalingEvent::ServerError(err) => {
-                    rt_bg.record_event("warn", "signaling.server_error", Some(err.code));
-                    rt_bg.emit_custom_event("ll://signaling_error", err);
-                }
-                SignalingEvent::InviteState(payload) => {
-                    rt_bg.emit_custom_event("ll://invite_state", payload);
-                }
-                SignalingEvent::EntryWaiting(payload) => {
-                    rt_bg.emit_custom_event("ll://entry_waiting", payload);
-                }
-                SignalingEvent::EntryRequest(payload) => {
-                    rt_bg.emit_custom_event("ll://entry_request", payload);
-                }
-                SignalingEvent::EntryRejected(payload) => {
-                    rt_bg.emit_custom_event("ll://entry_rejected", payload);
-                }
-                SignalingEvent::EntryResolved(payload) => {
-                    rt_bg.emit_custom_event("ll://entry_resolved", payload);
-                }
-                SignalingEvent::Disconnected { reason } => {
-                    let should_emit = rt_bg
-                        .session
-                        .write()
-                        .map(|mut sess| {
-                            if sess.phase == RoomPhase::Active {
-                                sess.on_network_reconnecting();
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .unwrap_or(false);
-                    rt_bg.record_event("warn", &format!("signaling.disconnected:{reason}"), None);
-                    if should_emit {
-                        rt_bg.refresh_wake_lock();
-                        rt_bg.emit_current_snapshot();
+                SignalingEvent::Disconnected { .. } => {
+                    rt_bg.record_event("warn", "signaling.disconnected", None);
+                    {
+                        if let Ok(mut sess) = rt_bg.session.write() {
+                            let releases = sess.on_network_reconnecting();
+                            let _ = crate::remote_safety::release_locked(rt_bg.input.as_ref(), &releases);
+                        }
                     }
-                    break;
+                    rt_bg.mic_muted.store(true, Ordering::Release);
+                    rt_bg.emit_current_snapshot();
+                    let _operation = tokio::select! {
+                        biased;
+                        _ = generation.changed() => break,
+                        guard = rt_bg.room_op.lock() => guard,
+                    };
+                    rt_bg.close_signaling();
+                    rt_bg.stop_live_audio_io();
+                    rt_bg.stop_local_share().await;
+                    let _ = rt_bg.audio.set_muted(true).await;
+                    rt_bg.mic_muted.store(true, Ordering::Release);
+                    let _ = rt_bg.session.write().map(|mut sess| sess.set_muted(true));
+                    rt_bg.media.shutdown_all().await;
+                    rt_bg.refresh_wake_lock();
+                    rt_bg.emit_current_snapshot();
+                    for attempt in 0u32.. {
+                        let delay = std::time::Duration::from_secs((1u64 << attempt.min(4)).min(15));
+                        tokio::select! {
+                            biased;
+                            _ = generation.changed() => return,
+                            _ = tokio::time::sleep(delay) => {},
+                        }
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        let result = tokio::select! {
+                            biased;
+                            _ = generation.changed() => return,
+                            result = connect_and_drive_signaling_with_resume(
+                                SignalingConnectParams { invite_code: None, ..params.clone() },
+                                real_media.clone(), outbound_sig_rx.clone(), tx,
+                                Some((&live_handle.self_peer_id, &live_handle.resume_token))
+                            ) => result,
+                        };
+                        match result {
+                            Ok(new_handle) => {
+                                if *generation.borrow() != expected_generation { new_handle.close(); return; }
+                                live_handle = Arc::new(new_handle);
+                                if let Ok(mut sess) = rt_bg.session.write() {
+                                    sess.self_peer_id = Some(live_handle.self_peer_id.clone());
+                                    sess.on_network_reconnected(live_handle.initial_snapshot.clone());
+                                }
+                                if let Ok(mut slot) = rt_bg.signaling.write() {
+                                    *slot = Some(live_handle.clone());
+                                }
+                                if let Err(err) = rt_bg.start_live_audio_io() { rt_bg.emit_custom_event("ll://signaling_error", err); }
+                                rt_bg.refresh_wake_lock();
+                                rt_bg.emit_current_snapshot();
+                                sig_event_rx = rx;
+                                break;
+                            }
+                            Err(err) => rt_bg.emit_custom_event("ll://signaling_error", err),
+                        }
+                    }
                 }
+                other => emit_join_event(&rt_bg, other),
             }
         }
     });
 
     let _ = runtime.audio.set_muted(true).await;
     runtime.mic_muted.store(true, Ordering::Release);
-    runtime.start_live_audio_io();
+    runtime.start_live_audio_io()?;
     runtime.refresh_wake_lock();
     eprintln!(
         "[LightLive] Joined room live as {} (peers={})",
@@ -472,15 +558,28 @@ pub async fn room_join_live_impl(
     Ok(snapshot)
 }
 
+fn emit_join_event(runtime: &AppRuntime, event: SignalingEvent) {
+    match event {
+        SignalingEvent::ServerError(err) => runtime.emit_custom_event("ll://signaling_error", err),
+        SignalingEvent::InviteState(payload) => runtime.emit_custom_event("ll://invite_state", payload),
+        SignalingEvent::EntryWaiting(payload) => runtime.emit_custom_event("ll://entry_waiting", payload),
+        SignalingEvent::EntryRequest(payload) => runtime.emit_custom_event("ll://entry_request", payload),
+        SignalingEvent::EntryRejected(payload) => runtime.emit_custom_event("ll://entry_rejected", payload),
+        SignalingEvent::EntryResolved(payload) => runtime.emit_custom_event("ll://entry_resolved", payload),
+        _ => {}
+    }
+}
+
 #[tauri::command]
 pub async fn room_join(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     raw_key: String,
     nickname: Option<String>,
+    invite_code: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = room_join_live_impl(&runtime, raw_key, nickname).await?;
-    emit_snapshot(&app, &snap);
+    let snap = room_join_with_invite(&runtime, raw_key, nickname, invite_code).await?;
+    emit_snapshot(&app, &runtime.ui_snapshot());
     Ok(snap)
 }
 
@@ -530,31 +629,21 @@ pub async fn room_leave(
     Ok(res)
 }
 
+#[cfg(test)]
 pub async fn room_reset_reconnect_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
-    let raw_key = runtime
-        .raw_room_key
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|z| (**z).clone()))
-        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-
-    let _ = runtime.capture.stop_capture().await;
-    let _ = runtime.audio.stop_share_audio().await;
-    let _ = runtime.audio.set_muted(true).await;
-    runtime.media.shutdown_all().await;
-
-    {
-        let mut sess = runtime
-            .session
-            .write()
-            .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        sess.on_network_reconnecting();
-        let _ = sess.set_muted(true);
-    }
-
-    let snap = room_join_impl(runtime, raw_key, None).await?;
-    runtime.record_event("info", "room.reset_reconnect", None);
-    Ok(snap)
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    let releases = runtime.session.write().map(|mut sess| sess.on_network_reconnecting())
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    let _ = ll_input::execute_releases(runtime.input.as_ref(), &releases);
+    runtime.stop_local_share().await;
+    runtime.audio.set_muted(true).await?;
+    runtime.mic_muted.store(true, Ordering::Release);
+    let mut sess = runtime.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
+    let mut coord = sess.coord.clone().ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    coord.share = ShareCoordState::default();
+    coord.control = ControlCoordState::default();
+    sess.on_network_reconnected(coord);
+    Ok(sess.ui_snapshot())
 }
 
 #[tauri::command]
@@ -562,30 +651,15 @@ pub async fn room_reset_reconnect(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let raw_key = runtime
-        .raw_room_key
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|z| (**z).clone()))
-        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-
-    runtime.close_signaling();
-    let _ = runtime.capture.stop_capture().await;
-    let _ = runtime.audio.stop_share_audio().await;
-    let _ = runtime.audio.set_muted(true).await;
-    runtime.media.shutdown_all().await;
-
-    {
-        let mut sess = runtime
-            .session
-            .write()
-            .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        sess.on_network_reconnecting();
-        let _ = sess.set_muted(true);
+    if runtime.ui_snapshot().phase != RoomPhase::Active {
+        return Err(LlError::new(ErrorCode::InvalidState));
     }
-
-    let snap = room_join_live_impl(&runtime, raw_key, None).await?;
+    if !runtime.has_live_signaling() {
+        return Err(LlError::new(ErrorCode::SignalingTimeout));
+    }
+    runtime.room_reset.notify_one();
     runtime.record_event("info", "room.reset_reconnect", None);
+    let snap = runtime.ui_snapshot();
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -629,6 +703,10 @@ pub async fn audio_set_muted_impl(
     runtime: &AppRuntime,
     muted: bool,
 ) -> Result<AppUiSnapshot, LlError> {
+    if !muted && runtime.ui_snapshot().phase != RoomPhase::Active {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    runtime.audio.set_muted(muted).await?;
     {
         let mut sess = runtime
             .session
@@ -636,7 +714,6 @@ pub async fn audio_set_muted_impl(
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
         sess.set_muted(muted)?;
     }
-    runtime.audio.set_muted(muted).await?;
     runtime.mic_muted.store(muted, Ordering::Release);
     eprintln!("[LightLive] Mic muted={muted}");
     if muted {
@@ -649,7 +726,15 @@ pub async fn audio_set_muted_impl(
             }),
         );
     }
-    runtime.send_signaling("voice_state", json!({ "muted": muted }));
+    if runtime.real_media.is_some() && runtime.ui_snapshot().phase == RoomPhase::Active {
+        if let Err(err) = runtime.send_signaling_checked("voice_state", json!({"muted": muted})) {
+            runtime.stop_live_mic();
+            let _ = runtime.audio.set_muted(true).await;
+            if let Ok(mut sess) = runtime.session.write() { let _ = sess.set_muted(true); }
+            runtime.emit_current_snapshot();
+            return Err(err);
+        }
+    }
     runtime.refresh_wake_lock();
     Ok(runtime.ui_snapshot())
 }
@@ -660,7 +745,34 @@ pub async fn audio_set_muted(
     runtime: State<'_, Arc<AppRuntime>>,
     muted: bool,
 ) -> Result<AppUiSnapshot, LlError> {
-    let snap = audio_set_muted_impl(&runtime, muted).await?;
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    if runtime.real_media.is_some() && !muted {
+        if runtime.ui_snapshot().phase != RoomPhase::Active {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        if let Err(err) = runtime.audio.set_muted(false).await {
+            runtime.stop_live_mic();
+            let _ = perm_check_all_impl(&runtime).await;
+            runtime.emit_current_snapshot();
+            return Err(err);
+        }
+        let device = runtime.settings.read().ok().and_then(|s| s.audio.preferred_input_id.clone());
+        if let Err(err) = runtime.restart_live_audio_input(device.as_deref()) {
+            let _ = runtime.audio.set_muted(true).await;
+            runtime.stop_live_mic();
+            let _ = perm_check_all_impl(&runtime).await;
+            runtime.emit_current_snapshot();
+            return Err(err);
+        }
+        if let Ok(mut session) = runtime.session.write() {
+            session.local_voice.mic_perm = MicPermState::Granted;
+        }
+    }
+    if muted { runtime.stop_live_mic(); }
+    let snap = match audio_set_muted_impl(&runtime, muted).await {
+        Ok(snap) => snap,
+        Err(err) => { runtime.stop_live_mic(); let _ = runtime.audio.set_muted(true).await; return Err(err); }
+    };
     emit_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -681,13 +793,17 @@ pub async fn audio_set_devices(
 ) -> Result<(), LlError> {
     if let Some(id) = input_id {
         let opt = if id.is_empty() { None } else { Some(id) };
+        if !runtime.mic_muted.load(Ordering::Acquire) { runtime.restart_live_audio_input(opt.as_deref())?; }
         runtime.audio.set_input_device(opt.clone()).await?;
-        runtime.restart_live_audio_input(opt.as_deref());
+        let patch = PartialLocalSettings { audio: Some(PartialAudioSettings { preferred_input_id: Some(opt), ..Default::default() }), ..Default::default() };
+        settings_update_impl(&runtime, patch)?;
     }
     if let Some(id) = output_id {
         let opt = if id.is_empty() { None } else { Some(id) };
+        if runtime.ui_snapshot().phase == RoomPhase::Active { runtime.restart_live_audio_output(opt.as_deref())?; }
         runtime.audio.set_output_device(opt.clone()).await?;
-        runtime.restart_live_audio_output(opt.as_deref());
+        let patch = PartialLocalSettings { audio: Some(PartialAudioSettings { preferred_output_id: Some(opt), ..Default::default() }), ..Default::default() };
+        settings_update_impl(&runtime, patch)?;
         runtime.output_switched_count.fetch_add(1, Ordering::SeqCst);
     }
     if let Some(pid) = mac_app_pid {
@@ -830,9 +946,13 @@ pub async fn chat_send_image_impl(
 ) -> Result<String, LlError> {
     let payload = match (bytes, file_path) {
         (Some(b), _) => b,
-        (None, Some(path)) => tokio::fs::read(&path).await.map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("read image file: {e}"))
-        })?,
+        (None, Some(path)) => {
+            use tokio::io::AsyncReadExt;
+            let file = tokio::fs::File::open(&path).await.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("read image file: {e}")))?;
+            let mut payload = Vec::new();
+            file.take(10 * 1024 * 1024 + 1).read_to_end(&mut payload).await.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("read image file: {e}")))?;
+            payload
+        },
         (None, None) => return Err(LlError::new(ErrorCode::InvalidState)),
     };
 
@@ -896,7 +1016,8 @@ pub async fn chat_send_image(
     bytes: Option<Vec<u8>>,
     mime: String,
 ) -> Result<String, LlError> {
-    let msg_id = chat_send_image_impl(&runtime, file_path, bytes, mime).await?;
+    if file_path.is_some() && bytes.is_none() { return Err(LlError::new(ErrorCode::InvalidState)); }
+    let msg_id = chat_send_image_impl(&runtime, None, bytes, mime).await?;
     emit_snapshot(&app, &runtime.ui_snapshot());
     Ok(msg_id)
 }
@@ -1005,11 +1126,28 @@ pub async fn chat_save_image_impl(
 
 #[tauri::command]
 pub async fn chat_save_image(
+    app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     msg_id: String,
-    save_path: Option<String>,
-) -> Result<String, LlError> {
-    chat_save_image_impl(&runtime, msg_id, save_path).await
+) -> Result<Option<String>, LlError> {
+    use tauri_plugin_dialog::DialogExt;
+    let (bytes, extension) = {
+        let session = runtime.session.read().map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let image = session.chat.read_full_or_thumb(&msg_id)
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let extension = match image.mime.as_str() {
+            "image/jpeg" => "jpg", "image/webp" => "webp", "image/gif" => "gif", _ => "png"
+        };
+        (image.bytes, extension)
+    };
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog().file().set_file_name(format!("lightlive-image.{extension}"))
+            .add_filter("Image", &[extension]).blocking_save_file()
+    }).await.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("save dialog: {e}")))?;
+    let Some(selected) = selected else { return Ok(None); };
+    let path = selected.into_path().map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("save path: {e}")))?;
+    tokio::fs::write(&path, &bytes).await.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("write image: {e}")))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 // ============================================================================
@@ -1023,6 +1161,15 @@ pub async fn share_list_sources(
     runtime.capture.list_sources().await
 }
 
+async fn configure_share_pipeline(runtime: &AppRuntime, kind: ShareSourceKind, id: &str, preset: QualityPresetId, with_audio: bool, pid: Option<u32>) -> Result<(u32,u32), LlError> {
+    let source = runtime.capture.start_capture(kind, id, preset).await?;
+    let (w,h) = ll_capture::fit_dimensions_to_preset(source.bounds.width.max(2) as u32, source.bounds.height.max(2) as u32, preset);
+    if let Some(engine) = &runtime.real_media { engine.start_screen_video(w,h,preset).await?; engine.set_share_audio_active(with_audio); }
+    runtime.media.set_share_preset(preset).await?;
+    if with_audio { runtime.audio.start_share_audio(pid).await?; } else { runtime.audio.stop_share_audio().await?; }
+    Ok((w,h))
+}
+
 pub async fn share_start_impl(
     runtime: &AppRuntime,
     preset_id: QualityPresetId,
@@ -1031,29 +1178,23 @@ pub async fn share_start_impl(
     with_audio: bool,
     mac_app_pid: Option<u32>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let src = runtime
-        .capture
-        .start_capture(source_kind, &source_id, preset_id)
-        .await?;
-    let raw_w = src.bounds.width.max(2) as u32;
-    let raw_h = src.bounds.height.max(2) as u32;
-    let (width, height) = ll_capture::fit_dimensions_to_preset(raw_w, raw_h, preset_id);
-    if let Some(engine) = &runtime.real_media {
-        if let Err(err) = engine.start_screen_video(width, height, preset_id).await {
-            eprintln!("[LightLive] start_screen_video failed: {err}");
-        } else {
-            eprintln!("[LightLive] Screen share video started ({width}x{height} preset={preset_id:?})");
-        }
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    let snapshot = runtime.ui_snapshot();
+    if snapshot.phase != RoomPhase::Active || snapshot.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active)
+        || (runtime.real_media.is_some() && !runtime.has_live_signaling()) {
+        return Err(LlError::new(ErrorCode::InvalidState));
     }
-    runtime.media.set_share_preset(preset_id).await?;
-    if with_audio {
-        runtime.audio.start_share_audio(mac_app_pid).await?;
-    }
+    let started = configure_share_pipeline(runtime,source_kind,&source_id,preset_id,with_audio,mac_app_pid).await;
+    let (width, height) = match started {
+        Ok(value) => value,
+        Err(err) => { runtime.stop_local_share().await; return Err(err); }
+    };
+    if let Ok(mut slot) = runtime.share_audio_pid.lock() { *slot = mac_app_pid; }
     let hide_mirror = source_kind == ShareSourceKind::Display
         && runtime.capture.is_self_window_on_display(&source_id);
 
     if runtime.has_live_signaling() {
-        runtime.send_signaling(
+        if !runtime.send_signaling(
             "share_start",
             json!({
                 "presetId": preset_id,
@@ -1063,7 +1204,25 @@ pub async fn share_start_impl(
                 "displayHeight": height,
                 "hasAudio": with_audio,
             }),
-        );
+        ) { runtime.stop_local_share().await; return Err(LlError::new(ErrorCode::SignalingTimeout)); }
+    }
+
+    if runtime.real_media.is_some() {
+        let generation = *runtime.room_generation.borrow();
+        let authorized = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snapshot = runtime.ui_snapshot();
+                if snapshot.phase != RoomPhase::Active || *runtime.room_generation.borrow() != generation { return false; }
+                if snapshot.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active) {
+                    return snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap_or(false);
+        if !authorized {
+            runtime.stop_local_share().await;
+            return Err(LlError::new(ErrorCode::ShareStartTimeout));
+        }
     }
 
     let snap = {
@@ -1130,13 +1289,51 @@ pub async fn share_switch_source_impl(
     with_audio: bool,
     mac_app_pid: Option<u32>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() {
+        let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+        let snap = runtime.ui_snapshot();
+        let coord = snap.coord.as_ref().filter(|c| c.share.status == ShareCoordStatus::Active
+            && c.share.sharer_peer_id == snap.self_peer_id).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        if snap.phase != RoomPhase::Active || !runtime.has_live_signaling() { return Err(LlError::new(ErrorCode::InvalidState)); }
+        let old_source = runtime.real_capture.as_ref().and_then(|m| m.active_source()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let old_pid = *runtime.share_audio_pid.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let preset = coord.share.preset_id;
+        // Revoke any held inputs before moving to another source.
+        {
+            let mut session = runtime.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
+            crate::remote_safety::revoke_locked(&mut session,runtime.input.as_ref(),RevokeReason::SourceChanged)?;
+        }
+        let new_source = configure_share_pipeline(runtime, source_kind, &source_id, preset, with_audio, mac_app_pid).await;
+        let result = match new_source {
+            Ok((w,h)) => {
+                runtime.send_signaling_checked("share_source_change",json!({
+                    "sourceKind":source_kind,"sourceDisplayId":if source_kind==ShareSourceKind::Display { Some(source_id.clone()) } else {None},
+                    "displayWidth":w,"displayHeight":h,"hasAudio":with_audio
+                }))
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            // Restore prior source and media configuration; if rollback fails, terminate rather than misrepresent sharing.
+            if configure_share_pipeline(runtime, old_source.kind, &old_source.id, preset, coord.share.has_audio, old_pid).await.is_err() {
+                runtime.stop_local_share().await;
+                let _ = runtime.send_signaling_checked("share_stop", json!({"shareEpoch":coord.share.share_epoch,"reason":"user"}));
+            }
+            return Err(err);
+        }
+        if let Ok(mut slot) = runtime.share_audio_pid.lock() { *slot = mac_app_pid; }
+        if let Ok(mut sess) = runtime.session.write() { sess.local_share.hide_local_mirror =
+            source_kind==ShareSourceKind::Display && runtime.capture.is_self_window_on_display(&source_id);
+        }
+        return Ok(runtime.ui_snapshot());
+    }
     let preset = {
         let mut sess = runtime
             .session
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
         // Switching source MUST revoke any active remote control first.
-        let _ = sess.guard.revoke(RevokeReason::SourceChanged);
+        crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::SourceChanged)?;
         if let Some(mut coord) = sess.coord.clone() {
             if coord.control.status != ControlCoordStatus::None {
                 coord.control.status = ControlCoordStatus::None;
@@ -1226,11 +1423,8 @@ pub async fn share_switch_source(
 }
 
 pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
-    let _ = runtime.capture.stop_capture().await;
-    let _ = runtime.audio.stop_share_audio().await;
-    if let Some(engine) = &runtime.real_media {
-        let _ = engine.stop_screen_video().await;
-    }
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    runtime.stop_local_share().await;
 
     let share_epoch = runtime
         .session
@@ -1239,10 +1433,10 @@ pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlEr
         .and_then(|s| s.coord.as_ref().map(|c| c.share.share_epoch))
         .unwrap_or(0);
     if runtime.has_live_signaling() {
-        runtime.send_signaling(
+        runtime.send_signaling_checked(
             "share_stop",
             json!({ "shareEpoch": share_epoch, "reason": "user" }),
-        );
+        )?;
     }
 
     let snap = {
@@ -1250,7 +1444,7 @@ pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlEr
             .session
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        let _ = sess.guard.revoke(RevokeReason::StopShare);
+        crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::StopShare)?;
         if !runtime.has_live_signaling() {
             if let Some(mut coord) = sess.coord.clone() {
                 coord.state_epoch = coord.state_epoch.saturating_add(1);
@@ -1290,10 +1484,10 @@ pub async fn share_swap_request(
     target_share_epoch: ShareEpoch,
 ) -> Result<AppUiSnapshot, LlError> {
     if runtime.has_live_signaling() {
-        runtime.send_signaling(
+        runtime.send_signaling_checked(
             "share_swap_req",
             json!({ "targetShareEpoch": target_share_epoch }),
-        );
+        )?;
         return Ok(runtime.ui_snapshot());
     }
     let snap = {
@@ -1334,10 +1528,10 @@ pub async fn share_swap_decide(
     decision: String,
 ) -> Result<AppUiSnapshot, LlError> {
     if runtime.has_live_signaling() {
-        runtime.send_signaling(
+        runtime.send_signaling_checked(
             "share_swap_decide",
             json!({ "swapId": swap_id, "decision": decision }),
-        );
+        )?;
         return Ok(runtime.ui_snapshot());
     }
     let snap = {
@@ -1395,46 +1589,53 @@ pub async fn share_swap_commit(
             .coord
             .as_ref()
             .and_then(|c| c.share.pending_swap.as_ref())
-            .is_some_and(|p| p.swap_id == swap_id && p.approved);
+            .is_some_and(|p| p.swap_id == swap_id && p.approved && Some(&p.requester_peer_id) == sess.self_peer_id.as_ref() && p.expires_at_ms > AppRuntime::now_ms());
         if !approved {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
     }
-    if runtime.has_live_signaling() {
-        let src = runtime
-            .capture
-            .start_capture(source_kind, &source_id, preset_id)
-            .await?;
-        let raw_w = src.bounds.width.max(2) as u32;
-        let raw_h = src.bounds.height.max(2) as u32;
-        let (width, height) = ll_capture::fit_dimensions_to_preset(raw_w, raw_h, preset_id);
-        if let Some(engine) = &runtime.real_media {
-            let _ = engine.start_screen_video(width, height, preset_id).await;
+    if runtime.real_media.is_some() {
+        let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+        if !runtime.has_live_signaling() || runtime.ui_snapshot().phase != RoomPhase::Active { return Err(LlError::new(ErrorCode::InvalidState)); }
+        let prepared = configure_share_pipeline(&runtime, source_kind, &source_id, preset_id, with_audio, mac_app_pid).await;
+        let result = match prepared {
+            Ok((width,height)) => runtime.send_signaling_checked("share_swap_commit",json!({
+                "swapId":swap_id,"presetId":preset_id,"sourceKind":source_kind,
+                "sourceDisplayId":if source_kind==ShareSourceKind::Display {Some(source_id.clone())} else {None},
+                "displayWidth":width,"displayHeight":height,"hasAudio":with_audio
+            })),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            runtime.stop_local_share().await;
+            let _ = runtime.send_signaling_checked("share_swap_cancel",json!({"swapId":swap_id}));
+            return Err(err);
         }
-        runtime.media.set_share_preset(preset_id).await?;
-        if with_audio {
-            runtime.audio.start_share_audio(mac_app_pid).await?;
+        let generation = *runtime.room_generation.borrow();
+        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snap = runtime.ui_snapshot();
+                if snap.phase != RoomPhase::Active || *runtime.room_generation.borrow() != generation { return false; }
+                if let Some(coord) = &snap.coord {
+                    if coord.share.sharer_peer_id == snap.self_peer_id && coord.share.status == ShareCoordStatus::Active { return true; }
+                    if coord.share.pending_swap.is_none() { return false; }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap_or(false);
+        if !committed {
+            runtime.stop_local_share().await;
+            let _ = runtime.send_signaling_checked("share_swap_cancel",json!({"swapId":swap_id}));
+            return Err(LlError::new(ErrorCode::ShareStartTimeout));
         }
-        let hide_mirror = source_kind == ShareSourceKind::Display
-            && runtime.capture.is_self_window_on_display(&source_id);
+        if let Ok(mut slot) = runtime.share_audio_pid.lock() { *slot = mac_app_pid; }
         if let Ok(mut sess) = runtime.session.write() {
-            sess.local_share.hide_local_mirror = hide_mirror;
+            sess.local_share.hide_local_mirror = source_kind == ShareSourceKind::Display && runtime.capture.is_self_window_on_display(&source_id);
         }
-        runtime.send_signaling(
-            "share_swap_commit",
-            json!({
-                "swapId": swap_id,
-                "presetId": preset_id,
-                "sourceKind": source_kind,
-                "sourceDisplayId": if source_kind == ShareSourceKind::Display { Some(source_id) } else { None },
-                "displayWidth": width,
-                "displayHeight": height,
-                "hasAudio": with_audio,
-            }),
-        );
         runtime.refresh_wake_lock();
         return Ok(runtime.ui_snapshot());
     }
+
     let snap =
         share_start_impl(&runtime, preset_id, source_kind, source_id, with_audio, mac_app_pid)
             .await?;
@@ -1449,7 +1650,7 @@ pub async fn share_swap_cancel(
     swap_id: String,
 ) -> Result<AppUiSnapshot, LlError> {
     if runtime.has_live_signaling() {
-        runtime.send_signaling("share_swap_cancel", json!({ "swapId": swap_id }));
+        runtime.send_signaling_checked("share_swap_cancel", json!({ "swapId": swap_id }))?;
         return Ok(runtime.ui_snapshot());
     }
     let snap = {
@@ -1480,6 +1681,7 @@ pub async fn share_takeover_coord(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState,"共享接管尚未通过真实验收")); }
     if runtime.has_live_signaling() {
         runtime.send_signaling(
             "share_takeover_coord",
@@ -1564,6 +1766,7 @@ pub async fn ctrl_request(
     target_peer_id: PeerId,
     requested_scope: ControlScopeMask,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     if runtime.has_live_signaling() {
         runtime.send_signaling(
             "ctrl_req",
@@ -1649,6 +1852,7 @@ pub async fn ctrl_decide(
     display_id: Option<String>,
     block_future: Option<bool>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     if runtime.has_live_signaling() {
         let mut payload = json!({
             "requestId": request_id,
@@ -1755,6 +1959,7 @@ pub async fn ctrl_grant_direct(
     granted_scope: ControlScopeMask,
     display_id: Option<String>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     if (granted_scope & SCOPE_KM) != 0 && display_id.is_none() {
         return Err(LlError::new(ErrorCode::CtrlWindowOnlyDeny));
     }
@@ -1799,6 +2004,7 @@ pub async fn ctrl_set_focus(
     relative_mouse: bool,
     smart_cross_os_map: Option<bool>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     let snap = {
         let mut sess = runtime
             .session
@@ -1829,6 +2035,7 @@ pub async fn ctrl_send_input(
     runtime: State<'_, Arc<AppRuntime>>,
     event: serde_json::Value,
 ) -> Result<(), LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     let (host_peer_id, control_epoch, smart_cross_os) = {
         let sess = runtime
             .session
@@ -1956,6 +2163,7 @@ pub async fn ctrl_pause(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     let (snap, control_epoch) = {
         let mut sess = runtime
             .session
@@ -1970,7 +2178,8 @@ pub async fn ctrl_pause(
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
         let prev_epoch = coord.control.control_epoch;
-        let _ = sess.guard.pause(true);
+        let (_, releases) = sess.guard.pause(true)?;
+        crate::remote_safety::release_locked(runtime.input.as_ref(), &releases)?;
         if !runtime.has_live_signaling() {
             coord.state_epoch = coord.state_epoch.saturating_add(1);
             coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
@@ -1991,6 +2200,7 @@ pub async fn ctrl_resume(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
+    if runtime.real_media.is_some() { return Err(LlError::with_detail(ErrorCode::InvalidState, "此功能尚未通过真实安全验收，暂不可用")); }
     let (snap, control_epoch) = {
         let mut sess = runtime
             .session
@@ -2005,7 +2215,7 @@ pub async fn ctrl_resume(
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
         let prev_epoch = coord.control.control_epoch;
-        let _ = sess.guard.resume(true, AppRuntime::now_ms());
+        sess.guard.resume(true, AppRuntime::now_ms())?;
         if !runtime.has_live_signaling() {
             coord.state_epoch = coord.state_epoch.saturating_add(1);
             coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
@@ -2036,7 +2246,7 @@ pub async fn ctrl_revoke_only(
             .as_ref()
             .map(|c| c.control.control_epoch)
             .unwrap_or(0);
-        let _ = sess.guard.revoke(RevokeReason::UserRevokeOnly);
+        crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::UserRevokeOnly)?;
         if !runtime.has_live_signaling() {
             if let Some(mut coord) = sess.coord.clone() {
                 coord.state_epoch = coord.state_epoch.saturating_add(1);
@@ -2163,11 +2373,21 @@ pub async fn diag_export_sanitized_impl(
 
 #[tauri::command]
 pub async fn diag_export_sanitized(
+    app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     mode: String,
-    save_path: Option<String>,
 ) -> Result<DiagExportResult, LlError> {
-    diag_export_sanitized_impl(&runtime, mode, save_path).await
+    use tauri_plugin_dialog::DialogExt;
+    let json = runtime.build_sanitized_diagnostic_json().await;
+    if mode == "clipboard" { return Ok(DiagExportResult{json, saved_path: None}); }
+    if mode != "saveFile" { return Err(LlError::new(ErrorCode::InvalidState)); }
+    let choice = tauri::async_runtime::spawn_blocking(move || app.dialog().file()
+        .set_file_name("lightlive-diagnostic.json").add_filter("JSON", &["json"]).blocking_save_file()).await
+        .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("diagnostic dialog: {e}")))?;
+    let Some(choice) = choice else { return Ok(DiagExportResult{json,saved_path:None}); };
+    let path = choice.into_path().map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("diagnostic path: {e}")))?;
+    tokio::fs::write(&path,json.as_bytes()).await.map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("diagnostic save: {e}")))?;
+    Ok(DiagExportResult{json,saved_path:Some(path.to_string_lossy().into_owned())})
 }
 
 #[tauri::command]
@@ -2228,6 +2448,7 @@ pub async fn updater_check_impl(
     runtime: &AppRuntime,
     channel: Option<UpdateChannel>,
 ) -> Result<Option<UpdateManifest>, LlError> {
+    let _operation = runtime.update_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
     let ch = channel.unwrap_or_else(|| {
         runtime
             .settings
@@ -2239,8 +2460,14 @@ pub async fn updater_check_impl(
     if let Ok(mut sess) = runtime.session.write() {
         sess.updater.status = UpdaterStatusKind::Checking;
         sess.updater.error_code = None;
+        sess.updater.latest_version = None;
+        sess.updater.notes_md = None;
+        sess.updater.size_bytes = None;
     }
 
+    if let Ok(mut slot) = runtime.latest_manifest.write() { *slot = None; }
+    if let Ok(mut slot) = runtime.downloaded_installer_path.write() { *slot = None; }
+    runtime.emit_current_snapshot();
     match runtime.updater.check(ch).await {
         Ok(Some(manifest)) => {
             if let Ok(mut slot) = runtime.latest_manifest.write() {
@@ -2249,6 +2476,8 @@ pub async fn updater_check_impl(
             if let Ok(mut sess) = runtime.session.write() {
                 sess.updater.status = UpdaterStatusKind::Available;
                 sess.updater.latest_version = Some(manifest.version.clone());
+                sess.updater.notes_md = Some(manifest.notes_md.clone());
+                sess.updater.size_bytes = manifest.assets.get(ll_updater::current_platform_key()).map(|a| a.size_bytes);
                 sess.updater.download_pct = None;
                 sess.updater.error_code = None;
             }
@@ -2293,15 +2522,16 @@ pub async fn updater_download_impl(
     runtime: &AppRuntime,
     manifest: Option<UpdateManifest>,
 ) -> Result<String, LlError> {
-    let target = match manifest {
-        Some(m) => m,
-        None => runtime
-            .latest_manifest
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
-    };
+    let _operation = runtime.update_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    let target = runtime.latest_manifest.read().ok().and_then(|g| g.clone())
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    if manifest.as_ref().is_some_and(|m| m != &target) {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    let channel = runtime.settings.read().map(|settings| settings.updater.channel)
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    if channel != target.channel { return Err(LlError::new(ErrorCode::InvalidState)); }
+    if let Ok(mut slot) = runtime.downloaded_installer_path.write() { *slot = None; }
 
     if let Ok(mut sess) = runtime.session.write() {
         sess.updater.status = UpdaterStatusKind::Downloading;
@@ -2309,7 +2539,13 @@ pub async fn updater_download_impl(
         sess.updater.error_code = None;
     }
 
-    match runtime.updater.download(&target).await {
+    runtime.emit_current_snapshot();
+    let result = if let Some(r2) = &runtime.r2_updater {
+        r2.download_for_channel(channel, &target).await
+    } else {
+        runtime.updater.download(&target).await
+    };
+    match result {
         Ok(path) => {
             if let Ok(mut slot) = runtime.downloaded_installer_path.write() {
                 *slot = Some(path.clone());
@@ -2361,17 +2597,14 @@ pub async fn updater_cancel(
 pub async fn updater_install(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
-    installer_path: Option<String>,
+    confirmed_in_room: Option<bool>,
 ) -> Result<(), LlError> {
-    let path = match installer_path {
-        Some(p) if !p.trim().is_empty() => p,
-        _ => runtime
-            .downloaded_installer_path
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
-    };
+    let _operation = runtime.update_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    if runtime.ui_snapshot().phase != RoomPhase::Lobby && confirmed_in_room != Some(true) {
+        return Err(LlError::with_detail(ErrorCode::InvalidState, "通话中安装须先确认退出房间"));
+    }
+    let path = runtime.downloaded_installer_path.read().ok().and_then(|g| g.clone())
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
     runtime.shutdown_all().await;
     runtime.updater.install_and_restart(&path).await?;
     app.exit(0);
@@ -2463,6 +2696,7 @@ pub fn tools_set_file_transfer_enabled(
     peer_id: String,
     enabled: bool,
 ) -> Result<bool, LlError> {
+    if runtime.real_media.is_some() && enabled { return Err(LlError::with_detail(ErrorCode::InvalidState, "文件互传尚未通过真实验收")); }
     let mut ft = runtime
         .file_transfer
         .lock()
@@ -2500,8 +2734,7 @@ pub fn crash_clear_reports(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), Ll
 
 #[tauri::command]
 pub fn invite_list(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
-    let _ = runtime.send_signaling("invite_list", json!({}));
-    Ok(())
+    runtime.send_signaling_checked("invite_list", json!({}))
 }
 
 #[tauri::command]
@@ -2511,30 +2744,24 @@ pub fn invite_create(
     max_uses: u32,
     require_approval: bool,
 ) -> Result<(), LlError> {
-    let _ = runtime.send_signaling(
-        "invite_create",
-        json!({
-            "ttlSec": ttl_sec,
-            "maxUses": max_uses,
-            "requireApproval": require_approval,
-        }),
-    );
-    Ok(())
+    runtime.send_signaling_checked("invite_create",
+        json!({"ttlSec": ttl_sec, "maxUses": max_uses, "requireApproval": require_approval}))
 }
 
 #[tauri::command]
 pub fn invite_revoke(runtime: State<'_, Arc<AppRuntime>>, code: String) -> Result<(), LlError> {
-    let _ = runtime.send_signaling("invite_revoke", json!({ "code": code }));
-    Ok(())
+    runtime.send_signaling_checked("invite_revoke", json!({ "code": code }))
 }
 
 #[tauri::command]
-pub fn room_approval_config(
-    runtime: State<'_, Arc<AppRuntime>>,
-    enabled: bool,
-) -> Result<(), LlError> {
-    let _ = runtime.send_signaling("room_approval_config", json!({ "enabled": enabled }));
-    Ok(())
+pub fn room_approval_config(runtime: State<'_, Arc<AppRuntime>>, enabled: bool) -> Result<(), LlError> {
+    runtime.send_signaling_checked("room_approval_config", json!({ "enabled": enabled }))
+}
+
+#[tauri::command]
+pub fn room_entry_decide(runtime: State<'_, Arc<AppRuntime>>, request_id: String, decision: String) -> Result<(), LlError> {
+    if !matches!(decision.as_str(), "approve" | "deny") { return Err(LlError::new(ErrorCode::InvalidState)); }
+    runtime.send_signaling_checked("entry_decide", json!({"requestId": request_id, "decision": decision}))
 }
 
 #[cfg(test)]
@@ -2554,6 +2781,54 @@ mod tests {
             false,
         );
         (rt, dir)
+    }
+
+    #[tokio::test]
+    async fn join_operation_rejects_duplicate_and_cancel_cleans_room() {
+        let (rt, dir) = test_runtime("join-generation");
+        let rt = Arc::new(rt);
+        let lock = rt.room_op.lock().await;
+        assert_eq!(room_join_live_impl(&rt, "TEAM-ABC".into(), None).await.unwrap_err().code, ErrorCode::InvalidState);
+        drop(lock);
+        room_join_live_impl(&rt, "TEAM-ABC".into(), None).await.unwrap();
+        assert_eq!(room_join_live_impl(&rt, "TEAM-NEW".into(), None).await.unwrap_err().code, ErrorCode::InvalidState);
+        let before = *rt.room_generation.borrow();
+        let snap = room_cancel_join_impl(&rt).await;
+        assert_eq!(snap.phase, RoomPhase::Lobby);
+        assert_ne!(*rt.room_generation.borrow(), before);
+        assert!(rt.raw_room_key.read().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_reconnect_keeps_existing_chat_and_mutes() {
+        let (rt, dir) = test_runtime("reconnect");
+        room_join_impl(&rt, "TEAM-ABC".into(), Some("Alice".into())).await.unwrap();
+        {
+            let mut session = rt.session.write().unwrap();
+            let peer = session.self_peer_id.clone().unwrap();
+            session.chat.push_text("msg-retained".into(), peer, 0, "existing".into(), &[], false).unwrap();
+            session.local_voice.muted = false;
+        }
+        let snapshot = room_reset_reconnect_impl(&rt).await.unwrap();
+        assert_eq!(snapshot.phase, RoomPhase::Active);
+        assert!(snapshot.local_voice.muted);
+        assert_eq!(snapshot.chat.messages.len(), 1);
+        assert_eq!(snapshot.chat.messages[0].msg_id, "msg-retained");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_failure_preserves_previous_memory_value() {
+        let (rt, dir) = test_runtime("settings-failure");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&rt.settings_path).unwrap(); // file rename onto directory fails
+        let before = rt.settings.read().unwrap().clone();
+        assert!(settings_update_impl(&rt, PartialLocalSettings {
+            self_nickname: Some("new nick".into()), ..Default::default()
+        }).is_err());
+        assert_eq!(rt.settings.read().unwrap().self_nickname, before.self_nickname);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
