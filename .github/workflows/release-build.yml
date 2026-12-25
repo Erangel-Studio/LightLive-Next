@@ -21,13 +21,37 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+# Serializes all mutations within one update channel, including older queued tags.
+concurrency:
+  group: release-${{ inputs.channel || (contains(github.ref, '-') && 'beta' || 'stable') }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  release-preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate release version and run offline release fixtures
+        id: version
+        env:
+          RELEASE_CHANNEL: ${{ inputs.channel }}
+        run: |
+          node scripts/release-quality.mjs check
+          node --test scripts/release-quality.test.mjs
+
   test-rust:
+    needs: release-preflight
     name: Rust Check & Test (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -82,6 +106,7 @@ jobs:
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --nocapture
 
   test-js:
+    needs: release-preflight
     name: Frontend & Worker Tests
     runs-on: ubuntu-latest
     steps:
@@ -116,7 +141,7 @@ jobs:
 
   build-desktop:
     name: Build Desktop (${{ matrix.platform_key }})
-    needs: [test-rust, test-js]
+    needs: [release-preflight, test-rust, test-js]
     strategy:
       fail-fast: false
       matrix:
@@ -157,17 +182,6 @@ jobs:
           shared-key: build-desktop-macos
           workspaces: "apps/desktop/src-tauri -> apps/desktop/src-tauri/target"
 
-      - name: Resolve release version
-        id: ver
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('apps/desktop/src-tauri/tauri.conf.json','utf8')).version)")"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
       - name: Install JS dependencies & build frontend
         run: |
           pnpm install --frozen-lockfile
@@ -187,7 +201,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $nsis = Get-ChildItem "$env:CARGO_TARGET_DIR/${{ matrix.target }}/release/bundle/nsis/*.exe" | Select-Object -First 1
           if (-not $nsis) { throw "NSIS installer not found" }
-          $dest = Join-Path $outDir "LightLive-${{ steps.ver.outputs.version }}-Windows-x64-setup.exe"
+          $dest = Join-Path $outDir "LightLive-${{ needs.release-preflight.outputs.version }}-Windows-x64-setup.exe"
           Copy-Item $nsis.FullName $dest
           $sizeBytes = (Get-Item $dest).Length
           Write-Host "Windows NSIS size: $sizeBytes bytes"
@@ -206,7 +220,7 @@ jobs:
           mkdir -p "${OUT_DIR}"
           APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/LightLive.app"
           test -d "${APP_PATH}"
-          VERSION="${{ steps.ver.outputs.version }}"
+          VERSION="${{ needs.release-preflight.outputs.version }}"
 
           # 1. Create distributable .app.zip
           ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${OUT_DIR}/LightLive-${VERSION}-macOS-arm64.app.zip"
@@ -234,189 +248,37 @@ jobs:
 
   sign-and-publish-r2:
     name: Sign latest.json & Upload to R2
-    needs: [build-desktop]
+    needs: [release-preflight, build-desktop]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_r2 == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-
+          cache: pnpm
+      - name: Install locked publication tooling (before loading credentials)
+        run: pnpm install --frozen-lockfile
       - name: Download Windows & macOS artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
-
-      - name: Generate and Ed25519-sign canonical latest.json
-        id: manifest
+      - name: Verify fixed trust root, immutability and monotonic channel; publish installers first
         env:
           UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.UPDATE_ED25519_PRIVATE_KEY }}
           R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL }}
-          RELEASE_CHANNEL: ${{ inputs.channel || (contains(github.ref, '-') && 'beta' || 'stable') }}
-        run: |
-          if [ -z "${UPDATE_ED25519_PRIVATE_KEY}" ]; then
-            echo "::error::Missing secret UPDATE_ED25519_PRIVATE_KEY"
-            exit 1
-          fi
-          if [ -z "${R2_PUBLIC_BASE_URL}" ]; then
-            echo "::error::Missing secret/variable R2_PUBLIC_BASE_URL"
-            exit 1
-          fi
-
-          node - <<'EOF'
-          const crypto = require('node:crypto');
-          const fs = require('node:fs');
-          const path = require('node:path');
-
-          const ref = process.env.GITHUB_REF || '';
-          const version = ref.startsWith('refs/tags/v')
-            ? ref.slice('refs/tags/v'.length)
-            : JSON.parse(fs.readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8')).version;
-          const channel = process.env.RELEASE_CHANNEL || 'stable';
-          const baseUrl = process.env.R2_PUBLIC_BASE_URL.replace(/\/+$/, '');
-          if (!baseUrl.startsWith('https://')) {
-            throw new Error('R2_PUBLIC_BASE_URL must use https://');
-          }
-
-          const winFile = `LightLive-${version}-Windows-x64-setup.exe`;
-          const macPkgFile = `LightLive-${version}-macOS-arm64.pkg`;
-          const winPath = path.join('release-artifacts', 'lightlive-windows-x64', winFile);
-          const macPkgPath = path.join('release-artifacts', 'lightlive-macos-aarch64', macPkgFile);
-
-          function hashAndSize(filePath) {
-            const buf = fs.readFileSync(filePath);
-            return {
-              sizeBytes: buf.length,
-              sha256: crypto.createHash('sha256').update(buf).digest('hex'),
-            };
-          }
-
-          const winMeta = hashAndSize(winPath);
-          const macMeta = hashAndSize(macPkgPath);
-
-          const manifest = {
-            schemaVersion: 1,
-            channel,
-            version,
-            publishedAtMs: Date.now(),
-            notesMd: `LightLive ${version}`,
-            assets: {
-              'windows-x64': {
-                fileName: winFile,
-                url: `${baseUrl}/${channel}/${version}/${winFile}`,
-                sizeBytes: winMeta.sizeBytes,
-                sha256: winMeta.sha256,
-              },
-              'macos-aarch64': {
-                fileName: macPkgFile,
-                url: `${baseUrl}/${channel}/${version}/${macPkgFile}`,
-                sizeBytes: macMeta.sizeBytes,
-                sha256: macMeta.sha256,
-              },
-            },
-          };
-
-          function canonicalize(value) {
-            if (Array.isArray(value)) return value.map(canonicalize);
-            if (value && typeof value === 'object') {
-              const out = {};
-              for (const key of Object.keys(value).sort()) {
-                out[key] = canonicalize(value[key]);
-              }
-              return out;
-            }
-            return value;
-          }
-
-          const canonicalPayload = Buffer.from(JSON.stringify(canonicalize(manifest)), 'utf8');
-          const rawKey = process.env.UPDATE_ED25519_PRIVATE_KEY.trim();
-          const keyObj = rawKey.includes('BEGIN PRIVATE KEY')
-            ? crypto.createPrivateKey(rawKey)
-            : crypto.createPrivateKey({
-                key: Buffer.concat([
-                  // PKCS#8 Ed25519 private key prefix for 32-byte raw seed
-                  Buffer.from('302e020100300506032b657004220420', 'hex'),
-                  Buffer.from(rawKey, 'base64'),
-                ]),
-                format: 'der',
-                type: 'pkcs8',
-              });
-
-          const sig = crypto.sign(null, canonicalPayload, keyObj);
-          const pubKey = crypto.createPublicKey(keyObj);
-          if (!crypto.verify(null, canonicalPayload, pubKey, sig)) {
-            throw new Error('Self-verification of Ed25519 manifest signature failed');
-          }
-
-          manifest.signatureEd25519 = sig.toString('base64');
-          fs.mkdirSync('release-artifacts/publish', { recursive: true });
-          fs.writeFileSync(
-            'release-artifacts/publish/latest.json',
-            JSON.stringify(manifest, null, 2) + '\n',
-            'utf8',
-          );
-          fs.writeFileSync(
-            'release-artifacts/publish/SHA256SUMS.txt',
-            `${winMeta.sha256}  ${winFile}\n${macMeta.sha256}  ${macPkgFile}\n`,
-            'utf8',
-          );
-          console.log(`Signed latest.json for ${channel}/${version}`);
-          EOF
-
-          VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('release-artifacts/publish/latest.json','utf8')).version)")
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "channel=${RELEASE_CHANNEL}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload installers first, then latest.json to Cloudflare R2
-        env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           R2_UPDATE_BUCKET: ${{ secrets.R2_UPDATE_BUCKET || vars.R2_UPDATE_BUCKET || 'lightlive-next-updates' }}
-          CHANNEL: ${{ steps.manifest.outputs.channel }}
-          VERSION: ${{ steps.manifest.outputs.version }}
-        run: |
-          if [ -z "${CLOUDFLARE_ACCOUNT_ID}" ] || [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
-            echo "::error::Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN secret"
-            exit 1
-          fi
-          test -n "${R2_UPDATE_BUCKET}"
-          WIN_FILE="LightLive-${VERSION}-Windows-x64-setup.exe"
-          MAC_PKG="LightLive-${VERSION}-macOS-arm64.pkg"
-          MAC_ZIP="LightLive-${VERSION}-macOS-arm64.app.zip"
-
-          # Upload binary installers before updating latest.json so clients never see a broken link.
-          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/${VERSION}/${WIN_FILE}" \
-            --file "release-artifacts/lightlive-windows-x64/${WIN_FILE}" \
-            --remote \
-            --cache-control "public, max-age=31536000, immutable"
-
-          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/${VERSION}/${MAC_PKG}" \
-            --file "release-artifacts/lightlive-macos-aarch64/${MAC_PKG}" \
-            --remote \
-            --cache-control "public, max-age=31536000, immutable"
-
-          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/${VERSION}/${MAC_ZIP}" \
-            --file "release-artifacts/lightlive-macos-aarch64/${MAC_ZIP}" \
-            --remote \
-            --cache-control "public, max-age=31536000, immutable"
-
-          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/${VERSION}/SHA256SUMS.txt" \
-            --file "release-artifacts/publish/SHA256SUMS.txt" \
-            --remote \
-            --content-type "text/plain; charset=utf-8"
-
-          # Publish latest.json last with short cache TTL
-          npx --yes wrangler@4 r2 object put "${R2_UPDATE_BUCKET}/${CHANNEL}/latest.json" \
-            --file "release-artifacts/publish/latest.json" \
-            --remote \
-            --content-type "application/json; charset=utf-8" \
-            --cache-control "public, max-age=60"
+          RELEASE_CHANNEL: ${{ needs.release-preflight.outputs.channel }}
+        run: node scripts/release-quality.mjs publish-r2
 
   publish-github-release:
     name: Create / Update GitHub Release
-    needs: [build-desktop]
+    needs: [release-preflight, build-desktop, sign-and-publish-r2]
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -430,7 +292,10 @@ jobs:
       - name: Compute SHA256SUMS and upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_CHANNEL: ${{ needs.release-preflight.outputs.channel }}
+        shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
           WIN_FILE="release-artifacts/lightlive-windows-x64/LightLive-${VERSION}-Windows-x64-setup.exe"
@@ -446,19 +311,32 @@ jobs:
                       "LightLive-${VERSION}-macOS-arm64.app.zip" > SHA256SUMS.txt
           )
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" \
-              "release-artifacts/gh-release/LightLive-${VERSION}-Windows-x64-setup.exe" \
-              "release-artifacts/gh-release/LightLive-${VERSION}-macOS-arm64.pkg" \
-              "release-artifacts/gh-release/LightLive-${VERSION}-macOS-arm64.app.zip" \
-              "release-artifacts/gh-release/SHA256SUMS.txt" \
-              --clobber
+          # Never replace existing release assets. All existing bytes are
+          # compared before any missing asset is uploaded.
+          if gh release view "${TAG}" --json assets,tagName,isPrerelease,isDraft > release-artifacts/existing-release.json; then
+            jq -e --arg tag "$TAG" --arg channel "$RELEASE_CHANNEL" \
+              '.tagName == $tag and (.isDraft == false) and (.isPrerelease == ($channel == "beta")) and (.assets | type == "array")' \
+              release-artifacts/existing-release.json >/dev/null
+            mkdir -p release-artifacts/existing
+            missing=()
+            for path in release-artifacts/gh-release/*; do
+              name="$(basename "$path")"
+              if jq -e --arg name "$name" '.assets | any(.name == $name)' release-artifacts/existing-release.json >/dev/null; then
+                gh release download "${TAG}" --pattern "$name" --dir release-artifacts/existing
+                cmp "$path" "release-artifacts/existing/$name"
+              else
+                missing+=("$path")
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "${TAG}" "${missing[@]}"
+            fi
           else
-            gh release create "${TAG}" \
-              "release-artifacts/gh-release/LightLive-${VERSION}-Windows-x64-setup.exe" \
-              "release-artifacts/gh-release/LightLive-${VERSION}-macOS-arm64.pkg" \
-              "release-artifacts/gh-release/LightLive-${VERSION}-macOS-arm64.app.zip" \
-              "release-artifacts/gh-release/SHA256SUMS.txt" \
-              --title "LightLive ${TAG}" \
-              --generate-notes
+            # --verify-tag refuses to create a tag. An existing release or
+            # authorization/network failure cannot overwrite existing content.
+            args=()
+            if [[ "${RELEASE_CHANNEL}" == beta ]]; then args+=(--prerelease); fi
+            gh release create "${TAG}" --verify-tag "${args[@]}" \
+              release-artifacts/gh-release/* \
+              --title "LightLive ${TAG}" --generate-notes
           fi
