@@ -25,6 +25,7 @@ pub struct RoomSession {
     pub guard: RemoteGuard,
     // A snapshot from a previous connection cannot restore the old grant.
     disconnected_control_epoch: Option<ll_proto::ControlEpoch>,
+    awaiting_fresh_control_request: bool,
 }
 
 impl RoomSession {
@@ -41,6 +42,7 @@ impl RoomSession {
         self.local_control = LocalControlUi::default();
         self.chat.clear();
         self.disconnected_control_epoch = None;
+        self.awaiting_fresh_control_request = false;
     }
 
     pub fn on_welcome(&mut self, self_peer_id: PeerId, snapshot: RoomCoordSnapshot) {
@@ -50,8 +52,15 @@ impl RoomSession {
     }
 
     pub fn apply_coord_snapshot(&mut self, mut snapshot: RoomCoordSnapshot) {
-        if self.disconnected_control_epoch.is_some_and(|epoch|
-            snapshot.control.control_epoch <= epoch && snapshot.control.status != ControlCoordStatus::None) {
+        // A new server snapshot after a reconnect is not evidence that the user
+        // requested/accepted a new control grant. Require a fresh request first.
+        if self.phase == RoomPhase::Active && snapshot.control.status == ControlCoordStatus::Pending
+            && snapshot.control.pending_request.is_some() {
+            self.awaiting_fresh_control_request = false;
+        }
+        let is_grant = matches!(snapshot.control.status, ControlCoordStatus::Active | ControlCoordStatus::Paused);
+        if is_grant && (self.awaiting_fresh_control_request || self.disconnected_control_epoch
+            .is_some_and(|epoch| snapshot.control.control_epoch <= epoch)) {
             snapshot.control = ll_proto::ControlCoordState {
                 control_epoch: snapshot.control.control_epoch, ..Default::default()
             };
@@ -84,9 +93,9 @@ impl RoomSession {
                 }
             }
             ControlCoordStatus::Active => {
-                if self_id == snapshot.control.host_peer_id.as_deref() {
+                if self_id.is_some() && self_id == snapshot.control.host_peer_id.as_deref() {
                     self.local_control.view_mode = ControlViewMode::HostActive;
-                } else if self_id == snapshot.control.controller_peer_id.as_deref() {
+                } else if self_id.is_some() && self_id == snapshot.control.controller_peer_id.as_deref() {
                     // Never auto-jump into L3b active focus!
                     if self.local_control.view_mode != ControlViewMode::L3bActive {
                         self.local_control.view_mode = ControlViewMode::L3aStandby;
@@ -97,9 +106,9 @@ impl RoomSession {
             }
             ControlCoordStatus::Paused => {
                 self.local_control.relative_mouse_locked = false;
-                if self_id == snapshot.control.host_peer_id.as_deref() {
+                if self_id.is_some() && self_id == snapshot.control.host_peer_id.as_deref() {
                     self.local_control.view_mode = ControlViewMode::HostPaused;
-                } else if self_id == snapshot.control.controller_peer_id.as_deref() {
+                } else if self_id.is_some() && self_id == snapshot.control.controller_peer_id.as_deref() {
                     self.local_control.view_mode = ControlViewMode::L3aStandby;
                 } else {
                     self.local_control.view_mode = ControlViewMode::None;
@@ -160,6 +169,7 @@ impl RoomSession {
         if self.phase == RoomPhase::Active {
             self.phase = RoomPhase::Reconnecting;
             self.disconnected_control_epoch = self.coord.as_ref().map(|c| c.control.control_epoch);
+            self.awaiting_fresh_control_request = true;
             self.local_voice.muted = true;
             // Never preserve L3 across network drops
             let (_, releases) = self.guard.revoke(RevokeReason::NetworkDisconnect);
@@ -243,6 +253,7 @@ impl RoomSession {
         self.local_control = LocalControlUi::default();
         self.chat.clear();
         self.disconnected_control_epoch = None;
+        self.awaiting_fresh_control_request = false;
         releases
     }
 
@@ -362,7 +373,9 @@ mod tests {
         assert!(sess.on_network_reconnecting().is_empty());
         assert!(sess.set_muted(false).is_err());
         assert!(sess.local_voice.muted);
-        sess.on_network_reconnected(coord);
+        sess.on_network_reconnected(coord.clone());
+        coord.control.control_epoch += 1;
+        sess.apply_coord_snapshot(coord);
         assert_eq!(sess.local_control.view_mode, ControlViewMode::None);
         assert!(sess.set_control_focus(true, true).is_err());
         assert_eq!(sess.chat.messages_meta().len(), 1);

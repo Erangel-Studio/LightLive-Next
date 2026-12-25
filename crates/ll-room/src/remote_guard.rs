@@ -369,13 +369,18 @@ impl RemoteGuard {
                 if *control_epoch != self.control_epoch || (self.granted_scope & SCOPE_KM) == 0 {
                     return None;
                 }
-                self.refresh_heartbeat(now_ms);
+                // Web physical key names are bounded ASCII identifiers.
+                if code.is_empty() || code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric())
+                    || (*down && self.pressed.keys.len() >= 128 && !self.pressed.keys.contains(code)) {
+                    return None;
+                }
                 if *down {
                     self.pressed.record_key_down(code);
                 } else if !self.pressed.record_key_up(code) {
                     // Drop stray KeyUp not pressed by remote
                     return None;
                 }
+                self.refresh_heartbeat(now_ms);
                 Some(GuardAction::Key {
                     code: code.clone(),
                     down: *down,
@@ -398,7 +403,10 @@ impl RemoteGuard {
                 let (px, py) = bounds.map_normalized(*x_norm, *y_norm);
                 // Invariant 5: Reject all clicks hitting expanded 34px pill area (+4px)
                 if self.hits_pill(px, py) {
-                    return None;
+                    // Do not move into or press the emergency control. A drag
+                    // ending here still needs to release a remote-held button.
+                    return (!*down && self.pressed.record_mouse_up(*button))
+                        .then(|| GuardAction::Release(vec![ReleaseAction::MouseUp(*button)]));
                 }
                 if *down {
                     self.pressed.record_mouse_down(*button);

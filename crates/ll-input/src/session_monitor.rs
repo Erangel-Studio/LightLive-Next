@@ -372,7 +372,6 @@ mod win_native {
     type LPARAM = isize;
     type LRESULT = isize;
 
-    const HWND_MESSAGE: HWND = (-3isize) as HWND;
     const WM_CLOSE: u32 = 0x0010;
     const WM_DESTROY: u32 = 0x0002;
     const WM_POWERBROADCAST: u32 = 0x0218;
@@ -540,7 +539,7 @@ mod win_native {
                         0,
                         0,
                         0,
-                        HWND_MESSAGE,
+                        ptr::null_mut(), // message-only windows do not receive broadcast power events
                         ptr::null_mut(),
                         h_instance,
                         ptr::null_mut(),
@@ -553,7 +552,14 @@ mod win_native {
                     let ctx = Box::new(WinContext { callback, stopped });
                     let ctx_ptr = Box::into_raw(ctx);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
-                    let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+                    if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
+                        let os_error = std::io::Error::last_os_error();
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        DestroyWindow(hwnd);
+                        drop(Box::from_raw(ctx_ptr));
+                        let _ = tx.send(Err(format!("WTSRegisterSessionNotification failed: {os_error}")));
+                        return;
+                    }
 
                     let _ = tx.send(Ok(hwnd as usize));
 
