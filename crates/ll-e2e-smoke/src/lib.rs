@@ -510,7 +510,7 @@ mod tests {
         // Real libwebrtc encode + DTLS/SRTP + receive tap over live local wire.
         // Never capture actual desktop/microphone: deterministic color bars and tone.
         let mut bgra = vec![0u8; width as usize * height as usize * 4];
-        for (i, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = i % width as usize;
             pixel.copy_from_slice(if x < width as usize / 2 {
                 &[50, 180, 20, 255]
