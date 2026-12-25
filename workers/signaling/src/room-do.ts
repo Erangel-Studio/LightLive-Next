@@ -317,11 +317,15 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
     const earliest = this.getEarliestPendingExpiry(stored);
     if (earliest === null) return;
 
-    // In production Cloudflare invokes alarm at or after `earliest`.
-    // In Miniflare `runDurableObjectAlarm` can invoke early, so advance to `earliest`.
-    const effectiveNow = Math.max(Date.now(), earliest);
-    const expiredReasons = this.pruneExpiredPending(stored, effectiveNow);
-    const expiredWaiting = this.pruneExpiredWaitingGuests(stored, effectiveNow);
+    // A rescheduled deadline can race an earlier alarm delivery. Never advance
+    // the production clock: keep future requests alive and rearm their deadline.
+    const now = Date.now();
+    if (earliest > now) {
+      await this.syncAlarm(stored);
+      return;
+    }
+    const expiredReasons = this.pruneExpiredPending(stored, now);
+    const expiredWaiting = this.pruneExpiredWaitingGuests(stored, now);
     if (expiredReasons.length === 0 && expiredWaiting.length === 0) return;
 
     if (expiredReasons.length > 0) {
@@ -937,7 +941,7 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
       return;
     }
 
-    if (state.share.sharerPeerId && this.findPeerById(state.share.sharerPeerId)) {
+    if (state.share.sharerPeerId && this.findPeerById(state.share.sharerPeerId)?.ws.readyState === WebSocket.OPEN) {
       this.sendError(ws, "LL_E_SHARE_COORD_LOCKED", envelope.reqId, "Active sharer is still connected");
       return;
     }
@@ -1638,7 +1642,6 @@ export class RoomCoordinatorDO extends DurableObject<Env> {
         }
       }
     }
-
   }
 
   private activateShareInPlace(

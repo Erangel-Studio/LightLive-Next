@@ -471,6 +471,16 @@ describe("V3 Entry Approval Waiting Lobby & Zero-Leakage Security Invariant", ()
     );
     expect(forbiddenReceivedTypes).toEqual([]);
 
+    for (const [command, value] of [
+      ["invite_create", { ttlSec: 600, maxUses: 1 }],
+      ["invite_revoke", { code: "ABCD-EFGH-JKLM" }],
+      ["room_approval_config", { enabled: false }],
+    ] as const) {
+      bob.client.send(command, value, { reqId: command });
+      const refused = await bob.client.nextOfType<ErrorPayload>("error");
+      expect(refused.reqId).toBe(command);
+      expect(refused.payload.detail).toContain("coordinator");
+    }
     // Only the coordinator may decide; rejection does not consume the request.
     bob.client.send("entry_decide", { requestId, decision: "approve" }, { reqId: "not-coordinator" });
     expect((await bob.client.nextOfType<ErrorPayload>("error")).reqId).toBe("not-coordinator");
@@ -558,6 +568,11 @@ describe("V3 Entry Approval Waiting Lobby & Zero-Leakage Security Invariant", ()
 
     // Trigger DO Alarm (simulates 60s timeout)
     const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    await runInDurableObject(stub, async (_room, state) => {
+      const room = await state.storage.get<{ waitingGuests: Record<string, { expiresAtMs: number }> }>("room_state");
+      room!.waitingGuests[wait2.payload.requestId]!.expiresAtMs = Date.now() - 1;
+      await state.storage.put("room_state", room);
+    });
     const ranAlarm = await runDurableObjectAlarm(stub);
     expect(ranAlarm).toBe(true);
 

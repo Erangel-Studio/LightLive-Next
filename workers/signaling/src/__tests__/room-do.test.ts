@@ -409,6 +409,26 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     for (const peer of [host, resumed, third]) peer.client.close();
   });
 
+  it("prunes an elapsed consent request before a newly admitted peer receives its first snapshot", async () => {
+    const roomId = makeRoomId("expired_welcome");
+    const host = await joinPeer(roomId);
+    const viewer = await joinPeer(roomId);
+    await host.client.nextOfType("state_sync");
+    viewer.client.send("ctrl_req", { targetPeerId: host.peerId, requestedScope: SCOPE_KM });
+    const requested = await host.client.nextOfType<StateSyncPayload>("state_sync");
+    expect(requested.payload.snapshot.control.pendingRequest).not.toBeNull();
+    const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(roomId));
+    await runInDurableObject(stub, async (_room, state) => {
+      const room = await state.storage.get<{ control: RoomCoordSnapshot["control"] }>("room_state");
+      room!.control.pendingRequest!.expiresAtMs = Date.now() - 1;
+      await state.storage.put("room_state", room);
+    });
+    const third = await joinPeer(roomId);
+    expect(third.snapshot.control).toMatchObject({ status: "none", pendingRequest: null });
+    expect((await host.client.nextOfType<StateSyncPayload>("state_sync")).payload.reason).toBe("ctrl_req_expired");
+    for (const p of [host, viewer, third]) p.client.close();
+  });
+
   it("supports 2-phase atomic swap_share commit and zero-interruption cancel", async () => {
     const roomId = makeRoomId("swap_share");
     const p1 = await joinPeer(roomId, { nickname: "Alice" });
@@ -494,6 +514,17 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     await p2.client.nextOfType<StateSyncPayload>("state_sync");
     expect(swapSync.payload.snapshot.share.pendingSwap).not.toBeNull();
 
+    // A premature/stale alarm must not expire a live request. Miniflare can
+    // explicitly deliver alarms before their scheduled time.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, async (_room, state) => {
+      const room = await state.storage.get<{ share: RoomCoordSnapshot["share"] }>("room_state");
+      expect(room!.share.pendingSwap?.swapId).toBe(swapSync.payload.snapshot.share.pendingSwap!.swapId);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+      // Restore an elapsed persisted deadline, as if this object just woke.
+      room!.share.pendingSwap!.expiresAtMs = Date.now() - 1;
+      await state.storage.put("room_state", room);
+    });
     const ranSwapAlarm = await runDurableObjectAlarm(stub);
     expect(ranSwapAlarm).toBe(true);
 
@@ -510,6 +541,11 @@ describe("RoomCoordinatorDO Hibernation & Signaling State Machine (W1-A2)", () =
     expect(ctrlReqSync.payload.snapshot.control.status).toBe("pending");
     expect(ctrlReqSync.payload.snapshot.control.pendingRequest).not.toBeNull();
 
+    await runInDurableObject(stub, async (_room, state) => {
+      const room = await state.storage.get<{ control: RoomCoordSnapshot["control"] }>("room_state");
+      room!.control.pendingRequest!.expiresAtMs = Date.now() - 1;
+      await state.storage.put("room_state", room);
+    });
     const ranCtrlAlarm = await runDurableObjectAlarm(stub);
     expect(ranCtrlAlarm).toBe(true);
 
