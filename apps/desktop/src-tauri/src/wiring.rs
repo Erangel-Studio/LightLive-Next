@@ -407,6 +407,7 @@ pub struct AppRuntime {
     pub power_monitor: Mutex<Option<ll_input::SessionPowerMonitor>>,
     pub pending_local_grant: Mutex<Option<(u64,crate::remote_safety::LocalGrantConsent)>>,
     pub grant_generation: AtomicU64,
+    pub active_grant_generation: AtomicU64,
     pub pill_ready: AtomicBool,
 
     pub updater: Arc<dyn UpdaterPort>,
@@ -595,7 +596,8 @@ impl AppRuntime {
             input: Arc::new(MockInputInjector::new(Self::current_platform())),
             power_monitor: Mutex::new(None),
             pending_local_grant: Mutex::new(None),
-            grant_generation: AtomicU64::new(0),
+            grant_generation: AtomicU64::new(1),
+            active_grant_generation: AtomicU64::new(0),
             pill_ready: AtomicBool::new(false),
             updater,
             update_op: AsyncMutex::new(()),
@@ -781,7 +783,7 @@ impl AppRuntime {
     }
 
     pub fn can_accept_native_input(&self) -> bool {
-        if !self.can_host_control() { return false; }
+        if !self.can_host_control() || self.active_grant_generation.load(Ordering::Acquire)!=self.grant_generation.load(Ordering::Acquire) { return false; }
         let active=self.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active && s.local_control.mini_pill_visible && s.guard.pill_rect.is_some()).unwrap_or(false);
         if !active {return false;}
         self.app_handle.read().ok().and_then(|g|g.clone()).and_then(|app| {
@@ -883,10 +885,9 @@ impl AppRuntime {
         let mut error = None;
         let mut reset_controller_cursor=false;
         let eligible = self.can_host_control();
-        let pending = self.pending_local_grant.lock().ok().and_then(|mut slot| {
-            if slot.as_ref().is_some_and(|(_,p)| snapshot.control.control_epoch >= p.expected_epoch) {
-                slot.take()
-            } else {None}
+        let mut pending_slot = self.pending_local_grant.lock().ok();
+        let pending = pending_slot.as_mut().and_then(|slot| {
+            if slot.as_ref().is_some_and(|(_,p)| snapshot.control.control_epoch >= p.expected_epoch) {slot.take()} else {None}
         });
         let epoch = snapshot.control.control_epoch;
         if let Ok(mut session) = self.session.write() {
@@ -895,6 +896,7 @@ impl AppRuntime {
                 let result = if eligible && self.grant_generation.load(Ordering::Acquire)==generation { crate::remote_safety::activate_confirmed_grant(&mut session,self.input.as_ref(),consent,&snapshot, Self::now_ms()) }
                     else { Err(LlError::new(ErrorCode::CtrlHotkeyConflict)) };
                 if let Err(err) = result { error = Some(err); revoke=local_host; hide=true; }
+                else { self.active_grant_generation.store(generation,Ordering::Release); }
             } else {
                 match crate::remote_safety::reconcile_authoritative_control(&mut session,self.input.as_ref(),&snapshot) {
                     Ok(changed) => hide=changed,
@@ -912,6 +914,7 @@ impl AppRuntime {
             session.apply_coord_snapshot(snapshot);
             if revoke { session.local_control.view_mode=ll_proto::ControlViewMode::None; }
         }
+        drop(pending_slot);
         if reset_controller_cursor { if let Ok(handle)=self.app_handle.read() {if let Some(app)=handle.as_ref() {
             use tauri::Manager;
             if let Some(win)=app.get_webview_window("main"){let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);}
