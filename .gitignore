@@ -5,6 +5,7 @@ target/
 # Node / Frontend / Workers
 node_modules/
 dist/
+.dist-stage-*/
 .wrangler/
 .vite/
 playwright-report/

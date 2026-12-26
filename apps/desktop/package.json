@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:stable": "node ../../scripts/build-frontend-stable.mjs",
     "tauri": "tauri",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

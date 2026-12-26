@@ -34,10 +34,13 @@ export function macSigningEnvironment(input, discoveredIdentity) {
 export function macBuildOptions(args) {
   let target;
   let profile = 'release';
+  let localFast = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') continue;
-    if (arg === '--debug') {
+    if (arg === '--local-fast') {
+      localFast = true;
+    } else if (arg === '--debug') {
       profile = 'debug';
     } else if (arg === '--target' || arg === '-t' || arg.startsWith('--target=')) {
       if (target) throw new Error('Specify at most one macOS target');
@@ -52,7 +55,22 @@ export function macBuildOptions(args) {
       throw new Error('Unsupported option for verified macOS build: ' + arg);
     }
   }
-  return { target, profile, args: ['--bundles', 'app', ...(target ? ['--target', target] : []), ...(profile === 'debug' ? ['--debug'] : [])] };
+  const config = localFast ? ['--config', JSON.stringify({ build: { beforeBuildCommand: 'pnpm build:stable' } })] : [];
+  return { target, profile, localFast, args: ['--bundles', 'app', ...(target ? ['--target', target] : []), ...(profile === 'debug' ? ['--debug'] : []), ...config] };
+}
+
+// Keep the fast local artifacts separate from formal release builds. Explicit
+// settings still take precedence, and a missing optional cache is harmless.
+export function localBuildEnvironment(input, options, sccachePath) {
+  const env = { ...input };
+  if (!options.localFast) return env;
+  if (env.CI) throw new Error('Local fast build is not intended for CI or distribution');
+  env.CARGO_TARGET_DIR ||= join(tauriDir, 'target', 'local-incremental');
+  if (options.profile === 'release') env.CARGO_PROFILE_RELEASE_INCREMENTAL ??= 'true';
+  if (!env.CXX && sccachePath && !/\s/.test(sccachePath)) {
+    env.CXX = `${sccachePath} /usr/bin/clang++`;
+  }
+  return env;
 }
 
 function run(cmd, args, env = process.env) {
@@ -63,17 +81,25 @@ function run(cmd, args, env = process.env) {
 
 export function main(args = process.argv.slice(2)) {
   if (process.platform !== 'darwin') {
+    if (args.includes('--local-fast')) throw new Error('Local fast signed build is currently verified only on macOS');
     run('pnpm', ['--filter', 'desktop', 'tauri', 'build', ...args]);
     return;
   }
   // Do not accept options that bypass or change the verified bundle output.
   const options = macBuildOptions(args);
+  if (options.localFast && process.env.CI) throw new Error('Local fast build is not intended for CI or distribution');
   let discoveredIdentity;
   if (!process.env.CI && !process.env.APPLE_SIGNING_IDENTITY?.trim() && !process.env.APPLE_CERTIFICATE?.trim()) {
     const result = spawnSync('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' });
     if (result.status === 0) discoveredIdentity = localDevelopmentIdentity(result.stdout);
   }
-  const { env, signatureKind, localIdentity } = macSigningEnvironment(process.env, discoveredIdentity);
+  let sccachePath;
+  if (options.localFast && !process.env.CXX) {
+    const result = spawnSync('/usr/bin/which', ['sccache'], { encoding: 'utf8' });
+    if (result.status === 0) sccachePath = result.stdout.trim();
+  }
+  const buildEnv = localBuildEnvironment(process.env, options, sccachePath);
+  const { env, signatureKind, localIdentity } = macSigningEnvironment(buildEnv, discoveredIdentity);
   const targetDir = resolve(root, env.CARGO_TARGET_DIR || join(tauriDir, 'target'));
   env.CARGO_TARGET_DIR = targetDir;
   run('pnpm', ['--filter', 'desktop', 'tauri', 'build', ...options.args], env);

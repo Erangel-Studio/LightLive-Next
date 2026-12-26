@@ -87,6 +87,22 @@ AI 编码代理协作规范见 [AGENTS.md](AGENTS.md)。
 
 ### macOS 本地打包与录屏权限
 
+本地快速迭代使用：
+
+```bash
+pnpm build:desktop:local
+```
+
+这条命令统一启用三层优化：
+
+- 前端：仍运行 TypeScript 检查与 Vite 构建；仅在文件路径或内容变化时替换 `dist`，避免 Tauri 因时间戳变化而无效重编。
+- Rust：默认使用独立持久目录 `apps/desktop/src-tauri/target/local-incremental`，启用 release 增量编译，以缩短反复修改代码后的打包时间。
+- WebRTC C++：若本机已安装 `sccache`（macOS 可用 `brew install sccache`），自动使用它缓存 clang++ 编译的桥接单元；没有缓存工具则正常编译。已预编译的 libwebrtc 静态库保持不变。
+
+首次使用会建立独立缓存，可能需要完整编译。后续无需重复配置；显式设置的 `CARGO_TARGET_DIR`、`CARGO_PROFILE_RELEASE_INCREMENTAL` 和 `CXX` 仍优先。可用 `CXX=/usr/bin/clang++ pnpm build:desktop:local` 禁用新增 C++ 缓存。切换编译设置可能触发一次重编。
+
+快速模式仅用于 macOS 本地功能测试，仍进行完整应用签名验证；正式发布和性能验收使用正常 release（`pnpm build:desktop`），CI 与默认 Rust 工具链保持不变。
+
 请使用 `pnpm build:desktop` 构建并校验完整 macOS `.app`。如果没有配置
 Developer ID 证书/签名身份，本地构建会优先识别本机钥匙串中名为 `LightLive Local Development Signing` 的专用代码签名身份，若没有才使用 ad-hoc 签名。它仅适用于本地开发，私钥留在本机，不能用于分发或公证；CI 与显式 Apple 签名设置不受影响。固定签名身份后需首次手动授权，后续构建保持相同应用身份。
 必须将完整、通过签名校验的 `LightLive.app` 替换安装包，不要单独覆盖
