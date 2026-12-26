@@ -1285,7 +1285,7 @@ async fn configure_share_pipeline(runtime: &AppRuntime, token:(u64,u64), kind: S
     runtime.reset_share_pipeline(token)?;
     runtime.audio.stop_share_audio().await?;
     let source = runtime.capture.start_capture(kind, id, preset).await?;
-    let (w,h) = ll_capture::fit_dimensions_to_preset(source.bounds.width.max(2) as u32, source.bounds.height.max(2) as u32, preset);
+    let (w,h) = ll_capture::fit_source_dimensions_to_preset(&source, preset);
     if let Some(engine) = &runtime.real_media { engine.start_screen_video(w,h,preset).await?; engine.set_share_audio_active(with_audio); }
     runtime.media.set_share_preset(preset).await?;
     if with_audio {
@@ -1502,9 +1502,7 @@ pub async fn share_switch_source_impl(
 
     let hide_mirror = source_kind == ShareSourceKind::Display
         && runtime.capture.is_self_window_on_display(&source_id);
-    let raw_w = src.bounds.width.max(2) as u32;
-    let raw_h = src.bounds.height.max(2) as u32;
-    let (width, height) = ll_capture::fit_dimensions_to_preset(raw_w, raw_h, preset);
+    let (width, height) = ll_capture::fit_source_dimensions_to_preset(&src, preset);
     if let Some(engine) = &runtime.real_media {
         let _ = engine.start_screen_video(width, height, preset).await;
     }

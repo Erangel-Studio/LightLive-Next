@@ -403,6 +403,25 @@ mod tests {
         assert!(!manager.is_self_window_on_display("display:mac-2"));
     }
 
+    #[tokio::test]
+    async fn retina_screen_capture_uses_backing_pixels_without_changing_geometry() {
+        let manager =
+            CaptureManager::new_with_backend(MockCaptureBackend::new_macos_retina_dual_monitor());
+        let source = manager
+            .start_capture(
+                ShareSourceKind::Display,
+                "display:mac-1",
+                QualityPresetId::Ultra4k60,
+            )
+            .await
+            .expect("start Retina capture");
+        let frame = manager.backend().emit_synthetic_frame().expect("frame");
+        assert_eq!((frame.width, frame.height), (3024, 1964));
+        assert_eq!((source.bounds.width, source.bounds.height), (1512, 982));
+        assert_eq!(source.bounds.coord_space, DisplayCoordSpace::MacGlobalPt);
+        assert_eq!(frame.i420_or_bgra.len(), frame.expected_byte_len());
+    }
+
     #[test]
     fn anti_mirror_works_before_list_sources_via_backend_fallback() {
         let backend = MockCaptureBackend::new_windows_dual_monitor();

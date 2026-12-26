@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ll_proto::ports::CaptureSourceInfo;
-use ll_proto::{DisplayBounds, LlError, QualityPresetId, ShareSourceKind};
+use ll_proto::{DisplayBounds, DisplayCoordSpace, LlError, QualityPresetId, ShareSourceKind};
 
 /// Pixel layout of [`CapturedRawFrame::i420_or_bgra`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,30 @@ pub fn fit_dimensions_to_preset(src_w: u32, src_h: u32, preset: QualityPresetId)
     (even_floor(out_w), even_floor(out_h))
 }
 
+/// Fits a capture source's backing pixels to the encoder preset. macOS bounds
+/// are logical points; Windows bounds already represent physical pixels even
+/// when its UI DPI scale is greater than 100%. Never mutate input geometry.
+pub fn fit_source_dimensions_to_preset(
+    source: &CaptureSourceInfo,
+    preset: QualityPresetId,
+) -> (u32, u32) {
+    let scale = match source.bounds.coord_space {
+        DisplayCoordSpace::MacGlobalPt if (50..=400).contains(&source.scale_factor_pct) => {
+            source.scale_factor_pct
+        }
+        _ => 100,
+    };
+    let to_pixels = |dimension: i32| {
+        let pixels = (dimension.max(2) as u64) * u64::from(scale) / 100;
+        pixels.min(u64::from(u32::MAX)) as u32
+    };
+    fit_dimensions_to_preset(
+        to_pixels(source.bounds.width),
+        to_pixels(source.bounds.height),
+        preset,
+    )
+}
+
 fn even_floor(v: u32) -> u32 {
     if v <= 2 {
         2
@@ -116,6 +140,49 @@ pub trait CaptureOsBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_dimensions_use_macos_backing_pixels_but_not_windows_dpi() {
+        let mut source = CaptureSourceInfo {
+            id: "display:test".into(),
+            name: "Test display".into(),
+            kind: ShareSourceKind::Display,
+            is_primary: true,
+            bounds: DisplayBounds {
+                x: -1728,
+                y: 0,
+                width: 1728,
+                height: 1117,
+                coord_space: DisplayCoordSpace::MacGlobalPt,
+            },
+            scale_factor_pct: 200,
+            thumb_data_url: None,
+        };
+        // 3456×2234 Retina panel fits inside 3840×2160 without stretching.
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (3340, 2160)
+        );
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Office1080p30),
+            (1670, 1080)
+        );
+        assert_eq!(source.bounds.width, 1728);
+        assert_eq!(source.bounds.x, -1728);
+        // Same bounds in the WinVirtualPx space are already pixels.
+        source.bounds.coord_space = DisplayCoordSpace::WinVirtualPx;
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (1728, 1116)
+        );
+        // Missing/invalid scale gracefully uses a 1x source, not a 0px capture.
+        source.bounds.coord_space = DisplayCoordSpace::MacGlobalPt;
+        source.scale_factor_pct = 0;
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (1728, 1116)
+        );
+    }
 
     #[test]
     fn preset_dimension_scaling_preserves_aspect_and_even_alignment() {

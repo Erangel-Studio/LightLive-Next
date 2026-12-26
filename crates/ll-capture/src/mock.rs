@@ -10,7 +10,7 @@ use ll_proto::ports::CaptureSourceInfo;
 use ll_proto::{DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, QualityPresetId, ShareSourceKind};
 
 use crate::backend::{
-    fit_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
+    fit_source_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
     CapturedRawFrame, FrameCallback, RawFrameFormat,
 };
 
@@ -258,9 +258,7 @@ impl MockCaptureBackend {
         format: RawFrameFormat,
     ) -> CapturedRawFrame {
         let seq = self.frame_counter.fetch_add(1, Ordering::SeqCst);
-        let src_w = u32::try_from(source.bounds.width.max(2)).unwrap_or(2);
-        let src_h = u32::try_from(source.bounds.height.max(2)).unwrap_or(2);
-        let (width, height) = fit_dimensions_to_preset(src_w, src_h, preset);
+        let (width, height) = fit_source_dimensions_to_preset(source, preset);
         let fps = u64::from(preset.spec().fps.max(1));
         let timestamp_us = seq.saturating_mul(1_000_000 / fps);
 

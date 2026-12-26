@@ -12,8 +12,8 @@ pub mod win_wgc;
 
 pub use anti_mirror::{intersection_area, is_window_mostly_on_display, window_overlap_ratio};
 pub use backend::{
-    fit_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
-    CapturedRawFrame, FrameCallback, RawFrameFormat,
+    fit_dimensions_to_preset, fit_source_dimensions_to_preset, CaptureEvent, CaptureEventCallback,
+    CaptureOsBackend, CapturedRawFrame, FrameCallback, RawFrameFormat,
 };
 pub use ll_proto::ports::CaptureSourceInfo;
 pub use ll_proto::VideoCapturePort;

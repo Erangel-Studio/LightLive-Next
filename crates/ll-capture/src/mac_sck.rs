@@ -11,7 +11,7 @@ use ll_proto::{
 };
 
 use crate::backend::{
-    fit_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
+    fit_source_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
     CapturedRawFrame, FrameCallback, RawFrameFormat,
 };
 
@@ -456,9 +456,7 @@ impl CaptureOsBackend for MacSckBackend {
             .ok_or_else(|| {
                 LlError::with_detail(ErrorCode::InvalidState, "invalid screen capture source")
             })?;
-        let source_w = u32::try_from(source.bounds.width.max(2)).unwrap_or(2);
-        let source_h = u32::try_from(source.bounds.height.max(2)).unwrap_or(2);
-        let (width, height) = fit_dimensions_to_preset(source_w, source_h, preset);
+        let (width, height) = fit_source_dimensions_to_preset(&source, preset);
         let window = matches!(source_kind, ShareSourceKind::Window);
         let context = Box::new(SckContext {
             source_id: source.id.clone(),
