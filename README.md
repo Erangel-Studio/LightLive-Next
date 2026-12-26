@@ -88,7 +88,7 @@ AI 编码代理协作规范见 [AGENTS.md](AGENTS.md)。
 ### macOS 本地打包与录屏权限
 
 请使用 `pnpm build:desktop` 构建并校验完整 macOS `.app`。如果没有配置
-Developer ID 证书/签名身份，本地构建会明确使用 ad-hoc 签名；如果配置了证书，则不会降级。
+Developer ID 证书/签名身份，本地构建会优先识别本机钥匙串中名为 `LightLive Local Development Signing` 的专用代码签名身份，若没有才使用 ad-hoc 签名。它仅适用于本地开发，私钥留在本机，不能用于分发或公证；CI 与显式 Apple 签名设置不受影响。固定签名身份后需首次手动授权，后续构建保持相同应用身份。
 必须将完整、通过签名校验的 `LightLive.app` 替换安装包，不要单独覆盖
 `Contents/MacOS/lightlive-desktop`（否则 Bundle 签名失效，macOS TCC 可能拒绝录屏，
 即使系统设置中仍显示旧记录已开启）。

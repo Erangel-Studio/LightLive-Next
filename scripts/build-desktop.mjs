@@ -6,17 +6,29 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const tauriDir = join(root, 'apps', 'desktop', 'src-tauri');
 
-export function macSigningEnvironment(input) {
+const localDevelopmentName = 'LightLive Local Development Signing';
+
+// Only discover the specifically approved local identity. Never choose an
+// unrelated signing key from the user's keychain or change CI signing.
+export function localDevelopmentIdentity(identityList) {
+  const identities = [...identityList.matchAll(/^\s*\d+\) ([0-9A-Fa-f]{40}) "LightLive Local Development Signing"\s*$/gm)];
+  if (identities.length > 1) throw new Error('Multiple LightLive local signing identities; specify APPLE_SIGNING_IDENTITY explicitly.');
+  return identities[0]?.[1];
+}
+
+export function macSigningEnvironment(input, discoveredIdentity) {
   const env = { ...input };
   if (!env.APPLE_CERTIFICATE?.trim()) {
     delete env.APPLE_CERTIFICATE;
     delete env.APPLE_CERTIFICATE_PASSWORD;
   }
   if (!env.APPLE_SIGNING_IDENTITY?.trim()) delete env.APPLE_SIGNING_IDENTITY;
+  const localIdentity = !env.CI && !env.APPLE_CERTIFICATE && !env.APPLE_SIGNING_IDENTITY
+    ? discoveredIdentity : undefined;
   if (!env.APPLE_CERTIFICATE && !env.APPLE_SIGNING_IDENTITY) env.APPLE_SIGNING_IDENTITY = '-';
-  const signatureKind = env.APPLE_SIGNING_IDENTITY === '-' && !env.APPLE_CERTIFICATE
+  const signatureKind = env.APPLE_SIGNING_IDENTITY === '-' && !env.APPLE_CERTIFICATE && !localIdentity
     ? 'adhoc' : 'certificate';
-  return { env, signatureKind };
+  return { env, signatureKind, localIdentity };
 }
 
 export function macBuildOptions(args) {
@@ -56,13 +68,28 @@ export function main(args = process.argv.slice(2)) {
   }
   // Do not accept options that bypass or change the verified bundle output.
   const options = macBuildOptions(args);
-  const { env, signatureKind } = macSigningEnvironment(process.env);
+  let discoveredIdentity;
+  if (!process.env.CI && !process.env.APPLE_SIGNING_IDENTITY?.trim() && !process.env.APPLE_CERTIFICATE?.trim()) {
+    const result = spawnSync('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' });
+    if (result.status === 0) discoveredIdentity = localDevelopmentIdentity(result.stdout);
+  }
+  const { env, signatureKind, localIdentity } = macSigningEnvironment(process.env, discoveredIdentity);
   const targetDir = resolve(root, env.CARGO_TARGET_DIR || join(tauriDir, 'target'));
   env.CARGO_TARGET_DIR = targetDir;
   run('pnpm', ['--filter', 'desktop', 'tauri', 'build', ...options.args], env);
   const version = JSON.parse(readFileSync(join(tauriDir, 'tauri.conf.json'), 'utf8')).version;
   const app = join(targetDir, ...(options.target ? [options.target] : []), options.profile, 'bundle', 'macos', 'LightLive.app');
-  run('bash', [join(tauriDir, 'scripts', 'verify-macos-bundle.sh'), app, version, signatureKind], env);
+  const verifier = join(tauriDir, 'scripts', 'verify-macos-bundle.sh');
+  if (localIdentity) {
+    // Tauri creates a complete sealed bundle first. Our dedicated local-only
+    // identity then replaces the outer signature without remote timestamping
+    // or notarization. Nothing here changes TCC or Keychain trust.
+    run('bash', [verifier, app, version, 'adhoc'], env);
+    run('/usr/bin/codesign', ['--force', '--sign', localIdentity, '--options', 'runtime', '--timestamp=none',
+      '--entitlements', join(tauriDir, 'Entitlements.plist'), app], env);
+    console.log(`Signed with ${localDevelopmentName} (local development only; not notarized).`);
+  }
+  run('bash', [verifier, app, version, signatureKind], env);
   console.log(`Verified complete app bundle: ${app}`);
   if (signatureKind === 'adhoc') console.warn('Ad-hoc signatures change when code changes. macOS may require explicit reauthorization of the new app. Do not copy a new binary into an installed app.');
 }

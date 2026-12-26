@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { macSigningEnvironment, macBuildOptions } from './build-desktop.mjs';
+import { macSigningEnvironment, macBuildOptions, localDevelopmentIdentity } from './build-desktop.mjs';
 
 test('local macOS build defaults to explicit ad-hoc signing', () => {
   const input = { PATH: '/bin', APPLE_SIGNING_IDENTITY: '', APPLE_CERTIFICATE: '', APPLE_CERTIFICATE_PASSWORD: '' };
@@ -20,6 +20,20 @@ test('configured certificate or identity is never replaced by ad-hoc', () => {
   const configured = macSigningEnvironment({ APPLE_SIGNING_IDENTITY: 'Developer ID Application: Fixture' });
   assert.equal(configured.signatureKind, 'certificate');
   assert.equal(configured.env.APPLE_SIGNING_IDENTITY, 'Developer ID Application: Fixture');
+});
+
+test('dedicated local identity is discovered exactly and does not override CI or explicit signing', () => {
+  const id = 'A'.repeat(40);
+  const unrelated = 'B'.repeat(40);
+  assert.equal(localDevelopmentIdentity(`  1) ${unrelated} "Other Identity"\n  2) ${id} "LightLive Local Development Signing"\n  2 valid identities found`), id);
+  assert.equal(localDevelopmentIdentity(`  1) ${unrelated} "Other Identity"`), undefined);
+  assert.throws(() => localDevelopmentIdentity(`  1) ${id} "LightLive Local Development Signing"\n  2) ${unrelated} "LightLive Local Development Signing"`), /Multiple/);
+  const local = macSigningEnvironment({}, id);
+  assert.equal(local.localIdentity, id);
+  assert.equal(local.signatureKind, 'certificate');
+  assert.equal(macSigningEnvironment({ CI: 'true' }, id).localIdentity, undefined);
+  assert.equal(macSigningEnvironment({ APPLE_SIGNING_IDENTITY: 'Developer ID' }, id).localIdentity, undefined);
+  assert.equal(macSigningEnvironment({ APPLE_CERTIFICATE: 'fixture' }, id).localIdentity, undefined);
 });
 
 test('verified build selects a complete app and resolves explicit target and profile', () => {
