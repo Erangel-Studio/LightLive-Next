@@ -864,6 +864,17 @@ impl PeerSession {
             .into_iter()
             .filter(|c| c.mime_type.eq_ignore_ascii_case("video/H264"))
             .collect();
+        // The native Mac VideoToolbox H.264 factory advertises packetization-mode=1
+        // constrained-high and constrained-baseline. libwebrtc's combined capability
+        // list otherwise starts with unconstrained OpenH264 software profiles.
+        // Prefer hardware-compatible formats without removing fallback formats,
+        // so peers that cannot decode them still negotiate normally.
+        #[cfg(target_os = "macos")]
+        let h264_codecs = {
+            let mut codecs = h264_codecs;
+            codecs.sort_by_key(|codec| mac_h264_profile_rank(codec.sdp_fmtp_line.as_deref()));
+            codecs
+        };
         if h264_codecs.is_empty() {
             warn!(peer = %self.peer_id, "no H.264 sender codecs reported by libwebrtc");
             return;
@@ -1399,6 +1410,31 @@ impl PeerSession {
     }
 }
 
+/// Lower ranks are VideoToolbox-compatible profiles; keep every other codec
+/// in its original relative order as a cross-platform software fallback.
+#[cfg(any(target_os = "macos", test))]
+fn mac_h264_profile_rank(fmtp: Option<&str>) -> u8 {
+    let mut packetization_mode = None;
+    let mut profile = None;
+    for parameter in fmtp.unwrap_or_default().split(';') {
+        if let Some((key, value)) = parameter.split_once('=') {
+            match key.trim() {
+                "packetization-mode" => packetization_mode = Some(value.trim()),
+                "profile-level-id" => profile = Some(value.trim().to_ascii_lowercase()),
+                _ => {}
+            }
+        }
+    }
+    if packetization_mode != Some("1") {
+        return 2;
+    }
+    match profile.as_deref() {
+        Some(id) if id.starts_with("640c") && id.len() == 6 => 0,
+        Some(id) if id.starts_with("42e0") && id.len() == 6 => 1,
+        _ => 2,
+    }
+}
+
 /// Applies per-viewer bitrate, framerate, resolution downscaling, and degradation preference
 /// directly to a single remote peer's video `RtpSender`.
 fn apply_allocation_to_sender(
@@ -1448,6 +1484,18 @@ fn resolution_scale_for_preset(res: VideoResolution, preset: QualityPresetId) ->
 #[cfg(test)]
 mod resolution_scale_tests {
     use super::*;
+
+    #[test]
+    fn mac_h264_negotiation_prefers_hardware_compatible_formats_without_removing_fallback() {
+        let software_baseline = "profile-level-id=42001f;packetization-mode=1";
+        let mode_zero = "profile-level-id=42e034;packetization-mode=0";
+        let hardware_baseline = "packetization-mode=1;profile-level-id=42e034";
+        let hardware_high = "level-asymmetry-allowed=1; profile-level-id=640C34; packetization-mode=1";
+        let mut formats = vec![software_baseline, mode_zero, hardware_baseline, hardware_high];
+        formats.sort_by_key(|format| mac_h264_profile_rank(Some(format)));
+        assert_eq!(formats, vec![hardware_high, hardware_baseline, software_baseline, mode_zero]);
+        assert_eq!(mac_h264_profile_rank(None), 2);
+    }
 
     #[test]
     fn native_retina_full_quality_and_lower_viewer_caps() {
