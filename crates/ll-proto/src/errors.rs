@@ -35,6 +35,8 @@ pub enum ErrorCode {
     ShareCoordLocked,
     #[serde(rename = "LL_E_SHARE_START_TIMEOUT")]
     ShareStartTimeout,
+    #[serde(rename = "LL_E_ENCODER_UNAVAILABLE")]
+    EncoderUnavailable,
     #[serde(rename = "LL_E_PEER_DTLS_AUTH_FAIL")]
     PeerDtlsAuthFail,
     #[serde(rename = "LL_E_CTRL_CONFLICT_SHARER")]
@@ -99,6 +101,7 @@ impl ErrorCode {
             | SignalingTimeout
             | ShareCoordLocked
             | ShareStartTimeout
+            | EncoderUnavailable
             | PeerDtlsAuthFail
             | CtrlHotkeyConflict
             | CtrlPrivilegeEscalation
@@ -122,6 +125,7 @@ impl ErrorCode {
             ScreenPermDenied => "需要开启系统「屏幕录制」权限才能共享画面",
             ShareCoordLocked => "上一路共享状态未确认结束，为避免画面冲突暂不可直接开启",
             ShareStartTimeout => "启动屏幕共享超时，已回到语音状态",
+            EncoderUnavailable => "Windows hardware encoder unavailable; switch to software encoding",
             PeerDtlsAuthFail => "对端房间密钥校验未通过，已拒绝建立媒体连接",
             CtrlConflictSharer => "当前已有其他成员正在共享屏幕，请先停止或换你共享后再发起控制",
             CtrlCooldown => "对方刚刚拒绝了控制请求，请 60 秒后再试",

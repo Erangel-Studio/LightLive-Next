@@ -523,6 +523,7 @@ export type ErrorCode =
   | "LL_E_SCREEN_PERM_DENIED"
   | "LL_E_SHARE_COORD_LOCKED"
   | "LL_E_SHARE_START_TIMEOUT"
+  | "LL_E_ENCODER_UNAVAILABLE"
   | "LL_E_PEER_DTLS_AUTH_FAIL"
   | "LL_E_CTRL_CONFLICT_SHARER"
   | "LL_E_CTRL_COOLDOWN"
@@ -561,6 +562,7 @@ export const ERROR_MESSAGES_ZH: Record<ErrorCode, string> = {
   LL_E_SCREEN_PERM_DENIED: "需要开启系统「屏幕录制」权限才能共享画面",
   LL_E_SHARE_COORD_LOCKED: "上一路共享状态未确认结束，为避免画面冲突暂不可直接开启",
   LL_E_SHARE_START_TIMEOUT: "启动屏幕共享超时，已回到语音状态",
+  LL_E_ENCODER_UNAVAILABLE: "Windows Ӳ�������ò����ã����л��������������",
   LL_E_PEER_DTLS_AUTH_FAIL: "对端房间密钥校验未通过，已拒绝建立媒体连接",
   LL_E_CTRL_CONFLICT_SHARER: "当前已有其他成员正在共享屏幕，请先停止或换你共享后再发起控制",
   LL_E_CTRL_COOLDOWN: "对方刚刚拒绝了控制请求，请 60 秒后再试",

@@ -1784,6 +1784,19 @@ async fn configure_share_pipeline(
 ) -> Result<(u32, u32), LlError> {
     runtime.reset_share_pipeline(token)?;
     runtime.audio.stop_share_audio().await?;
+    if cfg!(windows)
+        && runtime
+            .settings
+            .read()
+            .map(|s| s.advanced.video_encoder == ll_proto::VideoEncoderPreference::Hardware)
+            .unwrap_or(true)
+        && runtime
+            .real_media
+            .as_ref()
+            .is_some_and(|engine| !engine.advertises_hardware_h264())
+    {
+        return Err(LlError::new(ErrorCode::EncoderUnavailable));
+    }
     let source = runtime.capture.start_capture(kind, id, preset).await?;
     let (w, h) = ll_capture::fit_source_dimensions_to_preset(&source, preset);
     if let Some(engine) = &runtime.real_media {
