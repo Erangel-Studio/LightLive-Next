@@ -172,6 +172,7 @@ struct SentVideoRate {
     last: Option<(Instant, u64)>,
     kbps: u32,
     pair: PairRate,
+    encoder: EncoderRate,
 }
 
 impl SentVideoRate {
@@ -180,6 +181,7 @@ impl SentVideoRate {
         self.last = None;
         self.kbps = 0;
         self.pair = PairRate::default();
+        self.encoder = EncoderRate::default();
     }
 
     fn sample(&mut self, generation: u64, epoch: u32, at: Instant, bytes: u64) -> u32 {
@@ -240,6 +242,36 @@ impl PairRate {
             _ => (None, None),
         };
         self.last = Some((id.to_owned(), at, tx, rx));
+        self.rate
+    }
+}
+
+/// Recent frame/encode-time deltas for the exact primary outbound stream.
+/// Never carry samples across epochs, SSRC/ID changes, counter resets or gaps.
+#[derive(Default)]
+struct EncoderRate {
+    last: Option<(u32, String, Instant, u32, f64)>,
+    rate: (Option<u32>, Option<f64>),
+}
+
+impl EncoderRate {
+    fn sample(&mut self, epoch: u32, id: &str, at: Instant, count: u32, seconds: f64) -> (Option<u32>, Option<f64>) {
+        self.rate = match self.last.as_ref() {
+            Some((old_epoch, old_id, old_at, old_count, old_seconds))
+                if *old_epoch == epoch && old_id == id && count >= *old_count
+                    && seconds.is_finite() && seconds >= *old_seconds => {
+                let elapsed = at.saturating_duration_since(*old_at);
+                if elapsed < Duration::from_millis(100) { return self.rate; }
+                if elapsed <= Duration::from_secs(5) && epoch != 0 {
+                    let frames = count - old_count;
+                    let fps = Some((f64::from(frames) / elapsed.as_secs_f64()).round() as u32);
+                    let mean = (frames > 0).then(|| (seconds - old_seconds) * 1000.0 / f64::from(frames));
+                    (fps, mean)
+                } else { (None, None) }
+            }
+            _ => (None, None),
+        };
+        self.last = Some((epoch, id.to_owned(), at, count, seconds));
         self.rate
     }
 }
@@ -1314,7 +1346,7 @@ impl PeerSession {
             let mut selected = selected_ice_route_details(&stats);
             let connection_type = selected.connection_type.to_owned();
             let rtt_ms = selected.rtt_ms;
-            let encoder_details = outbound.map(|ob| encoder_details(&stats, ob, allocation.as_ref()));
+            let mut encoder_details = outbound.map(|ob| encoder_details(&stats, ob, allocation.as_ref()));
             let mut width = outbound.map_or(0, |ob| ob.outbound.frame_width);
             let mut height = outbound.map_or(0, |ob| ob.outbound.frame_height);
             let mut fps = outbound.map_or(0, |ob| ob.outbound.frames_per_second.round() as u32);
@@ -1367,6 +1399,12 @@ impl PeerSession {
                         } else {
                             rate.pair = PairRate::default();
                         }
+                        if let (Some(ob), Some(details)) = (outbound, encoder_details.as_mut()) {
+                            (details.encoded_fps, details.mean_encode_ms) = rate.encoder.sample(
+                                epoch, &ob.rtc.id, at, ob.outbound.frames_encoded, ob.outbound.total_encode_time);
+                        } else {
+                            rate.encoder = EncoderRate::default();
+                        }
                         rate.sample(generation, epoch, at, video_bytes_sent)
                     } else {
                         0
@@ -1375,7 +1413,16 @@ impl PeerSession {
                     0
                 };
 
-            let quality_state = if limited || loss_pct >= 5.0 || rtt_ms >= 250 {
+            let observed_encoder_shortfall = encoder_details.as_mut().is_some_and(|details| {
+                let measured = details.encoded_fps.unwrap_or(fps);
+                details.fps_below_target = details.sender_target_fps.map(|target| {
+                    target > 0 && measured.saturating_mul(4) < target.saturating_mul(3)
+                });
+                // A static screen is allowed to be quiet. Only call low FPS
+                // degradation when native source produces materially more frames.
+                details.source_fps.is_some_and(|source| source >= 10 && measured.saturating_mul(4) < source.saturating_mul(3))
+            });
+            let quality_state = if limited || observed_encoder_shortfall || loss_pct >= 5.0 || rtt_ms >= 250 {
                 "degraded".to_owned()
             } else if let Some(alloc) = allocation {
                 alloc.quality_state
@@ -1562,6 +1609,10 @@ fn encoder_details(
         sender_scale_down: allocation.map(|alloc| alloc.scale_resolution_down_by),
         source_width: source.map(|src| src.width).filter(|w| *w > 0),
         source_height: source.map(|src| src.height).filter(|h| *h > 0),
+        source_fps: source.map(|src| src.frames_per_second).filter(|fps| fps.is_finite() && *fps > 0.0).map(|fps| fps.round() as u32),
+        encoded_fps: None,
+        mean_encode_ms: None,
+        fps_below_target: None,
     }
 }
 
@@ -1833,6 +1884,19 @@ mod stats_tests {
         assert_eq!(address_kind("192.168.1.1"), IceAddressKind::Private);
         assert_eq!(address_kind("fdfe:dcba::1"), IceAddressKind::Private);
         assert_eq!(address_kind("test.local"), IceAddressKind::Mdns);
+    }
+
+    #[test]
+    fn encoder_rate_uses_recent_frame_and_time_deltas_and_resets() {
+        let mut r = EncoderRate::default();
+        let t = Instant::now();
+        assert_eq!(r.sample(1, "one", t, 100, 2.0), (None, None));
+        let (fps, mean) = r.sample(1, "one", t + Duration::from_secs(1), 120, 2.6);
+        assert_eq!(fps, Some(20));
+        assert!((mean.unwrap() - 30.0).abs() < 0.001);
+        assert_eq!(r.sample(2, "one", t + Duration::from_secs(2), 140, 3.2), (None, None));
+        assert_eq!(r.sample(2, "new", t + Duration::from_secs(3), 1, 0.01), (None, None));
+        assert_eq!(r.sample(2, "new", t + Duration::from_secs(12), 2, 0.02), (None, None));
     }
 
     #[test]

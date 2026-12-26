@@ -759,6 +759,17 @@ pub struct MediaEncoderDetails {
     pub sender_scale_down: Option<f64>,
     pub source_width: Option<u32>,
     pub source_height: Option<u32>,
+    /// Native WebRTC video-source frame rate (not a synthetic capture target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fps: Option<u32>,
+    /// Measured encoded frames/sec and average encoding time over the recent interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_encode_ms: Option<f64>,
+    /// A target shortfall is informative even if a static desktop sends few frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps_below_target: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
