@@ -49,8 +49,9 @@ pub type FrameCallback = Arc<dyn Fn(CapturedRawFrame) + Send + Sync>;
 /// Callback invoked when capture lifecycle events occur (such as source closure).
 pub type CaptureEventCallback = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
 
-/// Computes output dimensions that fit within `(max_w, max_h)` while preserving
-/// the source aspect ratio and rounding down to even dimensions (`>= 2`) for video encoders.
+/// Computes physical output dimensions within the preset while preserving
+/// aspect ratio and even alignment. Ultra retains native non-16:9 sizes inside
+/// its 4K pixel budget and encoder axis limit; other presets use their width/height box.
 pub fn fit_dimensions_to_preset(src_w: u32, src_h: u32, preset: QualityPresetId) -> (u32, u32) {
     let spec = preset.spec();
     let sw = src_w.max(2);
@@ -58,7 +59,7 @@ pub fn fit_dimensions_to_preset(src_w: u32, src_h: u32, preset: QualityPresetId)
     let mw = spec.width.max(2);
     let mh = spec.height.max(2);
 
-    if sw <= mw && sh <= mh {
+    if preset.allows_native_ultra_dimensions(sw, sh) || (sw <= mw && sh <= mh) {
         return (even_floor(sw), even_floor(sh));
     }
 
@@ -90,13 +91,8 @@ pub fn fit_source_dimensions_to_preset(
     };
     let width = to_pixels(source.bounds.width);
     let height = to_pixels(source.bounds.height);
-    // Only macOS Ultra uses the native-fit exception. A 3456×2234 Retina
-    // display is below 4K's total-pixel budget even though taller than 2160.
-    if source.bounds.coord_space == DisplayCoordSpace::MacGlobalPt
-        && preset.allows_native_ultra_dimensions(width, height)
-    {
-        return (even_floor(width), even_floor(height));
-    }
+    // Both OSes use the same physical-frame budget, including WGC's actual
+    // frame dimensions. DPI scale is applied only to macOS logical bounds.
     fit_dimensions_to_preset(width, height, preset)
 }
 
@@ -203,12 +199,19 @@ mod tests {
             fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
             (1728, 1116)
         );
-        // A Windows source with the same physical size retains the normal 16:9 box.
+        // Windows preserves the same physical size within the Ultra budget;
+        // the DPI metadata must neither multiply capture dimensions nor move the source.
         source.bounds.width = 3456;
         source.bounds.height = 2234;
         assert_eq!(
             fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
-            (3340, 2160)
+            (3456, 2234)
+        );
+        assert_eq!(source.bounds.x, -1728);
+        assert_eq!(source.scale_factor_pct, 200);
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Office1080p30),
+            (1670, 1080)
         );
         source.bounds.width = 1728;
         source.bounds.height = 1117;
@@ -219,6 +222,18 @@ mod tests {
             fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
             (1728, 1116)
         );
+    }
+
+    #[test]
+    fn native_ultra_budget_applies_to_actual_win_wgc_physical_frames() {
+        let ultra = QualityPresetId::Ultra4k60;
+        // WGC supplies physical ContentSize independently of DPI metadata.
+        assert_eq!(fit_dimensions_to_preset(3456, 2234, ultra), (3456, 2234));
+        assert_eq!(fit_dimensions_to_preset(2160, 3840, ultra), (2160, 3840));
+        assert_eq!(fit_dimensions_to_preset(3457, 2235, ultra), (3456, 2234));
+        // Exceeding pixel or axis caps falls back to the existing preset box.
+        assert_eq!(fit_dimensions_to_preset(3840, 2400, ultra), (3456, 2160));
+        assert_eq!(fit_dimensions_to_preset(4000, 800, ultra), (3840, 768));
     }
 
     #[test]

@@ -293,9 +293,9 @@ fn resize_bgra(src: &[u8], stride: usize, sw: u32, sh: u32, w: u32, h: u32) -> V
                 dst_row[x * 4..x * 4 + 4].copy_from_slice(&src[s..s + 4]);
             }
         }
-        for px in dst_row.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
+        // Preserve the texture's alpha byte. The video sender converts BGRA
+        // to I420 (which has no alpha), and local preview explicitly emits
+        // opaque RGBA. No second per-pixel pass is needed here.
     }
     dst
 }
@@ -310,8 +310,8 @@ mod tests {
         ];
         assert_eq!(
             resize_bgra(&input, 12, 2, 2, 2, 2),
-            vec![1, 2, 3, 255, 5, 6, 7, 255, 9, 10, 11, 255, 13, 14, 15, 255]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
-        assert_eq!(resize_bgra(&input, 12, 2, 2, 1, 1), vec![1, 2, 3, 255]);
+        assert_eq!(resize_bgra(&input, 12, 2, 2, 1, 1), vec![1, 2, 3, 4]);
     }
 }

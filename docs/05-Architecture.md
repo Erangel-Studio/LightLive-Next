@@ -268,7 +268,7 @@ sequenceDiagram
 | --- | --- | --- | --- |
 | **屏幕 / 窗口采集** | `Windows.Graphics.Capture (WGC)` / `DXGI` | `ScreenCaptureKit`（按需引导“屏幕录制”权限） | DRM 保护窗口黑屏属 OS 限制，诚实提示 |
 | **无回声共享声音** | WASAPI Process Loopback（Win10 2004+ 排自身） | **macOS 15.2+** `ScreenCaptureKit` 单应用音频 | macOS 13.0–15.1 提示暂仅支持画面共享；蓝牙耳机开自带麦触发 HFP 降音质属蓝牙协议限制 |
-| **硬编与窗口渲染** | `libwebrtc` (NVENC/AMF/QSV) + `WebView2 WebCodecs <canvas>` | `libwebrtc` (VideoToolbox) + `WKWebView WebCodecs <canvas>` | 仅铺满轻播所在当前显示器，双屏不占副屏 |
+| **编码与窗口渲染** | 当前 `libwebrtc` OpenH264 软件编码；计划接入硬件 H.264 + `WebView2 WebCodecs <canvas>` | `libwebrtc` (VideoToolbox) + `WKWebView WebCodecs <canvas>` | 仅铺满轻播所在当前显示器，双屏不占副屏 |
 | **键鼠注入与相对鼠标** | ~200 行 `windows-rs` `SendInput` + Tauri `set_cursor_grab` / `WM_INPUT` | ~200 行 `core-graphics` `CGEventPost` + Tauri `set_cursor_grab` / `CGAssociateMouse` | **不承诺操控 UAC 管理员提权窗、安全桌面及反作弊内核拦截游戏**；多屏混合 DPI（含负坐标）须在 PoC-4 实测校准 |
 | **全局急停热键** | `tauri-plugin-global-shortcut` (`Ctrl+Alt+Shift+F10`) | `tauri-plugin-global-shortcut` (`Ctrl+Opt+Shift+F10`) | 注册冲突则 Fail-Closed 拒绝开启远控，保留仅观看 |
 | **锁屏 / 休眠防护** | `WTSRegisterSessionNotification` + `WM_POWERBROADCAST` | `NSWorkspace` 锁屏与休眠事件 | 触发即同步撤销远控并停止共享，退回 L1 |
@@ -303,3 +303,10 @@ sequenceDiagram
 | **PoC-2** | **压缩帧旁路 → `WebCodecs <canvas>` 4K60 渲染** | 验证 Rust `libwebrtc` 旁路压缩 H.264/HEVC 帧（≤1.5 MB/s）经 Tauri 二进制 Channel 喂给 Win `WebView2` & Mac `WKWebView` 的 `WebCodecs VideoDecoder → <canvas>` | 4K60 连续 30 分钟稳定无丢帧、解码上屏 ≤ 8 ms、窗口拖拽缩放/全屏抽屉零错位闪烁 | 若当前 crate 版本未直接暴露压缩帧旁路接口，评估极小范围扩展 `webrtc-sys` 回调（优于折腾透明窗原生渲染） |
 | **PoC-3** | **无回声共享音频 + External ADM 3A 闭环** | Win WASAPI 排自身环回 + Mac 15.2+ SCK 单应用音 + `libwebrtc` External ADM 3A 外放语音实测 + 蓝牙/USB 耳机热插拔切换输出 | 连续 30 分钟无爆音与时钟漂移、外放队友零回声、热插拔切输出 ≤ 50 ms 恢复双轨出声 | 加入自适应环形缓冲重采样器对齐采放频偏 |
 | **PoC-4** | **Rust `RemoteGuard` + 原生相对鼠标锁** | 双屏混合 DPI（如 4K 150% + 左侧负坐标 2K 100%）单屏物理钳制、全局急停热键 Fail-Closed、34px 非抢焦胶囊拦截远端点击、游戏 `WM_INPUT` / `CGAssociateMouse` 视角旋转 | 急停释键 ≤ 20 ms、副屏零越界点击、胶囊区域远端点击 100% 拦截、断网压测零卡键 | 补齐高 DPI 偏移校准公式与中文 IME Unicode 注入兼容测试 |
+
+### Windows 硬件编码实现状态
+
+当前 vendored `webrtc-sys/build.rs` 的 Windows 分支未编入 NVENC / VAAPI / Media Foundation 编码器；不能仅靠 WebRTC 参数或画质预设保证硬编或 4K60。建议下一阶段：
+1. 接入 Media Foundation H.264 硬件 MFT（运行时枚举、验证 D3D11-aware、反馈码率与关键帧请求；硬件缺失或初始化失败时回退 OpenH264），并仅在协商到兼容 H.264 profile/packetization 时选择硬件。
+2. 将 WGC D3D11 纹理优先通过 GPU 转换成 NV12 并直接送硬件编码，避免高分辨率 GPU→CPU→I420 往返；保留当前兼容路径，不替换被选中的捕获源。
+3. 在物理 Windows NVIDIA / AMD / Intel GPU 上验证动态屏幕 4K60、1440p60、画质切换、端到端延迟、丢帧及热插拔，并记录真实 encoderImplementation / powerEfficientEncoder。GitHub hosted Windows 编译与软件解码测试不能代替物理 GPU 验收。

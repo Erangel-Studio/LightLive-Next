@@ -20,6 +20,9 @@ use crate::backend::{
     CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, FrameCallback,
 };
 
+// WGC sends a native Closed event for the exact GraphicsCaptureItem, checked
+// on every capture attempt. Win32 enumeration is only a supplementary check.
+const SOURCE_LIVENESS_INTERVAL: Duration = Duration::from_millis(250);
 const MONITORINFOF_PRIMARY: u32 = 1;
 const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
@@ -409,11 +412,29 @@ impl CaptureOsBackend for WinWgcBackend {
             };
             let started = Instant::now();
             let mut next = Instant::now();
+            let mut next_liveness_check = next;
             while !loop_stop.load(Ordering::Acquire) {
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
                 next = Instant::now() + frame_interval;
                 if loop_stop.load(Ordering::Acquire) {
                     break;
+                }
+                // Do not enumerate displays or query HWND on every video frame.
+                // WGC itself still checks its native Closed event on every attempt.
+                // An injected frame tap has no native closure callback, so it
+                // retains the per-frame Win32 liveness check.
+                if tap.is_some() || Instant::now() >= next_liveness_check {
+                    next_liveness_check = Instant::now() + SOURCE_LIVENESS_INTERVAL;
+                    if !Self::is_source_alive(&target_source) {
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(Err(LlError::new(ErrorCode::InvalidState)));
+                        } else {
+                            on_event(CaptureEvent::SourceClosed {
+                                source_id: target_source.id.clone(),
+                            });
+                        }
+                        break;
+                    }
                 }
                 let timestamp_us = started.elapsed().as_micros() as u64 + 1;
                 let result = if let Some(tap) = tap.as_ref() {
@@ -423,6 +444,14 @@ impl CaptureOsBackend for WinWgcBackend {
                         .as_mut()
                         .expect("WGC native stream")
                         .next_frame(preset, timestamp_us)
+                };
+                let result = if capture.as_ref().is_some_and(|c| c.is_closed()) {
+                    Err(LlError::with_detail(
+                        ErrorCode::InvalidState,
+                        "capture source closed",
+                    ))
+                } else {
+                    result
                 };
                 match result {
                     Ok(Some(frame)) => {
@@ -447,16 +476,6 @@ impl CaptureOsBackend for WinWgcBackend {
                         }
                         break;
                     }
-                }
-                if !Self::is_source_alive(&target_source) {
-                    if let Some(tx) = ready.take() {
-                        let _ = tx.send(Err(LlError::new(ErrorCode::InvalidState)));
-                    } else {
-                        on_event(CaptureEvent::SourceClosed {
-                            source_id: target_source.id.clone(),
-                        });
-                    }
-                    break;
                 }
             }
         });
