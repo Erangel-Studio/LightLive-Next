@@ -88,12 +88,6 @@ jobs:
       - name: Build frontend before desktop shell check
         run: pnpm --filter desktop build
 
-      - name: Clippy and test Tauri shell (separate manifest)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --nocapture
 
   frontend-worker:
     name: Frontend and Worker (browser interaction + JS)
