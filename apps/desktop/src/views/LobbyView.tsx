@@ -4,7 +4,6 @@ import {
   Eye,
   EyeOff,
   HelpCircle,
-  KeyRound,
   RefreshCw,
   SlidersHorizontal,
 } from "lucide-react";
@@ -140,7 +139,7 @@ export function LobbyView() {
     <div className="ll-shell">
       <header className="ll-topbar">
         <div className="ll-topbar-group">
-          <KeyRound size={18} strokeWidth={1.75} style={{ color: "var(--ll-accent)" }} aria-hidden="true" />
+          <img className="ll-brand-mark" src="/lightlive-logo.png" alt="" aria-hidden="true" />
           <span style={{ fontSize: "var(--ll-text-lg)", fontWeight: "var(--ll-weight-semibold)" }}>
             轻播
           </span>

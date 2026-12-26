@@ -1679,3 +1679,11 @@ textarea {
   font-size: var(--ll-text-xs);
   font-weight: var(--ll-weight-semibold);
 }
+
+.ll-brand-mark {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  flex: none;
+}
+
