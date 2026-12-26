@@ -64,47 +64,52 @@ fn main() {
     }
 
     let mut builder = cxx_build::bridges(rust_files);
+    let mut rerun_files = Vec::<PathBuf>::new();
 
-    builder.files(&[
-        "src/peer_connection.cpp",
-        "src/peer_connection_factory.cpp",
-        "src/audio_device_controller.cpp",
-        "src/media_stream.cpp",
-        "src/media_stream_track.cpp",
-        "src/audio_track.cpp",
-        "src/video_track.cpp",
-        "src/data_channel.cpp",
-        "src/jsep.cpp",
-        "src/candidate.cpp",
-        "src/rtp_receiver.cpp",
-        "src/rtp_sender.cpp",
-        "src/rtp_transceiver.cpp",
-        "src/rtp_parameters.cpp",
-        "src/rtc_error.cpp",
-        "src/webrtc.cpp",
-        "src/video_frame.cpp",
-        "src/video_frame_buffer.cpp",
-        "src/dmabuf_video_frame_buffer.cpp",
-        "src/encoded_video_frame_buffer.cpp",
-        "src/video_encoder_factory.cpp",
-        "src/passthrough_video_encoder.cpp",
-        "src/video_decoder_factory.cpp",
-        "src/encoded_decoder_tap.cpp",
-        "src/synthetic_audio_device.cpp",
-        "src/adm_proxy.cpp",
-        "src/audio_resampler.cpp",
-        "src/frame_cryptor.cpp",
-        "src/global_task_queue.cpp",
-        "src/prohibit_libsrtp_initialization.cpp",
-        "src/apm.cpp",
-        "src/audio_mixer.cpp",
-        "src/av1_bitstream.cpp",
-        "src/packet_trailer.cpp",
-        "src/packet_trailer_av1.cpp",
-    ]);
+    add_files(
+        &mut builder,
+        &mut rerun_files,
+        &[
+            "src/peer_connection.cpp",
+            "src/peer_connection_factory.cpp",
+            "src/audio_device_controller.cpp",
+            "src/media_stream.cpp",
+            "src/media_stream_track.cpp",
+            "src/audio_track.cpp",
+            "src/video_track.cpp",
+            "src/data_channel.cpp",
+            "src/jsep.cpp",
+            "src/candidate.cpp",
+            "src/rtp_receiver.cpp",
+            "src/rtp_sender.cpp",
+            "src/rtp_transceiver.cpp",
+            "src/rtp_parameters.cpp",
+            "src/rtc_error.cpp",
+            "src/webrtc.cpp",
+            "src/video_frame.cpp",
+            "src/video_frame_buffer.cpp",
+            "src/dmabuf_video_frame_buffer.cpp",
+            "src/encoded_video_frame_buffer.cpp",
+            "src/video_encoder_factory.cpp",
+            "src/passthrough_video_encoder.cpp",
+            "src/video_decoder_factory.cpp",
+            "src/encoded_decoder_tap.cpp",
+            "src/synthetic_audio_device.cpp",
+            "src/adm_proxy.cpp",
+            "src/audio_resampler.cpp",
+            "src/frame_cryptor.cpp",
+            "src/global_task_queue.cpp",
+            "src/prohibit_libsrtp_initialization.cpp",
+            "src/apm.cpp",
+            "src/audio_mixer.cpp",
+            "src/av1_bitstream.cpp",
+            "src/packet_trailer.cpp",
+            "src/packet_trailer_av1.cpp",
+        ],
+    );
 
     if is_desktop {
-        builder.file("src/desktop_capturer.cpp");
+        add_file(&mut builder, &mut rerun_files, "src/desktop_capturer.cpp");
     }
 
     let webrtc_dir = webrtc_sys_build::webrtc_dir();
@@ -113,6 +118,8 @@ fn main() {
 
     if !webrtc_dir.exists() {
         webrtc_sys_build::download_webrtc().unwrap();
+    } else if env::var_os("LK_CUSTOM_WEBRTC").is_some() {
+        validate_custom_webrtc_dir(&webrtc_dir, &target_os);
     }
 
     builder.includes(&[
@@ -162,6 +169,11 @@ fn main() {
             //println!("cargo:rustc-link-lib=dylib=va");
             //println!("cargo:rustc-link-lib=dylib=va_win32");
 
+            add_file(
+                &mut builder,
+                &mut rerun_files,
+                "src/windows/mf_h264_encoder_factory.cpp",
+            );
             builder
                 //.include("./vaapi-windows/DirectX-Headers-1.0/include")
                 //.include(path::PathBuf::from("./vaapi-windows/x64/include"))
@@ -171,7 +183,6 @@ fn main() {
                 //.file("src/vaapi/vaapi_encoder_factory.cpp")
                 //.file("src/vaapi/h264_encoder_impl.cpp")
                 .flag("/std:c++20")
-                .file("src/windows/mf_h264_encoder_factory.cpp")
                 //.flag("/wd4819")
                 //.flag("/wd4068")
                 .flag("/EHsc");
@@ -182,7 +193,7 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=pthread");
             println!("cargo:rustc-link-lib=dylib=m");
 
-            configure_hermetic_libcxx(&mut builder, &webrtc_include);
+            configure_hermetic_libcxx(&mut builder, &mut rerun_files, &webrtc_include);
 
             // In order to avoid any ABI mismatches we use the sysroot's headers.
             add_gio_headers(&mut builder);
@@ -197,6 +208,7 @@ fn main() {
 
             add_lazy_load_so(
                 &mut builder,
+                &mut rerun_files,
                 "desktop_capturer",
                 ["drm", "gbm", "X11", "Xfixes", "Xdamage", "Xrandr", "Xcomposite", "Xext"]
                     .map(String::from)
@@ -210,16 +222,22 @@ fn main() {
                 if let Some(libva_include) = pkg_config::get_variable("libva", "includedir").ok() {
                     // Do not use pkg_config::probe_library because libva is dlopened
                     // and pkg_config::probe_library would link it.
-                    builder
-                        .include(libva_include)
-                        .file("src/vaapi/vaapi_display_drm.cpp")
-                        .file("src/vaapi/vaapi_h264_encoder_wrapper.cpp")
-                        .file("src/vaapi/vaapi_encoder_factory.cpp")
-                        .file("src/vaapi/h264_encoder_impl.cpp")
-                        .flag("-DUSE_VAAPI_VIDEO_CODEC=1");
+                    builder.include(libva_include);
+                    add_files(
+                        &mut builder,
+                        &mut rerun_files,
+                        &[
+                            "src/vaapi/vaapi_display_drm.cpp",
+                            "src/vaapi/vaapi_h264_encoder_wrapper.cpp",
+                            "src/vaapi/vaapi_encoder_factory.cpp",
+                            "src/vaapi/h264_encoder_impl.cpp",
+                        ],
+                    );
+                    builder.flag("-DUSE_VAAPI_VIDEO_CODEC=1");
 
                     add_lazy_load_so(
                         &mut builder,
+                        &mut rerun_files,
                         "vaapi",
                         ["va", "va-drm"].map(String::from).to_vec(),
                     );
@@ -238,17 +256,21 @@ fn main() {
                 if jetson_mmapi_include.exists() {
                     let jetson_classes_dir = jetson_mmapi_dir.join("samples/common/classes");
 
-                    builder
-                        .include(&jetson_mmapi_include)
-                        .include("src/jetson")
-                        .file("src/jetson/jetson_mmapi_encoder.cpp")
-                        .file("src/jetson/jetson_plane_layout.cpp")
-                        .file("src/jetson/jetson_runtime_loader.cpp")
-                        .file("src/jetson/h264_encoder_impl.cpp")
-                        .file("src/jetson/h265_encoder_impl.cpp")
-                        .file("src/jetson/av1_encoder_impl.cpp")
-                        .file("src/jetson/jetson_encoder_factory.cpp")
-                        .flag("-DUSE_JETSON_VIDEO_CODEC=1");
+                    builder.include(&jetson_mmapi_include).include("src/jetson");
+                    add_files(
+                        &mut builder,
+                        &mut rerun_files,
+                        &[
+                            "src/jetson/jetson_mmapi_encoder.cpp",
+                            "src/jetson/jetson_plane_layout.cpp",
+                            "src/jetson/jetson_runtime_loader.cpp",
+                            "src/jetson/h264_encoder_impl.cpp",
+                            "src/jetson/h265_encoder_impl.cpp",
+                            "src/jetson/av1_encoder_impl.cpp",
+                            "src/jetson/jetson_encoder_factory.cpp",
+                        ],
+                    );
+                    builder.flag("-DUSE_JETSON_VIDEO_CODEC=1");
 
                     let mmapi_sources = [
                         "NvElement.cpp",
@@ -262,7 +284,7 @@ fn main() {
                     for src in &mmapi_sources {
                         let src_path = jetson_classes_dir.join(src);
                         if src_path.exists() {
-                            builder.file(&src_path);
+                            add_file(&mut builder, &mut rerun_files, src_path);
                         } else {
                             println!(
                                 "cargo:warning=Jetson MMAPI source not found: {}",
@@ -277,6 +299,7 @@ fn main() {
                     // where those libraries are absent.
                     add_lazy_load_so(
                         &mut builder,
+                        &mut rerun_files,
                         "jetson",
                         ["v4l2", "nvbufsurface"].map(String::from).to_vec(),
                     );
@@ -295,23 +318,31 @@ fn main() {
                     builder
                         .include(cuda_include_dir)
                         .flag("-Isrc/nvidia/NvCodec/include")
-                        .flag("-Isrc/nvidia/NvCodec/NvCodec")
-                        .file("src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.cpp")
-                        .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoder.cpp")
-                        .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoderCuda.cpp")
-                        .file("src/nvidia/h264_encoder_impl.cpp")
-                        .file("src/nvidia/h265_encoder_impl.cpp")
-                        .file("src/nvidia/av1_encoder_impl.cpp")
-                        .file("src/nvidia/h264_decoder_impl.cpp")
-                        .file("src/nvidia/h265_decoder_impl.cpp")
-                        .file("src/nvidia/nvidia_decoder_factory.cpp")
-                        .file("src/nvidia/nvidia_encoder_factory.cpp")
-                        .file("src/nvidia/cuda_context.cpp")
+                        .flag("-Isrc/nvidia/NvCodec/NvCodec");
+                    add_files(
+                        &mut builder,
+                        &mut rerun_files,
+                        &[
+                            "src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.cpp",
+                            "src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoder.cpp",
+                            "src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoderCuda.cpp",
+                            "src/nvidia/h264_encoder_impl.cpp",
+                            "src/nvidia/h265_encoder_impl.cpp",
+                            "src/nvidia/av1_encoder_impl.cpp",
+                            "src/nvidia/h264_decoder_impl.cpp",
+                            "src/nvidia/h265_decoder_impl.cpp",
+                            "src/nvidia/nvidia_decoder_factory.cpp",
+                            "src/nvidia/nvidia_encoder_factory.cpp",
+                            "src/nvidia/cuda_context.cpp",
+                        ],
+                    );
+                    builder
                         .flag("-Wno-deprecated-declarations")
                         .flag("-DUSE_NVIDIA_VIDEO_CODEC=1");
 
                     add_lazy_load_so(
                         &mut builder,
+                        &mut rerun_files,
                         "nvidia",
                         ["cuda", "nvcuvid"].map(String::from).to_vec(),
                     );
@@ -347,9 +378,12 @@ fn main() {
 
             configure_darwin_sysroot(&mut builder);
 
+            add_files(
+                &mut builder,
+                &mut rerun_files,
+                &["src/objc_video_factory.mm", "src/objc_video_frame_buffer.mm"],
+            );
             builder
-                .file("src/objc_video_factory.mm")
-                .file("src/objc_video_frame_buffer.mm")
                 .flag("-stdlib=libc++")
                 .flag("-std=c++20")
                 .flag("-Wno-nullability-completeness");
@@ -376,10 +410,12 @@ fn main() {
 
             configure_darwin_sysroot(&mut builder);
 
-            builder
-                .file("src/objc_video_factory.mm")
-                .file("src/objc_video_frame_buffer.mm")
-                .flag("-std=c++20");
+            add_files(
+                &mut builder,
+                &mut rerun_files,
+                &["src/objc_video_factory.mm", "src/objc_video_frame_buffer.mm"],
+            );
+            builder.flag("-std=c++20");
         }
         "android" => {
             webrtc_sys_build::configure_jni_symbols().unwrap();
@@ -390,12 +426,17 @@ fn main() {
             println!("cargo:rustc-link-lib=c++abi");
 
             configure_android_sysroot(&mut builder);
-            builder
-                .file("src/android.cpp")
-                // Provides a weak stub for std::__ndk1::__hash_memory, which
-                // was removed from libc++_static.a exports in NDK r28.
-                .file("src/ndk_compat.cpp")
-                .flag("-std=c++20");
+            add_files(
+                &mut builder,
+                &mut rerun_files,
+                &[
+                    "src/android.cpp",
+                    // Provides a weak stub for std::__ndk1::__hash_memory, which
+                    // was removed from libc++_static.a exports in NDK r28.
+                    "src/ndk_compat.cpp",
+                ],
+            );
+            builder.flag("-std=c++20");
         }
         _ => {
             panic!("Unsupported target, {}", target_os);
@@ -406,16 +447,46 @@ fn main() {
     builder.define("LIVEKIT_TEST", None);
     builder.warnings(false).compile("webrtcsys-cxx");
 
-    for entry in glob::glob("./src/**/*.cpp").unwrap() {
-        println!("cargo:rerun-if-changed={}", entry.unwrap().display());
-    }
-
-    for entry in glob::glob("./src/**/*.mm").unwrap() {
-        println!("cargo:rerun-if-changed={}", entry.unwrap().display());
+    // Track only the sources compiled for the active target, plus local
+    // headers (including src/*.h such as av1_bitstream.h) and ninja defines.
+    for path in rerun_files {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 
     for entry in glob::glob("./include/**/*.h").unwrap() {
         println!("cargo:rerun-if-changed={}", entry.unwrap().display());
+    }
+
+    for entry in glob::glob("./src/*.h").unwrap() {
+        println!("cargo:rerun-if-changed={}", entry.unwrap().display());
+    }
+
+    if target_os == "windows" {
+        for entry in glob::glob("./src/windows/**/*.h").unwrap() {
+            println!("cargo:rerun-if-changed={}", entry.unwrap().display());
+        }
+    }
+
+    if target_os == "linux" {
+        for pattern in [
+            "./src/nvidia/**/*.h",
+            "./src/vaapi/**/*.h",
+            "./src/jetson/**/*.h",
+        ] {
+            for entry in glob::glob(pattern).unwrap() {
+                println!("cargo:rerun-if-changed={}", entry.unwrap().display());
+            }
+        }
+    }
+
+    let mut ninja_files = vec![webrtc_dir.join("webrtc.ninja")];
+    if target_os != "android" {
+        ninja_files.push(webrtc_dir.join("desktop_capture.ninja"));
+    }
+    for ninja in ninja_files {
+        if ninja.exists() {
+            println!("cargo:rerun-if-changed={}", ninja.display());
+        }
     }
 
     if target_os.as_str() == "android" {
@@ -487,7 +558,42 @@ fn configure_android_sysroot(builder: &mut cc::Build) {
     builder.flag(format!("-isysroot{}", sysroot.display()).as_str());
 }
 
-fn add_lazy_load_so(builder: &mut cc::Build, name: &str, libraries: Vec<String>) {
+fn add_file(builder: &mut cc::Build, rerun_files: &mut Vec<PathBuf>, path: impl Into<PathBuf>) {
+    let path = path.into();
+    builder.file(&path);
+    rerun_files.push(path);
+}
+
+fn add_files(builder: &mut cc::Build, rerun_files: &mut Vec<PathBuf>, paths: &[&str]) {
+    for path in paths {
+        add_file(builder, rerun_files, *path);
+    }
+}
+
+fn validate_custom_webrtc_dir(webrtc_dir: &Path, target_os: &str) {
+    let lib_dir = webrtc_dir.join("lib");
+    let has_static_lib = lib_dir.join("libwebrtc.a").is_file() || lib_dir.join("webrtc.lib").is_file();
+    let has_include = webrtc_dir.join("include").is_dir();
+    let has_webrtc_ninja = webrtc_dir.join("webrtc.ninja").is_file();
+    let has_desktop_ninja =
+        target_os == "android" || webrtc_dir.join("desktop_capture.ninja").is_file();
+
+    if !(has_static_lib && has_include && has_webrtc_ninja && has_desktop_ninja) {
+        panic!(
+            "LK_CUSTOM_WEBRTC ({}) is incomplete; expected lib/libwebrtc.a or lib/webrtc.lib, \
+             include/, webrtc.ninja{}.",
+            webrtc_dir.display(),
+            if target_os == "android" { "" } else { ", and desktop_capture.ninja" }
+        );
+    }
+}
+
+fn add_lazy_load_so(
+    builder: &mut cc::Build,
+    rerun_files: &mut Vec<PathBuf>,
+    name: &str,
+    libraries: Vec<String>,
+) {
     let target_arch = webrtc_sys_build::target_arch();
     for lib_name in libraries {
         let mut arch_dir = "x86_64-linux-gnu";
@@ -508,7 +614,8 @@ fn add_lazy_load_so(builder: &mut cc::Build, name: &str, libraries: Vec<String>)
             + "/lib"
             + &lib_name
             + ".so.tramp.S";
-        builder.file(implib_file_c_name).file(implib_file_asm_name);
+        add_file(builder, rerun_files, implib_file_c_name);
+        add_file(builder, rerun_files, implib_file_asm_name);
     }
 }
 
@@ -522,7 +629,11 @@ fn add_lazy_load_so(builder: &mut cc::Build, name: &str, libraries: Vec<String>)
 ///
 /// Mirrors the flags in the WebRTC checkout's `build/config/c++/BUILD.gn`. The
 /// matching `_LIBCPP_*` defines come from webrtc.ninja via `webrtc_defines()`.
-fn configure_hermetic_libcxx(builder: &mut cc::Build, webrtc_include: &path::Path) {
+fn configure_hermetic_libcxx(
+    builder: &mut cc::Build,
+    rerun_files: &mut Vec<PathBuf>,
+    webrtc_include: &path::Path,
+) {
     let libcxx = webrtc_include.join("third_party/libc++/src/include");
     let libcxxabi = webrtc_include.join("third_party/libc++abi/src/include");
     if !libcxx.join("span").exists() {
@@ -576,7 +687,7 @@ fn configure_hermetic_libcxx(builder: &mut cc::Build, webrtc_include: &path::Pat
         .parent()
         .and_then(path::Path::parent)
         .expect("unexpected DEP_CXXBRIDGE1_HEADER layout");
-    builder.file(cxx_root.join("src/cxx.cc"));
+    add_file(builder, rerun_files, cxx_root.join("src/cxx.cc"));
 }
 
 /// The hermetic libc++ tracks LLVM trunk, so it freely uses builtins that only

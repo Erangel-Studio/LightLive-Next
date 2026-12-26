@@ -97,9 +97,10 @@ pnpm build:desktop:local
 
 - 前端：仍运行 TypeScript 检查与 Vite 构建；仅在文件路径或内容变化时替换 `dist`，避免 Tauri 因时间戳变化而无效重编。
 - Rust：默认使用独立持久目录 `apps/desktop/src-tauri/target/local-incremental`，启用 release 增量编译，以缩短反复修改代码后的打包时间。
-- WebRTC C++：若本机已安装 `sccache`（macOS 可用 `brew install sccache`），自动使用它缓存 clang++ 编译的桥接单元；没有缓存工具则正常编译。已预编译的 libwebrtc 静态库保持不变。
+- WebRTC C++：若本机已安装 `sccache`（macOS 可用 `brew install sccache`），自动使用它缓存 clang++ 编译的桥接单元并设置 `SCCACHE_BASEDIRS`（默认为当前 `CARGO_TARGET_DIR`），使跨 target 目录也能命中缓存；没有缓存工具则正常编译。
+- 官方 `libwebrtc` 预编译包：按 `triple + WEBRTC_TAG`（读取自 `Cargo.lock` 锁定的 `webrtc-sys-build`）复用 `~/Library/Caches/LightLive/webrtc/` 下已校验完整的官方静态库与头文件（通过既有的 `LK_CUSTOM_WEBRTC`），避免新 `CARGO_TARGET_DIR` 或切换 profile 时重复下载/解压；首次缺失时仍走 `webrtc-sys-build` 原有下载，成功后克隆一份写入共享缓存。
 
-首次使用会建立独立缓存，可能需要完整编译。后续无需重复配置；显式设置的 `CARGO_TARGET_DIR`、`CARGO_PROFILE_RELEASE_INCREMENTAL` 和 `CXX` 仍优先。可用 `CXX=/usr/bin/clang++ pnpm build:desktop:local` 禁用新增 C++ 缓存。切换编译设置可能触发一次重编。
+首次使用会建立独立缓存，可能需要完整编译。后续无需重复配置；显式设置的 `CARGO_TARGET_DIR`、`CARGO_PROFILE_RELEASE_INCREMENTAL`、`CXX`、`SCCACHE_BASEDIRS` 和 `LK_CUSTOM_WEBRTC` 仍优先。可用 `CXX=/usr/bin/clang++ pnpm build:desktop:local` 禁用新增 C++ 缓存。切换编译设置可能触发一次重编。
 
 快速模式仅用于 macOS 本地功能测试，仍进行完整应用签名验证；正式发布和性能验收使用正常 release（`pnpm build:desktop`），CI 与默认 Rust 工具链保持不变。
 

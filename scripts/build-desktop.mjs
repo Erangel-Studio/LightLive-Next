@@ -1,10 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const tauriDir = join(root, 'apps', 'desktop', 'src-tauri');
+const webrtcCacheManifest = '.lightlive-webrtc-cache.json';
 
 const localDevelopmentName = 'LightLive Local Development Signing';
 
@@ -59,16 +61,164 @@ export function macBuildOptions(args) {
   return { target, profile, localFast, args: ['--bundles', 'app', ...(target ? ['--target', target] : []), ...(profile === 'debug' ? ['--debug'] : []), ...config] };
 }
 
+function lockedPackageVersion(lockText, pkgName) {
+  const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = lockText.match(new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "${escaped}"\\r?\\nversion = "([^"]+)"`));
+  return match?.[1];
+}
+
+function readRegularFileIfPresent(filePath) {
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.size <= 0) return undefined;
+    return st;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveWebrtcCacheSpec({
+  target,
+  env = {},
+  cargoLockPath = join(tauriDir, 'Cargo.lock'),
+  cargoHome = env.CARGO_HOME || join(homedir(), '.cargo'),
+  platform = process.platform,
+  arch = process.arch,
+  cacheRoot = join(homedir(), 'Library', 'Caches', 'LightLive', 'webrtc'),
+} = {}) {
+  if (platform !== 'darwin' || target === 'universal-apple-darwin') return undefined;
+  const cpu = target === 'aarch64-apple-darwin'
+    ? 'arm64'
+    : target === 'x86_64-apple-darwin'
+      ? 'x64'
+      : target
+        ? undefined
+        : arch === 'arm64'
+          ? 'arm64'
+          : arch === 'x64'
+            ? 'x64'
+            : undefined;
+  if (!cpu) return undefined;
+  if (!existsSync(cargoLockPath)) return undefined;
+  const webrtcSysBuildVersion = lockedPackageVersion(readFileSync(cargoLockPath, 'utf8'), 'webrtc-sys-build');
+  if (!webrtcSysBuildVersion) return undefined;
+
+  const registrySrc = join(cargoHome, 'registry', 'src');
+  if (!existsSync(registrySrc)) return undefined;
+  const tags = new Set();
+  for (const entry of readdirSync(registrySrc)) {
+    const libRs = join(registrySrc, entry, `webrtc-sys-build-${webrtcSysBuildVersion}`, 'src', 'lib.rs');
+    if (!existsSync(libRs)) continue;
+    const match = readFileSync(libRs, 'utf8').match(/pub const WEBRTC_TAG:\s*&str\s*=\s*"([^"]+)";/);
+    if (match?.[1]) tags.add(match[1]);
+  }
+  if (tags.size !== 1) return undefined;
+  const [tag] = tags;
+  const isDebug = env.LK_DEBUG_WEBRTC === 'true';
+  const triple = `mac-${cpu}-${isDebug ? 'debug' : 'release'}`;
+  return {
+    triple,
+    tag,
+    webrtcSysBuildVersion,
+    targetOs: 'mac',
+    targetCpu: cpu,
+    isDebug,
+    dir: join(cacheRoot, `${triple}-${tag}`, triple),
+  };
+}
+
+export function isValidPrebuiltWebrtc(dir, spec) {
+  if (!dir || !spec) return false;
+  try {
+    if (!lstatSync(dir).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  const libStat = readRegularFileIfPresent(join(dir, 'lib', 'libwebrtc.a'));
+  const webrtcNinja = readRegularFileIfPresent(join(dir, 'webrtc.ninja'));
+  const desktopNinja = readRegularFileIfPresent(join(dir, 'desktop_capture.ninja'));
+  const probeHeader = readRegularFileIfPresent(join(dir, 'include', 'api', 'peer_connection_interface.h'));
+  const argsGnStat = readRegularFileIfPresent(join(dir, 'args.gn'));
+  if (!libStat || !webrtcNinja || !desktopNinja || !probeHeader || !argsGnStat) return false;
+
+  const argsGn = readFileSync(join(dir, 'args.gn'), 'utf8');
+  if (!new RegExp(`^target_os = "${spec.targetOs}"$`, 'm').test(argsGn)) return false;
+  if (!new RegExp(`^target_cpu = "${spec.targetCpu}"$`, 'm').test(argsGn)) return false;
+  if (!new RegExp(`^is_debug = ${spec.isDebug}$`, 'm').test(argsGn)) return false;
+
+  const manifestPath = join(dir, webrtcCacheManifest);
+  if (existsSync(manifestPath)) {
+    if (!readRegularFileIfPresent(manifestPath)) return false;
+    try {
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      if (manifest.webrtcTag !== spec.tag) return false;
+      if (manifest.triple !== spec.triple) return false;
+      if (manifest.webrtcSysBuildVersion !== spec.webrtcSysBuildVersion) return false;
+      if (manifest.libwebrtcBytes !== libStat.size) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function seedPrebuiltWebrtcCache(targetDir, options, spec, { clone = (src, dst) => spawnSync('/bin/cp', ['-cR', src, dst], { stdio: 'pipe' }) } = {}) {
+  if (!spec || isValidPrebuiltWebrtc(spec.dir, spec)) return false;
+  const scratchRoot = join(targetDir, ...(options.target ? [options.target] : []), options.profile, 'build', 'scratch');
+  if (!existsSync(scratchRoot)) return false;
+  let source;
+  for (const hash of readdirSync(scratchRoot)) {
+    const candidate = join(scratchRoot, hash, 'out', 'livekit_webrtc', 'livekit', `${spec.triple}-${spec.tag}`, spec.triple);
+    if (isValidPrebuiltWebrtc(candidate, spec)) {
+      source = candidate;
+      break;
+    }
+  }
+  if (!source) return false;
+
+  const parent = dirname(spec.dir);
+  const tmp = join(parent, `.${spec.triple}.tmp-${process.pid}-${Date.now()}`);
+  try {
+    mkdirSync(parent, { recursive: true });
+    const result = clone(source, tmp);
+    if (result.error || result.status !== 0) {
+      throw result.error || new Error(`cp exited with status ${result.status}`);
+    }
+    if (!isValidPrebuiltWebrtc(tmp, spec)) {
+      throw new Error('cloned libwebrtc cache failed verification');
+    }
+    const libwebrtcBytes = lstatSync(join(tmp, 'lib', 'libwebrtc.a')).size;
+    writeFileSync(
+      join(tmp, webrtcCacheManifest),
+      `${JSON.stringify({ webrtcTag: spec.tag, triple: spec.triple, webrtcSysBuildVersion: spec.webrtcSysBuildVersion, libwebrtcBytes }, null, 2)}\n`,
+    );
+    renameSync(tmp, spec.dir);
+    return true;
+  } catch (error) {
+    rmSync(tmp, { recursive: true, force: true });
+    if (isValidPrebuiltWebrtc(spec.dir, spec)) return false;
+    console.warn(`Warning: failed to seed shared libwebrtc cache (${spec.dir}): ${error.message}`);
+    return false;
+  }
+}
+
 // Keep the fast local artifacts separate from formal release builds. Explicit
 // settings still take precedence, and a missing optional cache is harmless.
-export function localBuildEnvironment(input, options, sccachePath) {
+export function localBuildEnvironment(input, options, sccachePath, cacheSpec) {
   const env = { ...input };
   if (!options.localFast) return env;
   if (env.CI) throw new Error('Local fast build is not intended for CI or distribution');
-  env.CARGO_TARGET_DIR ||= join(tauriDir, 'target', 'local-incremental');
+  env.CARGO_TARGET_DIR = resolve(root, env.CARGO_TARGET_DIR || join(tauriDir, 'target', 'local-incremental'));
   if (options.profile === 'release') env.CARGO_PROFILE_RELEASE_INCREMENTAL ??= 'true';
   if (!env.CXX && sccachePath && !/\s/.test(sccachePath)) {
     env.CXX = `${sccachePath} /usr/bin/clang++`;
+  }
+  const usesSccache = Boolean(sccachePath) || /\bsccache\b/i.test(env.CXX || '');
+  if (usesSccache && !env.SCCACHE_BASEDIRS) {
+    env.SCCACHE_BASEDIRS = env.CARGO_TARGET_DIR;
+  }
+  if (!env.LK_CUSTOM_WEBRTC && cacheSpec && isValidPrebuiltWebrtc(cacheSpec.dir, cacheSpec)) {
+    env.LK_CUSTOM_WEBRTC = cacheSpec.dir;
   }
   return env;
 }
@@ -98,11 +248,22 @@ export function main(args = process.argv.slice(2)) {
     const result = spawnSync('/usr/bin/which', ['sccache'], { encoding: 'utf8' });
     if (result.status === 0) sccachePath = result.stdout.trim();
   }
-  const buildEnv = localBuildEnvironment(process.env, options, sccachePath);
+  const cacheSpec = options.localFast && !process.env.LK_CUSTOM_WEBRTC
+    ? resolveWebrtcCacheSpec({ target: options.target, env: process.env })
+    : undefined;
+  const buildEnv = localBuildEnvironment(process.env, options, sccachePath, cacheSpec);
   const { env, signatureKind, localIdentity } = macSigningEnvironment(buildEnv, discoveredIdentity);
   const targetDir = resolve(root, env.CARGO_TARGET_DIR || join(tauriDir, 'target'));
   env.CARGO_TARGET_DIR = targetDir;
+  if (options.localFast && !process.env.LK_CUSTOM_WEBRTC && env.LK_CUSTOM_WEBRTC) {
+    console.log(`Reusing verified official libwebrtc cache: ${env.LK_CUSTOM_WEBRTC}`);
+  }
   run('pnpm', ['--filter', 'desktop', 'tauri', 'build', ...options.args], env);
+  if (options.localFast && !process.env.LK_CUSTOM_WEBRTC && !env.LK_CUSTOM_WEBRTC && cacheSpec) {
+    if (seedPrebuiltWebrtcCache(targetDir, options, cacheSpec)) {
+      console.log(`Seeded shared official libwebrtc cache: ${cacheSpec.dir}`);
+    }
+  }
   const version = JSON.parse(readFileSync(join(tauriDir, 'tauri.conf.json'), 'utf8')).version;
   const app = join(targetDir, ...(options.target ? [options.target] : []), options.profile, 'bundle', 'macos', 'LightLive.app');
   const verifier = join(tauriDir, 'scripts', 'verify-macos-bundle.sh');
