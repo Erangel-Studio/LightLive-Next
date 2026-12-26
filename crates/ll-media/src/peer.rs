@@ -1337,11 +1337,10 @@ impl PeerSession {
                                 (ib.received.packets_lost.max(0) as f32 / total as f32) * 100.0;
                         }
                     }
-                    RtcStats::RemoteInboundRtp(rib) if rib.stream.kind == "video" => {
-                        if rib.remote_inbound.fraction_lost > 0.0 {
-                            loss_pct =
-                                loss_pct.max((rib.remote_inbound.fraction_lost * 100.0) as f32);
-                        }
+                    RtcStats::RemoteInboundRtp(rib) if rib.stream.kind == "video"
+                        && rib.remote_inbound.fraction_lost > 0.0 => {
+                        loss_pct =
+                            loss_pct.max((rib.remote_inbound.fraction_lost * 100.0) as f32);
                     }
                     _ => {}
                 }
