@@ -13,6 +13,7 @@
 #include <cmath>
 #include <mutex>
 #include <map>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <vector>
@@ -201,6 +202,7 @@ class MediaFoundationH264VideoEncoder final : public VideoEncoder {
     if (FAILED(hr)) return InitFailed("BEGIN_STREAMING", hr);
     hr = transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (FAILED(hr)) return InitFailed("START_OF_STREAM", hr);
+    force_keyframe_ = true;
     RTC_LOG(LS_INFO) << "Media Foundation H264 initialized " << width_
                      << "x" << height_ << " async=" << !!events_;
     return WEBRTC_VIDEO_CODEC_OK;
@@ -477,6 +479,7 @@ class MediaFoundationH264VideoEncoder final : public VideoEncoder {
         return MF_E_INVALIDMEDIATYPE;
       hr = transform_->SetOutputType(output_id_, type.Get(), 0);
       if (FAILED(hr)) return hr;
+      sequence_header_.clear();
       return RefreshOutputInfo();
     }
     if (FAILED(hr)) return hr;
@@ -561,7 +564,10 @@ class MediaFoundationH264VideoEncoder final : public VideoEncoder {
       return E_UNEXPECTED;
     }
     const FrameIdentity identity = pending->second;
-    pending_.erase(pending);
+    // Low-latency constrained-baseline output is ordered (no B frames).
+    // If the driver skipped earlier frames to meet its bitrate, retire those
+    // input identities too rather than accumulating them until the queue stalls.
+    pending_.erase(pending_.begin(), std::next(pending));
     EncodedImage image;
     image.SetEncodedData(EncodedImageBuffer::Create(encoded.data(), encoded.size()));
     image.set_size(encoded.size());
