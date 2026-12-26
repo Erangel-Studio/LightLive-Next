@@ -304,6 +304,14 @@ impl Drop for WgcCapture {
 
 fn resize_bgra(src: &[u8], stride: usize, sw: u32, sh: u32, w: u32, h: u32) -> Vec<u8> {
     let (sw, sh, w, h) = (sw as usize, sh as usize, w as usize, h as usize);
+    // WGC's 4K BGRA texture has a tightly packed row in practice
+    // (`3840 * 4 = 15360`, already aligned to the D3D11 staging pitch).  Avoid
+    // 2160 per-row Rust slice operations in this common no-scale path and let
+    // the allocator/memcpy use the optimized bulk copy.  Keep the row-wise
+    // path below for padded rows and all scaled presets.
+    if sw == w && sh == h && stride == sw.saturating_mul(4) {
+        return src[..w.saturating_mul(h).saturating_mul(4)].to_vec();
+    }
     let mut dst = vec![0u8; w * h * 4];
     // Preserve exact pixels for equal dimensions and use nearest-neighbor downsampling
     // for the selected preset without copying row padding into the encoded payload.
@@ -338,6 +346,12 @@ mod tests {
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         assert_eq!(resize_bgra(&input, 12, 2, 2, 1, 1), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn tight_native_dimensions_use_bulk_copy() {
+        let input: Vec<u8> = (0..32).collect();
+        assert_eq!(resize_bgra(&input, 8, 2, 4, 2, 4), input);
     }
 
     #[test]
