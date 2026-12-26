@@ -172,3 +172,44 @@ test("chat history returns to latest and unread notice stays inside the list; fa
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).not.toBeVisible();
 });
+
+test("denied recording permission is recoverable from the source picker without accidental sharing", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  await page.goto("/");
+  // Test-only browser IPC seam: all inputs and outputs are synthetic. This
+  // checks actual rendered interactions, not a macOS TCC or capture result.
+  await page.evaluate(async () => {
+    const modulePath = "/src/ipc/client.ts";
+    const { ipcClient } = await import(modulePath);
+    let allowed = false;
+    ipcClient.permCheckAll = async () => ({ mic: "granted", accessibility: "unknown", screen: allowed ? "granted" : "denied" });
+    ipcClient.permRequestScreen = async () => {
+      allowed = true;
+      return "granted";
+    };
+  });
+
+  await page.locator("#ll-room-key-input").fill("SYNTHETIC-PERMISSION-E2E");
+  await page.getByRole("button", { name: "进入房间", exact: true }).click();
+  await page.getByRole("button", { name: /共享屏幕 ·/ }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("alert")).toContainText("当前运行的 LightLive 未获得屏幕录制权限");
+  const start = dialog.getByRole("button", { name: "开始共享", exact: true });
+  const request = dialog.getByRole("button", { name: "申请屏幕录制权限", exact: true });
+  await expect(start).toBeDisabled();
+  await expect(dialog.getByRole("radio")).toHaveCount(0);
+  await expect(dialog.getByText(/完全退出应用后重新打开/)).toBeVisible();
+  for (const control of [request, dialog.getByRole("button", { name: "前往系统设置" }), dialog.getByRole("button", { name: "重新检测权限" })]) {
+    expect(await control.evaluate((node) => {
+      const r = node.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 &&
+        node.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    })).toBe(true);
+  }
+  await request.click();
+  await expect(dialog.getByRole("radio", { checked: true })).toBeVisible();
+  await expect(start).toBeEnabled();
+  await expect(dialog).toBeVisible(); // granting permissions never starts sharing
+  await start.click();
+  await expect(page.getByRole("button", { name: "停止共享", exact: true })).toBeVisible();
+});

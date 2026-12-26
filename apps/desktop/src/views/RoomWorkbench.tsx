@@ -331,13 +331,14 @@ export function RoomWorkbench() {
       : "语音通话";
 
   const connPillText = isReconnecting ? "重连中…" : mediaStats
-    ? `${mediaStats.connectionType === "relay" ? "中继" : "直连"} · ${mediaStats.rttMs} ms`
+    ? `${mediaStats.connectionType === "relay" ? "中继" : mediaStats.connectionType === "direct" ? "直连" : "连接检测中"}${mediaStats.rttMs > 0 ? ` · ${mediaStats.rttMs} ms` : ""}`
     : "已连接";
 
   const resolutionText =
+    isSharer && peers.length <= 1 ? "本机共享 · 暂无观众" :
     mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && (isSharer || videoFrameAvailable)
       ? `${mediaStats.width}×${mediaStats.height} · ${mediaStats.fps}fps`
-      : "等待有效画面";
+      : isSharer ? "本机共享 · 等待发送统计" : "等待有效画面";
 
   const showMirrorGuard =
     isSharer && snapshot.localShare.hideLocalMirror && !localPreviewExpanded;

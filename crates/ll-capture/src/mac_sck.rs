@@ -416,6 +416,11 @@ impl CaptureOsBackend for MacSckBackend {
     }
 
     async fn list_sources(&self) -> Result<Vec<CaptureSourceInfo>, LlError> {
+        // Window metadata may be returned by CoreGraphics even without
+        // recording permission. Do not present it as a valid share target.
+        if !self.has_screen_capture_permission() {
+            return Err(LlError::new(ErrorCode::ScreenPermDenied));
+        }
         let mut sources = Self::enumerate_active_displays()?;
         sources.extend(Self::enumerate_onscreen_windows());
         Ok(sources)

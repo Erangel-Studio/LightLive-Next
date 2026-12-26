@@ -1010,6 +1010,11 @@ export const ipcClient = {
     };
   },
 
+  async localPreview(shareEpoch: number): Promise<Uint8Array | null> {
+    if (!isTauriRuntime()) return null;
+    return normalizeVideoChannelPacket(await invoke<unknown>("video_local_preview", { shareEpoch }));
+  },
+
   async videoRequestKeyframe(shareEpoch: number): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke("video_request_keyframe", { shareEpoch });
@@ -1117,6 +1122,11 @@ export const ipcClient = {
       return { mic: "granted", screen: "granted", accessibility: "unknown" };
     }
     return invoke<PermissionsState>("perm_check_all");
+  },
+
+  async permRequestScreen(): Promise<PermissionsState["screen"]> {
+    if (!isTauriRuntime()) return "granted";
+    return invoke<PermissionsState["screen"]>("perm_request_screen");
   },
 
   async permOpenSettings(kind: "mic" | "screen" | "accessibility"): Promise<void> {

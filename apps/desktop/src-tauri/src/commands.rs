@@ -1892,6 +1892,12 @@ fn video_attach_channel_impl(runtime:&Arc<AppRuntime>, share_epoch:ShareEpoch, o
     Ok(subscription)
 }
 
+/// Latest local-only preview; never subscribes to or sends a WebRTC video frame.
+#[tauri::command]
+pub fn video_local_preview(runtime: State<'_, Arc<AppRuntime>>, share_epoch: ShareEpoch) -> Response {
+    Response::new(runtime.local_preview_packet(share_epoch).unwrap_or_default())
+}
+
 #[tauri::command]
 pub async fn video_attach_channel(
     runtime: State<'_, Arc<AppRuntime>>,
@@ -2661,6 +2667,43 @@ pub async fn perm_check_all(
     Ok(perm_check_all_impl(&runtime).await)
 }
 
+// Only the explicit permission button invokes this request path. In particular,
+// enumerating sources and preflighting permissions must never trigger consent.
+#[cfg(target_os = "macos")]
+fn request_screen_if_needed(check: impl Fn() -> bool, request: impl FnOnce()) -> MicPermState {
+    if !check() {
+        request();
+    }
+    // A positive request result alone does not mean this running process can
+    // capture: macOS may require a full relaunch (or a new app code identity).
+    if check() { MicPermState::Granted } else { MicPermState::Denied }
+}
+
+#[tauri::command]
+pub async fn perm_request_screen(
+    _app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<MicPermState, LlError> {
+    #[cfg(target_os = "macos")]
+    if let Some(capture) = runtime.real_capture.clone() {
+        // CGRequestScreenCaptureAccess is an OS UI operation; dispatch it to
+        // the application main thread, never a worker or capture callback.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        _app.run_on_main_thread(move || {
+            let status = request_screen_if_needed(
+                || capture.has_screen_capture_permission(),
+                || { ll_capture::mac_sck::MacSckBackend::request_screen_capture_access(); },
+            );
+            let _ = tx.send(status);
+        }).map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("request screen recording permission: {e}")))?;
+        return rx.await.map_err(|_| LlError::new(ErrorCode::Internal));
+    }
+    // Windows has no equivalent prompt; mock and unsupported backends must
+    // not invoke the OS prompt or pretend to have been authorized.
+    let _ = runtime;
+    Ok(MicPermState::Unknown)
+}
+
 #[tauri::command]
 pub async fn perm_open_settings(kind: String) -> Result<(), LlError> {
     #[cfg(target_os = "macos")]
@@ -3025,6 +3068,30 @@ mod tests {
             false,
         );
         (rt, dir)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn screen_permission_request_rechecks_effective_access_without_os_prompt() {
+        use std::cell::Cell;
+        let granted = Cell::new(false);
+        let calls = Cell::new(0);
+        let status = request_screen_if_needed(
+            || granted.get(),
+            || { calls.set(calls.get() + 1); },
+        );
+        assert_eq!(status, MicPermState::Denied); // still requires settings/quit
+        let status = request_screen_if_needed(
+            || granted.get(),
+            || { calls.set(calls.get() + 1); granted.set(true); },
+        );
+        assert_eq!(status, MicPermState::Granted);
+        let status = request_screen_if_needed(
+            || granted.get(),
+            || panic!("already authorized must not request again"),
+        );
+        assert_eq!(status, MicPermState::Granted);
+        assert_eq!(calls.get(), 2);
     }
 
     #[tokio::test]

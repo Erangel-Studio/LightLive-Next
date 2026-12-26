@@ -488,6 +488,7 @@ Offset  Size  Type   Field
 | | `ctrl_report_decoder_stall` | `{ stalledMs: number }` | 连续 2s 解码停滞自动退回 L3a（注：34px 胶囊 `pill_rect` 由 `src-tauri` 原生窗口事件直报 `RemoteGuard`，不走前端 IPC） |
 | **排障与更新** | `diag_export_sanitized` | `{ mode: "clipboard"\|"saveFile" }` | 生成强脱敏 JSON 报告 |
 | | `perm_check_all` / `perm_open_settings` | `{ kind: "mic"\|"screen"\|"accessibility" }` | 权限状态自检与一键直达系统隐私页 |
+| | `perm_request_screen` | 无 | macOS 仅用户主动点击时申请系统录屏权限；返回当前进程重新检测的结果，不开始采集或共享；已授权不重复请求 |
 | | `updater_check` / `updater_download` / `updater_cancel` / `updater_install` | 渠道 / 版本参数 | 执行 `Ed25519 + SHA-256` 校验与安全升级（`skip`/`snooze` 写入 `settings_update`） |
 
 ---

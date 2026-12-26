@@ -218,6 +218,20 @@ describe("V1 Views smoke tests", () => {
     expect(screen.getByText(/等待有效画面/)).toBeInTheDocument();
   });
 
+  it("routes a solo self-share to local preview, never remote video or fake sending stats", async () => {
+    const remote = vi.spyOn(ipcClient, "attachVideoChannel");
+    const local = vi.spyOn(ipcClient, "localPreview").mockResolvedValue(null);
+    const snap = buildRoomSnapshot({ solo: true, sharing: true, sharerIsSelf: true });
+    useAppStore.getState().setSnapshot(snap);
+    render(<RoomWorkbench />);
+    expect(screen.getByTestId("local-preview")).toBeInTheDocument();
+    expect(screen.getByText("本机共享 · 暂无观众")).toBeInTheDocument();
+    await waitFor(() => expect(local).toHaveBeenCalledWith(3));
+    expect(remote).not.toHaveBeenCalled();
+    remote.mockRestore();
+    local.mockRestore();
+  });
+
   it("renders RoomWorkbench in solo voice-only state with 1-click copy key & empty chat", () => {
     useAppStore.getState().setSnapshot(buildRoomSnapshot({ solo: true, sharing: false }));
     render(<RoomWorkbench />);
@@ -252,6 +266,24 @@ describe("V1 Views smoke tests", () => {
 
     // Key reveal button must be disabled while sharing
     expect(screen.getByRole("button", { name: "共享期间已隐藏房间密钥" })).toBeDisabled();
+  });
+
+  it("fullscreen mirror guard can be deliberately expanded and collapsed, and re-hides on source change", () => {
+    const snap = buildRoomSnapshot({ sharing: true, sharerIsSelf: true, hideLocalMirror: true });
+    useAppStore.getState().setSnapshot(snap);
+    render(<FullscreenStage />);
+    expect(screen.queryByTestId("local-preview")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "展开本机预览" }));
+    expect(screen.getByTestId("local-preview")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "收起本机预览" }));
+    expect(screen.queryByTestId("local-preview")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "展开本机预览" }));
+    const changed = structuredClone(snap);
+    changed.coord!.share.shareEpoch += 1;
+    changed.coord!.share.sourceDisplayId = "display-another";
+    act(() => useAppStore.getState().setSnapshot(changed));
+    expect(screen.queryByTestId("local-preview")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "展开本机预览" })).toBeInTheDocument();
   });
 
   it("renders FullscreenStage with mandatory data-theme='dark', HUD, speaker pill, and dark chat drawer", () => {

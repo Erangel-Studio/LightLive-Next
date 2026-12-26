@@ -13,6 +13,7 @@ export function ShareDetailsModal() {
   const isReconnecting = useAppStore((s) => s.snapshot.phase === "reconnecting");
   const permissions = useAppStore((s) => s.permissions);
   const isSharer = useAppStore((s) => s.snapshot.coord?.share.sharerPeerId === s.snapshot.selfPeerId);
+  const noViewers = useAppStore((s) => (s.snapshot.coord?.peers.length ?? 0) <= 1);
   const showToast = useAppStore((s) => s.showToast);
 
   const handleResetReconnect = async () => {
@@ -49,6 +50,7 @@ export function ShareDetailsModal() {
 
   const hasVideo = Boolean(mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && mediaStats.bitrateKbps > 0 && (isSharer || videoFrameAvailable));
   const qualityLabel = isReconnecting ? "正在重连" : !isSharing ? "未共享画面" :
+    isSharer && noViewers ? "本机共享中 · 暂无观众（无发送统计）" :
     !hasVideo ? (isSharer && permissions.screen !== "granted" ? "等待有效画面（请检查录屏权限）" : "等待有效画面或采集异常") :
     isSharer ? "发送中（未验证对端出画）" : mediaStats?.qualityState === "degraded"
       ? "弱网降档"
@@ -93,7 +95,7 @@ export function ShareDetailsModal() {
               <div className="ll-stat-box">
                 <span className="ll-stat-label">往返延迟</span>
                 <span className="ll-stat-value tabular-nums mono">
-                  {mediaStats ? `${mediaStats.rttMs} ms` : "--"}
+                  {mediaStats && mediaStats.rttMs > 0 ? `${mediaStats.rttMs} ms` : "--"}
                 </span>
               </div>
               <div className="ll-stat-box">

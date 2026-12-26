@@ -316,7 +316,7 @@ export interface AudioLevelsPayload {
 export interface MediaStatsPayload {
   roomSessionId?: string | null;
   shareEpoch?: number;
-  connectionType: "direct" | "relay";
+  connectionType: "direct" | "relay" | "unknown";
   rttMs: number;
   lossPct: number;
   width: number;
