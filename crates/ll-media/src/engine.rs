@@ -1924,11 +1924,14 @@ mod tests {
         assert_eq!(VideoFramePacket::decode(&wire), Some(kf));
 
         // Verify collect_stats works on active connection
-        let stats = engine_a.collect_stats().await;
-        assert!(
-            stats.is_some(),
-            "expected MediaStatsSummary from active connection"
-        );
+        let mut stats = engine_a.collect_stats().await;
+        for _ in 0..10 {
+            if stats.as_ref().is_some_and(|s| s.connection_type != "unknown") { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stats = engine_a.collect_stats().await;
+        }
+        assert_eq!(stats.as_ref().map(|s| s.connection_type.as_str()), Some("direct"),
+            "loopback has no TURN servers and must report its actual selected direct route");
 
         h1.abort();
         h2.abort();

@@ -23,7 +23,7 @@ use libwebrtc::peer_connection_factory::{PeerConnectionFactory, RtcConfiguration
 use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::stats::{
-    IceCandidatePairState, IceCandidateType, QualityLimitationReason, RtcStats,
+    IceCandidatePairState, IceCandidateType, IceTransportState, QualityLimitationReason, RtcStats,
 };
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
@@ -1401,13 +1401,14 @@ fn apply_allocation_to_sender(
 /// unselected candidate, and do not invent a latency when stats are incomplete.
 fn selected_ice_route(stats: &[RtcStats]) -> (&'static str, u32) {
     let ids: Vec<&str> = stats.iter().filter_map(|s| match s {
-        RtcStats::Transport(t) if !t.transport.selected_candidate_pair_id.is_empty() =>
+        RtcStats::Transport(t) if !t.transport.selected_candidate_pair_id.is_empty()
+            && matches!(t.transport.ice_state, None | Some(IceTransportState::Connected | IceTransportState::Completed)) =>
             Some(t.transport.selected_candidate_pair_id.as_str()),
         _ => None,
     }).collect();
     let pair = stats.iter().filter_map(|s| match s {
         RtcStats::CandidatePair(p) if ids.contains(&p.rtc.id.as_str())
-            && p.candidate_pair.state == Some(IceCandidatePairState::Succeeded) => Some(p),
+            && p.candidate_pair.state != Some(IceCandidatePairState::Failed) => Some(p),
         _ => None,
     }).max_by_key(|p| (
         p.candidate_pair.bytes_sent.saturating_add(p.candidate_pair.bytes_received),
@@ -1439,9 +1440,9 @@ mod stats_tests {
     #[test]
     fn ice_route_uses_selected_pair_not_succeeded_relay_probe() {
         let fixtures = serde_json::json!([
-            {"type":"transport","id":"transport0","selectedCandidatePairId":"direct-pair"},
+            {"type":"transport","id":"transport0","selectedCandidatePairId":"direct-pair","iceState":"connected"},
             {"type":"candidate-pair","id":"relay-pair","state":"succeeded","nominated":true,"localCandidateId":"turn","remoteCandidateId":"remote","currentRoundTripTime":0.548},
-            {"type":"candidate-pair","id":"direct-pair","state":"succeeded","nominated":true,"localCandidateId":"host","remoteCandidateId":"remote","currentRoundTripTime":0.023},
+            {"type":"candidate-pair","id":"direct-pair","state":"in-progress","nominated":true,"localCandidateId":"host","remoteCandidateId":"remote","currentRoundTripTime":0.023},
             {"type":"local-candidate","id":"host","candidateType":"srflx"},
             {"type":"local-candidate","id":"turn","candidateType":"relay"},
             {"type":"remote-candidate","id":"remote","candidateType":"host"}
@@ -1453,6 +1454,10 @@ mod stats_tests {
             t.transport.selected_candidate_pair_id = "relay-pair".to_owned();
         }
         assert_eq!(selected_ice_route(&stats), ("relay", 548));
+        if let RtcStats::Transport(t) = &mut stats[0] {
+            t.transport.ice_state = Some(IceTransportState::Disconnected);
+        }
+        assert_eq!(selected_ice_route(&stats), ("unknown", 0));
         // Successful checks alone are not evidence of the selected route.
         stats.remove(0);
         assert_eq!(selected_ice_route(&stats), ("unknown", 0));

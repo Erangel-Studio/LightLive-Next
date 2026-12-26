@@ -95,7 +95,7 @@ export function ShareDetailsModal() {
               <div className="ll-stat-box">
                 <span className="ll-stat-label">往返延迟</span>
                 <span className="ll-stat-value tabular-nums mono">
-                  {mediaStats ? `${mediaStats.rttMs} ms` : "--"}
+                  {mediaStats && mediaStats.rttMs > 0 ? `${mediaStats.rttMs} ms` : "--"}
                 </span>
               </div>
               <div className="ll-stat-box">

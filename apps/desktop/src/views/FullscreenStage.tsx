@@ -131,7 +131,7 @@ export function FullscreenStage() {
   const hudResolution =
     isSharer && peers.length <= 1 ? "本机共享 · 暂无观众" :
     mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && (isSharer || videoFrameAvailable)
-      ? `${mediaStats.height}p${mediaStats.fps} · ${mediaStats.rttMs}ms`
+      ? `${mediaStats.height}p${mediaStats.fps}${mediaStats.rttMs > 0 ? ` · ${mediaStats.rttMs}ms` : ""}`
       : isSharer ? "本机共享 · 等待发送统计" : "等待有效画面";
 
   const handleToggleMic = async () => {
@@ -226,7 +226,7 @@ export function FullscreenStage() {
             {mediaStats ? `${(mediaStats.bitrateKbps / 1000).toFixed(1)} Mbps` : "--"}
           </span>
           <span className="tabular-nums mono">
-            {mediaStats ? `延迟 ${mediaStats.rttMs} ms` : "--"}
+            {mediaStats && mediaStats.rttMs > 0 ? `延迟 ${mediaStats.rttMs} ms` : "延迟 --"}
           </span>
           <span className="tabular-nums mono">
             {mediaStats ? `丢包 ${mediaStats.lossPct.toFixed(1)}%` : "--"}
