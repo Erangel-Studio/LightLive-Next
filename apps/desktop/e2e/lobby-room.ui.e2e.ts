@@ -175,6 +175,11 @@ test("chat history returns to latest and unread notice stays inside the list; fa
 
 test("denied recording permission is recoverable from the source picker without accidental sharing", async ({ page }) => {
   await page.setViewportSize({ width: 960, height: 640 });
+  // This is a macOS permission scenario, even when the browser test runs on
+  // Linux CI. The browser IPC mock derives its platform from navigator.platform.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+  });
   await page.goto("/");
   // Test-only browser IPC seam: all inputs and outputs are synthetic. This
   // checks actual rendered interactions, not a macOS TCC or capture result.
