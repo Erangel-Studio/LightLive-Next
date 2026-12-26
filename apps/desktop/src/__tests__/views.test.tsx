@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NativeRoomTools } from "../features/tools/NativeRoomTools";
 import { ipcClient } from "../ipc/client";
 import { ChatPanel } from "../components/ChatPanel";
+import { ShareSwapBanner } from "../components/ShareSwapBanner";
 import { SourcePickerModal } from "../components/modals/SourcePickerModal";
 import { ShareDetailsModal } from "../components/modals/ShareDetailsModal";
 import { INITIAL_UI_SNAPSHOT, type AppUiSnapshot, type NativeV3Status, type PeerSummary, type MediaStatsPayload } from "../ipc/types";
@@ -372,6 +373,117 @@ describe("V1 Views smoke tests", () => {
       expect(screen.queryByText(/^INV-/)).not.toBeInTheDocument();
       expect(create).toHaveBeenCalledTimes(1);
     } finally { listener.mockRestore(); create.mockRestore(); }
+  });
+
+  it("native viewer can request a handoff from both workbench and fullscreen, but not during pending or reconnect", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    const request = vi.spyOn(ipcClient, "shareSwapRequest").mockResolvedValue(undefined);
+    const listener = vi.spyOn(ipcClient, "onInviteState").mockResolvedValue(() => {});
+    try {
+      const room = buildRoomSnapshot({ sharing: true });
+      useAppStore.getState().setSnapshot(room);
+      const view = render(<RoomWorkbench />);
+      const buttons = screen.getAllByRole("button", { name: "换我共享屏幕" });
+      expect(buttons.length).toBe(2);
+      expect(buttons[0]).toBeEnabled();
+      fireEvent.click(buttons[0]);
+      await waitFor(() => expect(request).toHaveBeenCalledWith(3));
+      const pending = structuredClone(room);
+      pending.coord!.stateEpoch += 1;
+      pending.coord!.share.pendingSwap = { swapId: "swap-1", requesterPeerId: "peer-self", approved: false, expiresAtMs: Date.now() + 30000 };
+      act(() => useAppStore.getState().setSnapshot(pending));
+      for (const button of screen.getAllByRole("button", { name: "换我共享屏幕" })) expect(button).toBeDisabled();
+      view.unmount();
+      // The fullscreen action and banner are not hidden behind the old native gate.
+      const clear = structuredClone(room);
+      clear.coord!.stateEpoch += 2;
+      act(() => useAppStore.getState().setSnapshot(clear));
+      render(<FullscreenStage />);
+      fireEvent.click(screen.getByRole("button", { name: "换我共享屏幕" }));
+      await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+      act(() => useAppStore.getState().setSnapshot({ ...clear, phase: "reconnecting" }));
+      expect(screen.getByRole("button", { name: "换我共享屏幕" })).toBeDisabled();
+    } finally {
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+      request.mockRestore(); listener.mockRestore();
+    }
+  });
+
+  it("allows local host to open authorization readiness despite its stale hello capability", () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    const listener = vi.spyOn(ipcClient, "onInviteState").mockResolvedValue(() => {});
+    try {
+      const room = buildRoomSnapshot({ sharing: true, sharerIsSelf: true });
+      room.coord!.peers[0]!.capabilities.canBeControlledKm = false;
+      useAppStore.getState().setSnapshot(room);
+      render(<RoomWorkbench />);
+      const grant = screen.getByRole("button", { name: "授权控制" });
+      expect(grant).toBeEnabled();
+      fireEvent.click(grant);
+      expect(useAppStore.getState().activeModal).toBe("host_grant");
+      const windowShare = structuredClone(room);
+      windowShare.coord!.stateEpoch += 1;
+      windowShare.coord!.share.sourceKind = "window";
+      windowShare.coord!.share.sourceDisplayId = null;
+      act(() => useAppStore.getState().setSnapshot(windowShare));
+      expect(screen.getByRole("button", { name: "授权控制" })).toBeDisabled();
+    } finally {
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+      listener.mockRestore();
+    }
+  });
+
+  it("native approved swap requires current requester consent before starting capture", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    const decide = vi.spyOn(ipcClient, "shareSwapDecide").mockResolvedValue(undefined);
+    const commit = vi.spyOn(ipcClient, "shareSwapCommit").mockResolvedValue(undefined);
+    const cancel = vi.spyOn(ipcClient, "shareSwapCancel").mockResolvedValue(undefined);
+    const check = vi.spyOn(ipcClient, "permCheckAll").mockResolvedValue({ mic: "granted", screen: "granted", accessibility: "denied" });
+    const list = vi.spyOn(ipcClient, "shareListSources").mockResolvedValue([{
+      id: "display-fixture", name: "合成屏幕", kind: "display", isPrimary: true,
+      bounds: { x: 0, y: 0, width: 640, height: 360, coordSpace: "mac_global_pt" },
+      scaleFactorPct: 100, thumbDataUrl: null,
+    }]);
+    // Source picker only lists Mac app audio sources when the current peer supports sharing it.
+    const apps = vi.spyOn(ipcClient, "audioListDevices").mockResolvedValue({ inputs: [], outputs: [], macApps: [], permState: "granted" });
+    try {
+      const host = buildRoomSnapshot({ sharing: true, sharerIsSelf: true });
+      host.coord!.share.pendingSwap = { swapId: "swap-host", requesterPeerId: "peer-friend", approved: false, expiresAtMs: Date.now() + 30000 };
+      useAppStore.getState().setSnapshot(host);
+      const banner = render(<ShareSwapBanner />);
+      fireEvent.click(screen.getByRole("button", { name: "同意换他共享" }));
+      await waitFor(() => expect(decide).toHaveBeenCalledWith("swap-host", "approve"));
+      banner.unmount();
+
+      const requester = buildRoomSnapshot({ sharing: true });
+      requester.coord!.share.pendingSwap = { swapId: "swap-self", requesterPeerId: "peer-self", approved: true, expiresAtMs: Date.now() + 30000 };
+      requester.coord!.stateEpoch += 1;
+      act(() => useAppStore.getState().setSnapshot(requester));
+      render(<><ShareSwapBanner /><SourcePickerModal /></>);
+      fireEvent.click(screen.getByRole("button", { name: "选择共享画面" }));
+      expect(await screen.findByText("合成屏幕")).toBeInTheDocument();
+      const expired = structuredClone(requester);
+      expired.coord!.stateEpoch += 1;
+      expired.coord!.share.pendingSwap!.expiresAtMs = Date.now() - 1;
+      act(() => useAppStore.getState().setSnapshot(expired));
+      expect(screen.getByRole("button", { name: "开始共享" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "开始共享" }));
+      expect(commit).not.toHaveBeenCalled();
+
+      const valid = structuredClone(requester);
+      valid.coord!.stateEpoch += 2;
+      act(() => useAppStore.getState().setSnapshot(valid));
+      await waitFor(() => expect(screen.getByRole("button", { name: "开始共享" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "开始共享" }));
+      await waitFor(() => expect(commit).toHaveBeenCalledWith(expect.objectContaining({
+        swapId: "swap-self", sourceId: "display-fixture", sourceKind: "display"
+      })));
+      expect(cancel).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+      decide.mockRestore(); commit.mockRestore(); cancel.mockRestore();
+      check.mockRestore(); list.mockRestore(); apps.mockRestore();
+    }
   });
 
   it("native room tools use server-derived dual consent and actual ping request state, never fake stats", async () => {

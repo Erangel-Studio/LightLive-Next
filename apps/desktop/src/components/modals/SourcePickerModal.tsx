@@ -2,20 +2,39 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { moveDirectionalFocus } from "../keyboardNavigation";
 import { Monitor, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
-import { ipcClient, isTauriRuntime } from "../../ipc/client";
+import { ipcClient } from "../../ipc/client";
 import {
   extractErrorMessage,
   getPresetSpec,
+  type AppUiSnapshot,
   type CaptureSourceInfo,
   type MacAppAudioSource,
 } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
 import { isScreenPermissionError, ScreenPermissionRecovery } from "./ScreenPermissionRecovery";
 
+function approvedSwap(snapshot: AppUiSnapshot, swapId: string | null, nowMs: number): boolean {
+  const share = snapshot.coord?.share;
+  const swap = share?.pendingSwap;
+  return Boolean(snapshot.phase === "active" && snapshot.selfPeerId && swapId &&
+    share?.status === "active" && share.sharerPeerId && share.sharerPeerId !== snapshot.selfPeerId &&
+    swap?.swapId === swapId && swap.approved && swap.requesterPeerId === snapshot.selfPeerId &&
+    swap.expiresAtMs > nowMs);
+}
+
 export function SourcePickerModal() {
   const open = useAppStore((s) => s.activeModal === "source_picker");
   const mode = useAppStore((s) => s.sourcePickerMode);
   const swapId = useAppStore((s) => s.sourcePickerSwapId);
+  const snapshot = useAppStore((s) => s.snapshot);
+  const [nowMs, setNowMs] = useState(Date.now);
+  useLayoutEffect(() => {
+    if (!open || mode !== "swap_commit") return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [open, mode, swapId]);
+  const swapAllowed = mode !== "swap_commit" || approvedSwap(snapshot, swapId, Math.max(nowMs, Date.now()));
   const selectedPreset = useAppStore((s) => s.selectedPreset);
   const platform = useAppStore((s) => s.platform);
   const isMac = platform === "macos";
@@ -136,7 +155,7 @@ export function SourcePickerModal() {
   const presetSpec = getPresetSpec(selectedPreset);
 
   const handleConfirm = async () => {
-    if (!selectedSource || (withAudio && !audioSelected) || submitLock.current || (mode === "swap_commit" && isTauriRuntime())) return;
+    if (!selectedSource || (withAudio && !audioSelected) || submitLock.current || (mode === "swap_commit" && !approvedSwap(useAppStore.getState().snapshot, swapId, Date.now()))) return;
     submitLock.current = true;
     setSubmitting(true);
     try {
@@ -188,8 +207,12 @@ export function SourcePickerModal() {
 
   const handleCancel = async () => {
     if (submitLock.current) return;
-    if (mode === "swap_commit" && swapId) {
-      await ipcClient.shareSwapCancel(swapId).catch(() => {});
+    if (mode === "swap_commit" && swapId && approvedSwap(useAppStore.getState().snapshot, swapId, Date.now())) {
+      try {
+        await ipcClient.shareSwapCancel(swapId);
+      } catch (err) {
+        showToast(extractErrorMessage(err), "warn");
+      }
     }
     closeModal();
   };
@@ -238,7 +261,7 @@ export function SourcePickerModal() {
               <span>共享完整显示器时将自动隐藏本机镜像回显</span>
             </div>
 
-            {mode === "swap_commit" && isTauriRuntime() && <div role="alert">安全切换尚未通过验收，请先停止再重新开启共享。</div>}
+            {!swapAllowed && <div role="alert">切换申请已过期或失效，原共享保持不变。请重新申请。</div>}
             {loading && <div role="status">{requestingPermission ? "正在等待系统权限申请…" : isMac && screenPermission === "unknown" ? "正在检测屏幕录制权限…" : "正在获取可共享画面…"}</div>}
             {isMac && !screenAllowed && (!loading || requestingPermission) && <ScreenPermissionRecovery
               requesting={requestingPermission} disabled={submitting}
@@ -324,7 +347,7 @@ export function SourcePickerModal() {
             <button
               type="button"
               className="ll-btn primary"
-              disabled={!selectedSource || (withAudio && !audioSelected) || submitting || loading || (mode === "swap_commit" && isTauriRuntime())}
+              disabled={!selectedSource || (withAudio && !audioSelected) || submitting || loading || !swapAllowed}
               onClick={() => void handleConfirm()}
             >
               {mode === "switch" ? "确认切换" : "开始共享"}

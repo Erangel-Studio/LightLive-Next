@@ -467,6 +467,9 @@ export interface PermissionsState {
   mic: MicPermState;
   screen: "unknown" | "granted" | "denied";
   accessibility: "unknown" | "granted" | "denied";
+  /** A fresh native readiness check; absence is never authorization. */
+  remoteControlReady?: boolean;
+  remoteControlBlocker?: ErrorCode | null;
 }
 
 export interface BootstrapPayload {

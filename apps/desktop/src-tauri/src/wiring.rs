@@ -1133,7 +1133,30 @@ impl AppRuntime {
         }
     }
 
-    pub fn can_host_control(&self) -> bool {
+    /// Peer capabilities describe implemented protocol support. Runtime
+    /// permission gates are checked independently and are never advertised as
+    /// a grant, since OS permission may change while a room is active.
+    pub fn supports_native_control(&self) -> bool {
+        cfg!(any(target_os = "macos", target_os = "windows")) && self.real_media.is_some()
+    }
+
+    /// The same fail-closed readiness used on authorization and input
+    /// injection, with an actionable diagnostic for local permission failures.
+    pub fn host_control_blocker(&self) -> Option<ErrorCode> {
+        if !self.supports_native_control() {
+            return Some(ErrorCode::CtrlHotkeyConflict);
+        }
+        let screen = self
+            .real_capture
+            .as_ref()
+            .is_some_and(|c| c.has_screen_capture_permission());
+        if !screen {
+            return Some(ErrorCode::ScreenPermDenied);
+        }
+        #[cfg(target_os = "macos")]
+        if !ll_input::mac_inject::is_accessibility_trusted() {
+            return Some(ErrorCode::CtrlAccessibilityDenied);
+        }
         let registered = self
             .session
             .read()
@@ -1144,22 +1167,14 @@ impl AppRuntime {
             .lock()
             .map(|m| m.is_some())
             .unwrap_or(false);
-        let screen = self
-            .real_capture
-            .as_ref()
-            .is_some_and(|c| c.has_screen_capture_permission());
-        #[cfg(target_os = "macos")]
-        let accessibility = ll_input::mac_inject::is_accessibility_trusted();
-        #[cfg(target_os = "windows")]
-        let accessibility = true;
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let accessibility = false;
-        self.real_media.is_some()
-            && registered
-            && monitor
-            && screen
-            && accessibility
-            && self.pill_ready.load(Ordering::Acquire)
+        if !registered || !monitor || !self.pill_ready.load(Ordering::Acquire) {
+            return Some(ErrorCode::CtrlHotkeyConflict);
+        }
+        None
+    }
+
+    pub fn can_host_control(&self) -> bool {
+        self.host_control_blocker().is_none()
     }
 
     pub fn can_accept_native_input(&self) -> bool {
@@ -1224,8 +1239,8 @@ impl AppRuntime {
         if scope != ll_proto::SCOPE_KM {
             return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation));
         }
-        if !self.can_host_control() {
-            return Err(LlError::new(ErrorCode::CtrlHotkeyConflict));
+        if let Some(blocker) = self.host_control_blocker() {
+            return Err(LlError::new(blocker));
         }
         let source = self
             .capture
@@ -1825,6 +1840,11 @@ impl AppRuntime {
             || coord.share.display_width != width
             || coord.share.display_height != height
             || coord.share.has_audio != with_audio
+            || self.real_capture.as_ref().is_some_and(|capture| {
+                !capture
+                    .active_source()
+                    .is_some_and(|source| source.kind == kind && source.id == source_id)
+            })
             || (with_audio
                 && self
                     .native_audio

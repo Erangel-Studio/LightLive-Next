@@ -1,8 +1,40 @@
 import { Monitor } from "lucide-react";
-import { useEffect, useState } from "react";
-import { ipcClient, isTauriRuntime } from "../ipc/client";
-import { extractErrorMessage } from "../ipc/types";
+import { useEffect, useRef, useState } from "react";
+import { ipcClient } from "../ipc/client";
+import { extractErrorMessage, type AppUiSnapshot } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
+
+export function canRequestShareSwap(snapshot: AppUiSnapshot): boolean {
+  const share = snapshot.coord?.share;
+  return Boolean(snapshot.phase === "active" && snapshot.selfPeerId &&
+    share?.status === "active" && share.sharerPeerId &&
+    share.sharerPeerId !== snapshot.selfPeerId && !share.pendingSwap);
+}
+
+// A single request lock is shared by the toolbar and dock buttons.
+export function useShareSwapRequest() {
+  const snapshot = useAppStore((s) => s.snapshot);
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+
+  const request = async () => {
+    const current = useAppStore.getState().snapshot;
+    if (lock.current || !canRequestShareSwap(current) || !current.coord) return;
+    lock.current = true;
+    setBusy(true);
+    try {
+      await ipcClient.shareSwapRequest(current.coord.share.shareEpoch);
+      useAppStore.getState().showToast("已申请换你共享屏幕，等待对方确认", "info");
+    } catch (err) {
+      useAppStore.getState().showToast(extractErrorMessage(err), "warn");
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  };
+
+  return { canRequest: !busy && canRequestShareSwap(snapshot), request };
+}
 
 export function ShareSwapBanner() {
   const snapshot = useAppStore((s) => s.snapshot);
@@ -12,6 +44,8 @@ export function ShareSwapBanner() {
   const share = snapshot.coord?.share;
   const pendingSwap = share?.pendingSwap ?? null;
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
 
   useEffect(() => {
     if (!pendingSwap) return;
@@ -20,30 +54,63 @@ export function ShareSwapBanner() {
     return () => clearInterval(timer);
   }, [pendingSwap?.swapId]);
 
-  if (!share || !pendingSwap) return null;
+  if (share?.status !== "active" || !pendingSwap) return null;
 
-  const remainingSec = Math.max(0, Math.ceil((pendingSwap.expiresAtMs - nowMs) / 1000));
+  const remainingSec = Math.max(0, Math.ceil((pendingSwap.expiresAtMs - Math.max(nowMs, Date.now())) / 1000));
+  const actionable = snapshot.phase === "active" && remainingSec > 0 && !busy;
   const isCurrentSharer = share.sharerPeerId === snapshot.selfPeerId;
   const isRequester = pendingSwap.requesterPeerId === snapshot.selfPeerId;
   const requesterName =
     snapshot.coord?.peers.find((p) => p.peerId === pendingSwap.requesterPeerId)
       ?.nickname ?? "好友";
 
+  const currentPending = () => {
+    const latest = useAppStore.getState().snapshot;
+    const currentShare = latest.coord?.share;
+    const swap = currentShare?.pendingSwap;
+    return latest.phase === "active" && currentShare?.status === "active" &&
+      latest.selfPeerId === snapshot.selfPeerId && currentShare.shareEpoch === share.shareEpoch &&
+      swap?.swapId === pendingSwap.swapId && swap.expiresAtMs > Date.now()
+      ? { latest, currentShare, swap } : null;
+  };
+
   const handleDecide = async (decision: "approve" | "reject") => {
-    if (decision === "approve" && isTauriRuntime()) return;
+    const current = currentPending();
+    if (lock.current || !current || current.currentShare.sharerPeerId !== current.latest.selfPeerId || current.swap.approved) return;
+    lock.current = true;
+    setBusy(true);
     try {
       await ipcClient.shareSwapDecide(pendingSwap.swapId, decision);
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
+    } finally {
+      lock.current = false;
+      setBusy(false);
     }
   };
 
   const handleCancelSwap = async () => {
+    const current = currentPending();
+    if (lock.current || !current || current.swap.requesterPeerId !== current.latest.selfPeerId) return;
+    lock.current = true;
+    setBusy(true);
     try {
       await ipcClient.shareSwapCancel(pendingSwap.swapId);
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
+    } finally {
+      lock.current = false;
+      setBusy(false);
     }
+  };
+
+  const chooseSource = () => {
+    const current = currentPending();
+    if (!current || !current.swap.approved || current.swap.requesterPeerId !== current.latest.selfPeerId) return;
+    openModal("source_picker", {
+      sourcePickerMode: "swap_commit",
+      swapId: pendingSwap.swapId,
+    });
   };
 
   if (isCurrentSharer && !pendingSwap.approved) {
@@ -60,7 +127,7 @@ export function ShareSwapBanner() {
           <button
             type="button"
             className="ll-btn sm primary"
-            disabled={isTauriRuntime() || remainingSec === 0} title="安全换主尚未通过验收"
+            disabled={!actionable}
             onClick={() => void handleDecide("approve")}
           >
             同意换他共享
@@ -68,6 +135,7 @@ export function ShareSwapBanner() {
           <button
             type="button"
             className="ll-btn sm"
+            disabled={!actionable}
             onClick={() => void handleDecide("reject")}
           >
             继续我来共享
@@ -91,19 +159,15 @@ export function ShareSwapBanner() {
           <button
             type="button"
             className="ll-btn sm primary"
-            disabled={isTauriRuntime() || remainingSec === 0} title="安全换主尚未通过验收"
-            onClick={() =>
-              openModal("source_picker", {
-                sourcePickerMode: "swap_commit",
-                swapId: pendingSwap.swapId,
-              })
-            }
+            disabled={!actionable}
+            onClick={chooseSource}
           >
             选择共享画面
           </button>
           <button
             type="button"
             className="ll-btn sm"
+            disabled={!actionable}
             onClick={() => void handleCancelSwap()}
           >
             取消
@@ -123,7 +187,8 @@ export function ShareSwapBanner() {
         <button
           type="button"
           className="ll-btn sm"
-          onClick={() => void handleCancelSwap()}
+          disabled={!actionable}
+            onClick={() => void handleCancelSwap()}
         >
           取消申请
         </button>

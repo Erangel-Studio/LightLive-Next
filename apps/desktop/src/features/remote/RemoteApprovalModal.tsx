@@ -11,6 +11,7 @@ import {
 } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
 import { getEmergencyHotkeyLabel } from "./utils";
+import { NativeControlReadinessNotice, useNativeControlReadiness } from "./NativeControlReadiness";
 
 export function RemoteApprovalModal() {
   const snapshot = useAppStore((s) => s.snapshot);
@@ -47,8 +48,9 @@ export function RemoteApprovalModal() {
       ? share.sourceDisplayId
       : null;
 
-  const canNativeApprove = !isTauriRuntime() || Boolean(snapshot.phase === "active" && existingDisplayId && share?.sharerPeerId === selfPeerId &&
-    snapshot.coord?.peers.find((p) => p.peerId === selfPeerId)?.capabilities.canBeControlledKm);
+  const nativeRuntime = isTauriRuntime();
+  const readiness = useNativeControlReadiness(isIncomingForSelf && nativeRuntime);
+  const canNativeApprove = !nativeRuntime || Boolean(snapshot.phase === "active" && existingDisplayId && share?.sharerPeerId === selfPeerId && readiness.ready);
 
   // Reset scope checkboxes (strictly bounded by requestedScope) when a new request arrives
   useEffect(() => {
@@ -234,6 +236,10 @@ export function RemoteApprovalModal() {
             <Dialog.Description style={{ margin: 0, color: "var(--ll-ink)" }}>
               <strong>{requesterName}</strong> 请求远程控制你的电脑。你只能保留或缩减权限，也可直接降级为「仅共享观看」。
             </Dialog.Description>
+            {nativeRuntime && <NativeControlReadinessNotice readiness={readiness} platform={platform}
+              onError={(message) => showToast(message, "warn")} />}
+            {nativeRuntime && (!existingDisplayId || share?.sharerPeerId !== selfPeerId) &&
+              <div role="note" className="ll-field-error">原生键鼠控制仅支持自己共享完整显示器，不能在语音房或窗口分享时授权。</div>}
 
             <div className="ll-approval-warning" role="note">
               <div style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>

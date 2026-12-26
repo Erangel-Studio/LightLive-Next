@@ -50,6 +50,8 @@ pub struct PermissionsStatus {
     pub mic: MicPermState,
     pub screen: MicPermState,
     pub accessibility: MicPermState,
+    pub remote_control_ready: bool,
+    pub remote_control_blocker: Option<ErrorCode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,12 +93,19 @@ pub struct DiagExportResult {
 // ============================================================================
 
 pub async fn perm_check_all_impl(runtime: &AppRuntime) -> PermissionsStatus {
-    let mic = runtime
-        .audio
-        .list_devices()
-        .await
-        .map(|d| d.perm_state)
-        .unwrap_or(MicPermState::Unknown);
+    use ll_audio::AudioOsBackend;
+    // Permission checking must not enumerate devices, scan running applications,
+    // start a stream, or invoke an OS prompt. Query the native backend directly.
+    let mic = if let Some(native) = &runtime.native_audio {
+        native.backend().mic_permission_state()
+    } else {
+        runtime
+            .audio
+            .list_devices()
+            .await
+            .map(|d| d.perm_state)
+            .unwrap_or(MicPermState::Unknown)
+    };
     let screen = runtime
         .real_capture
         .as_ref()
@@ -123,10 +132,13 @@ pub async fn perm_check_all_impl(runtime: &AppRuntime) -> PermissionsStatus {
     if let Ok(mut session) = runtime.session.write() {
         session.local_voice.mic_perm = mic;
     }
+    let remote_control_blocker = runtime.host_control_blocker();
     PermissionsStatus {
         mic,
         screen,
         accessibility,
+        remote_control_ready: remote_control_blocker.is_none(),
+        remote_control_blocker,
     }
 }
 
@@ -434,7 +446,10 @@ async fn join_room_locked(
         platform: AppRuntime::current_platform(),
         capabilities: PeerCapabilities {
             can_share_audio: true,
-            can_be_controlled_km: runtime.can_host_control(),
+            // A peer advertises implemented protocol capability, not a
+            // cached authorization. Native readiness and explicit consent
+            // are still checked on every host grant/input.
+            can_be_controlled_km: runtime.supports_native_control(),
             can_be_controlled_gamepad: false,
             can_decode_hevc: true,
             app_version: runtime.app_version.clone(),
@@ -2405,12 +2420,56 @@ pub async fn share_stop(
     Ok(snap)
 }
 
+// Keep the native commands as authoritative as the UI; a stale/injected
+// click must not start capture, approve someone else's request, or take over
+// a remote share when signaling is reconnecting.
+fn active_share_coord(snapshot: &AppUiSnapshot) -> Result<&RoomCoordSnapshot, LlError> {
+    snapshot
+        .coord
+        .as_ref()
+        .filter(|coord| {
+            snapshot.phase == RoomPhase::Active
+                && snapshot.self_peer_id.is_some()
+                && coord.share.status == ShareCoordStatus::Active
+                && coord.share.sharer_peer_id.is_some()
+        })
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))
+}
+
+fn approved_swap_coord<'a>(
+    snapshot: &'a AppUiSnapshot,
+    swap_id: &str,
+    now_ms: u64,
+) -> Result<&'a RoomCoordSnapshot, LlError> {
+    let coord = active_share_coord(snapshot)?;
+    if coord.share.sharer_peer_id == snapshot.self_peer_id
+        || !coord.share.pending_swap.as_ref().is_some_and(|p| {
+            p.swap_id == swap_id
+                && p.approved
+                && p.expires_at_ms > now_ms
+                && Some(&p.requester_peer_id) == snapshot.self_peer_id.as_ref()
+        })
+    {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    Ok(coord)
+}
+
 #[tauri::command]
 pub async fn share_swap_request(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     target_share_epoch: ShareEpoch,
 ) -> Result<AppUiSnapshot, LlError> {
+    let snapshot = runtime.ui_snapshot();
+    let coord = active_share_coord(&snapshot)?;
+    if coord.share.sharer_peer_id == snapshot.self_peer_id
+        || coord.share.share_epoch != target_share_epoch
+        || coord.share.pending_swap.is_some()
+        || (runtime.real_media.is_some() && !runtime.has_live_signaling())
+    {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
     if runtime.has_live_signaling() {
         runtime.send_signaling_checked(
             "share_swap_req",
@@ -2455,6 +2514,17 @@ pub async fn share_swap_decide(
     swap_id: String,
     decision: String,
 ) -> Result<AppUiSnapshot, LlError> {
+    let snapshot = runtime.ui_snapshot();
+    let coord = active_share_coord(&snapshot)?;
+    if coord.share.sharer_peer_id != snapshot.self_peer_id
+        || !matches!(decision.as_str(), "approve" | "reject")
+        || !coord.share.pending_swap.as_ref().is_some_and(|p| {
+            p.swap_id == swap_id && !p.approved && p.expires_at_ms > AppRuntime::now_ms()
+        })
+        || (runtime.real_media.is_some() && !runtime.has_live_signaling())
+    {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
     if runtime.has_live_signaling() {
         runtime.send_signaling_checked(
             "share_swap_decide",
@@ -2481,6 +2551,7 @@ pub async fn share_swap_decide(
                 "approve" => {
                     if let Some(ref mut pending) = coord.share.pending_swap {
                         pending.approved = true;
+                        pending.expires_at_ms = AppRuntime::now_ms().saturating_add(REQUEST_TTL_MS);
                     }
                 }
                 "reject" => {
@@ -2508,101 +2579,9 @@ pub async fn share_swap_commit(
     with_audio: bool,
     mac_app_pid: Option<u32>,
 ) -> Result<AppUiSnapshot, LlError> {
-    {
-        let sess = runtime
-            .session
-            .read()
-            .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        let approved = sess
-            .coord
-            .as_ref()
-            .and_then(|c| c.share.pending_swap.as_ref())
-            .is_some_and(|p| {
-                p.swap_id == swap_id
-                    && p.approved
-                    && Some(&p.requester_peer_id) == sess.self_peer_id.as_ref()
-                    && p.expires_at_ms > AppRuntime::now_ms()
-            });
-        if !approved {
-            return Err(LlError::new(ErrorCode::InvalidState));
-        }
-    }
-    if runtime.real_media.is_some() {
-        let _operation = runtime
-            .room_op
-            .try_lock()
-            .map_err(|_| LlError::new(ErrorCode::InvalidState))?;
-        if !runtime.has_live_signaling() || runtime.ui_snapshot().phase != RoomPhase::Active {
-            return Err(LlError::new(ErrorCode::InvalidState));
-        }
-        let prior = runtime
-            .ui_snapshot()
-            .coord
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        let token = runtime.begin_share_transition()?;
-        let preset_id = effective_sender_preset(&runtime, preset_id);
-        let prepared = configure_share_pipeline(
-            &runtime,
-            token,
-            source_kind,
-            &source_id,
-            preset_id,
-            with_audio,
-            mac_app_pid,
-        )
-        .await;
-        let dimensions = prepared.as_ref().ok().copied();
-        let result = match prepared {
-            Ok((width,height)) if runtime.share_transition_current(token) => runtime.send_signaling_checked("share_swap_commit",json!({
-                "swapId":swap_id,"presetId":preset_id,"sourceKind":source_kind,
-                "sourceDisplayId":if source_kind==ShareSourceKind::Display {Some(source_id.clone())} else {None},
-                "displayWidth":width,"displayHeight":height,"hasAudio":with_audio
-            })),
-            Ok(_) => Err(LlError::new(ErrorCode::InvalidState)),
-            Err(err) => Err(err),
-        };
-        if let Err(err) = result {
-            runtime.stop_local_share().await;
-            let _ = runtime.send_signaling_checked("share_swap_cancel", json!({"swapId":swap_id}));
-            return Err(err);
-        }
-        let (width, height) = dimensions.ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        let committed = wait_for_share_ack(
-            &runtime,
-            token,
-            prior.share.share_epoch.saturating_add(1),
-            prior.state_epoch,
-            source_kind,
-            &source_id,
-            width,
-            height,
-            with_audio,
-        )
-        .await;
-        if !committed
-            || (with_audio
-                && runtime
-                    .native_audio
-                    .as_ref()
-                    .is_some_and(|p| !p.is_share_audio_active()))
-        {
-            runtime.stop_local_share().await;
-            let _ = runtime.send_signaling_checked("share_swap_cancel", json!({"swapId":swap_id}));
-            return Err(LlError::new(ErrorCode::ShareStartTimeout));
-        }
-        if let Ok(mut slot) = runtime.share_audio_pid.lock() {
-            *slot = mac_app_pid;
-        }
-        if let Ok(mut sess) = runtime.session.write() {
-            sess.local_share.hide_local_mirror = source_kind == ShareSourceKind::Display
-                && runtime.capture.is_self_window_on_display(&source_id);
-        }
-        runtime.refresh_wake_lock();
-        return Ok(runtime.ui_snapshot());
-    }
-
-    let snap = share_start_impl(
+    let snap = share_swap_commit_impl(
         &runtime,
+        swap_id,
         preset_id,
         source_kind,
         source_id,
@@ -2614,12 +2593,236 @@ pub async fn share_swap_commit(
     Ok(snap)
 }
 
+// Caller owns room_op. A same-generation user stop or rejected prepare
+// still needs to release this staging pipeline. Generation invalidation
+// has already cut the sender and queued shutdown_room_locked; leave that
+// full teardown to its owner instead of mutating the next room's state.
+async fn cleanup_failed_swap_locked(runtime: &AppRuntime, token: (u64, u64)) {
+    if *runtime.room_generation.borrow() == token.0 {
+        runtime.stop_local_share().await;
+    }
+}
+
+fn cancel_failed_swap(runtime: &AppRuntime, token: (u64, u64), swap_id: &str) {
+    let _ = runtime.with_current_room_sync(token.0, || {
+        let _ = runtime.send_signaling_checked("share_swap_cancel", json!({"swapId":swap_id}));
+    });
+}
+
+pub async fn share_swap_commit_impl(
+    runtime: &AppRuntime,
+    swap_id: String,
+    preset_id: QualityPresetId,
+    source_kind: ShareSourceKind,
+    source_id: String,
+    with_audio: bool,
+    mac_app_pid: Option<u32>,
+) -> Result<AppUiSnapshot, LlError> {
+    let _operation = runtime
+        .room_op
+        .try_lock()
+        .map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    let snapshot = runtime.ui_snapshot();
+    let prior = approved_swap_coord(&snapshot, &swap_id, AppRuntime::now_ms())?.clone();
+    let live = runtime.has_live_signaling();
+    if runtime.real_media.is_some() && !live {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+
+    let token = runtime.begin_share_transition()?;
+    let expected_epoch = prior.share.share_epoch.saturating_add(1);
+    let preset_id = effective_sender_preset(runtime, preset_id);
+    let prepared = configure_share_pipeline(
+        runtime,
+        token,
+        source_kind,
+        &source_id,
+        preset_id,
+        with_audio,
+        mac_app_pid,
+    )
+    .await;
+
+    // Acquiring permissions, choosing a source and starting capture can take
+    // time. Revalidate consent, old ownership and the actual source immediately
+    // before submitting the atomic commit. Until ACK the sending gate is closed.
+    let still_approved = || {
+        let current = runtime.ui_snapshot();
+        runtime.share_transition_current(token)
+            && approved_swap_coord(&current, &swap_id, AppRuntime::now_ms()).is_ok_and(|coord| {
+                coord.share.share_epoch == prior.share.share_epoch
+                    && coord.share.sharer_peer_id == prior.share.sharer_peer_id
+                    && current.self_peer_id == snapshot.self_peer_id
+            })
+            && runtime
+                .capture
+                .active_capture_source()
+                .is_some_and(|src| src.kind == source_kind && src.id == source_id)
+            && (!with_audio
+                || !runtime
+                    .native_audio
+                    .as_ref()
+                    .is_some_and(|p| !p.is_share_audio_active()))
+    };
+    let (width, height) = match prepared {
+        Ok(dims) if still_approved() => dims,
+        Ok(_) => {
+            cleanup_failed_swap_locked(runtime, token).await;
+            if live {
+                cancel_failed_swap(runtime, token, &swap_id);
+            }
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        Err(err) => {
+            cleanup_failed_swap_locked(runtime, token).await;
+            if live {
+                cancel_failed_swap(runtime, token, &swap_id);
+            }
+            return Err(err);
+        }
+    };
+    if live {
+        let sent = runtime.with_current_room_sync(token.0, || {
+            if !still_approved() {
+                return Err(LlError::new(ErrorCode::InvalidState));
+            }
+            runtime.send_signaling_checked("share_swap_commit",json!({
+            "swapId":swap_id,"presetId":preset_id,"sourceKind":source_kind,
+            "sourceDisplayId":if source_kind==ShareSourceKind::Display {Some(source_id.clone())} else {None},
+            "displayWidth":width,"displayHeight":height,"hasAudio":with_audio
+            }))
+        }).unwrap_or_else(|| Err(LlError::new(ErrorCode::InvalidState)));
+        if let Err(err) = sent {
+            cleanup_failed_swap_locked(runtime, token).await;
+            cancel_failed_swap(runtime, token, &swap_id);
+            return Err(err);
+        }
+        let committed = wait_for_share_ack(
+            runtime,
+            token,
+            expected_epoch,
+            prior.state_epoch,
+            source_kind,
+            &source_id,
+            width,
+            height,
+            with_audio,
+        )
+        .await;
+        if !committed {
+            cleanup_failed_swap_locked(runtime, token).await;
+            let _ = runtime.with_current_room_sync(token.0, || {
+                // A successfully processed but delayed commit ACK must not
+                // leave the room advertising a dead capture. Stop only the
+                // exact new epoch (the server also verifies sender ownership).
+                // If commit was rejected, cancel the pending request instead.
+                let current = runtime.ui_snapshot();
+                if current.coord.as_ref().is_some_and(|coord| {
+                    coord.share.share_epoch == expected_epoch
+                        && coord.share.sharer_peer_id == current.self_peer_id
+                }) {
+                    let _ = runtime.send_signaling_checked(
+                        "share_stop",
+                        json!({"shareEpoch":expected_epoch,"reason":"source_closed"}),
+                    );
+                } else {
+                    let _ = runtime
+                        .send_signaling_checked("share_swap_cancel", json!({"swapId":swap_id}));
+                    // The coordinator may have accepted the commit but its ACK
+                    // has not arrived locally yet. Exact new epoch/owner checks
+                    // prevent this redundant stop from affecting the old share.
+                    let _ = runtime.send_signaling_checked(
+                        "share_stop",
+                        json!({"shareEpoch":expected_epoch,"reason":"source_closed"}),
+                    );
+                }
+            });
+            return Err(LlError::new(ErrorCode::ShareStartTimeout));
+        }
+        // The prepare phase can negotiate a video encoder before we own the
+        // share. The old epoch's keyframe is not usable by the new viewer;
+        // request a fresh IDR only after the matched ACK opens the sender.
+        if runtime.share_transition_current(token) {
+            if let Some(engine) = &runtime.real_media {
+                if engine.share_epoch() == expected_epoch {
+                    let _ = engine.request_keyframe().await;
+                }
+            }
+        }
+    } else {
+        // The isolated/mock runtime follows the same two-phase ownership
+        // change without starting an ordinary share (which rejects active shares).
+        let applied = runtime.with_current_room_sync(token.0, || {
+            if !runtime.share_transition_current(token) {
+                return false;
+            }
+            let current = runtime.ui_snapshot();
+            let Ok(coord) = approved_swap_coord(&current, &swap_id, AppRuntime::now_ms()) else {
+                return false;
+            };
+            if coord.share.share_epoch != prior.share.share_epoch
+                || coord.share.sharer_peer_id != prior.share.sharer_peer_id
+            {
+                return false;
+            }
+            let mut coord = coord.clone();
+            coord.state_epoch = coord.state_epoch.saturating_add(1);
+            coord.control = ControlCoordState {
+                control_epoch: coord.control.control_epoch.saturating_add(1),
+                ..ControlCoordState::default()
+            };
+            coord.share = ShareCoordState {
+                status: ShareCoordStatus::Active,
+                share_epoch: expected_epoch,
+                sharer_peer_id: current.self_peer_id,
+                preset_id,
+                source_kind: Some(source_kind),
+                source_display_id: (source_kind == ShareSourceKind::Display)
+                    .then(|| source_id.clone()),
+                display_width: width,
+                display_height: height,
+                has_audio: with_audio,
+                pending_swap: None,
+            };
+            runtime.apply_authoritative_snapshot(coord);
+            true
+        });
+        if applied != Some(true) {
+            cleanup_failed_swap_locked(runtime, token).await;
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+    }
+    runtime
+        .with_current_room_sync(token.0, || {
+            if let Ok(mut slot) = runtime.share_audio_pid.lock() {
+                *slot = mac_app_pid;
+            }
+            if let Ok(mut sess) = runtime.session.write() {
+                sess.local_share.hide_local_mirror = source_kind == ShareSourceKind::Display
+                    && runtime.capture.is_self_window_on_display(&source_id);
+            }
+            runtime.refresh_wake_lock();
+            runtime.ui_snapshot()
+        })
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))
+}
+
 #[tauri::command]
 pub async fn share_swap_cancel(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     swap_id: String,
 ) -> Result<AppUiSnapshot, LlError> {
+    let snapshot = runtime.ui_snapshot();
+    let coord = active_share_coord(&snapshot)?;
+    if !coord.share.pending_swap.as_ref().is_some_and(|p| {
+        p.swap_id == swap_id
+            && Some(&p.requester_peer_id) == snapshot.self_peer_id.as_ref()
+            && p.expires_at_ms > AppRuntime::now_ms()
+    }) || (runtime.real_media.is_some() && !runtime.has_live_signaling())
+    {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
     if runtime.has_live_signaling() {
         runtime.send_signaling_checked("share_swap_cancel", json!({ "swapId": swap_id }))?;
         return Ok(runtime.ui_snapshot());
@@ -3914,7 +4117,7 @@ pub async fn perm_check_all(
 // Only the explicit permission button invokes this request path. In particular,
 // enumerating sources and preflighting permissions must never trigger consent.
 #[cfg(target_os = "macos")]
-fn request_screen_if_needed(check: impl Fn() -> bool, request: impl FnOnce()) -> MicPermState {
+fn request_permission_if_needed(check: impl Fn() -> bool, request: impl FnOnce()) -> MicPermState {
     if !check() {
         request();
     }
@@ -3938,7 +4141,7 @@ pub async fn perm_request_screen(
         // the application main thread, never a worker or capture callback.
         let (tx, rx) = tokio::sync::oneshot::channel();
         _app.run_on_main_thread(move || {
-            let status = request_screen_if_needed(
+            let status = request_permission_if_needed(
                 || capture.has_screen_capture_permission(),
                 || {
                     ll_capture::mac_sck::MacSckBackend::request_screen_capture_access();
@@ -3960,6 +4163,41 @@ pub async fn perm_request_screen(
     Ok(MicPermState::Unknown)
 }
 
+// Only the explicitly clicked local button can request authorization. No
+// remote request, bootstrap, recheck, or input injection can trigger a prompt.
+#[tauri::command]
+pub async fn perm_request_accessibility(
+    _app: AppHandle,
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<MicPermState, LlError> {
+    if window.label() != "main" {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    #[cfg(target_os = "macos")]
+    if runtime.real_media.is_some() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        _app.run_on_main_thread(move || {
+            // An OS prompt may be asynchronous. Recheck effective permissions
+            // now and again when the user returns from System Settings.
+            let status = request_permission_if_needed(
+                ll_input::mac_inject::is_accessibility_trusted,
+                ll_input::mac_inject::request_accessibility_access,
+            );
+            let _ = tx.send(status);
+        })
+        .map_err(|e| {
+            LlError::with_detail(
+                ErrorCode::Internal,
+                format!("request accessibility permission: {e}"),
+            )
+        })?;
+        return rx.await.map_err(|_| LlError::new(ErrorCode::Internal));
+    }
+    let _ = runtime;
+    Ok(MicPermState::Unknown)
+}
+
 #[tauri::command]
 pub async fn perm_open_settings(kind: String) -> Result<(), LlError> {
     #[cfg(target_os = "macos")]
@@ -3974,13 +4212,31 @@ pub async fn perm_open_settings(kind: String) -> Result<(), LlError> {
             }
             _ => return Err(LlError::new(ErrorCode::InvalidState)),
         };
-        std::process::Command::new("open")
-            .arg(uri)
-            .spawn()
-            .map_err(|e| {
-                LlError::with_detail(ErrorCode::Internal, format!("open system settings: {e}"))
+        // LaunchServices may reject an old deep link on newer macOS. Fall
+        // back to the main Privacy & Security pane, and don't report success
+        // if even opening the pane failed.
+        let open = |uri: &str| std::process::Command::new("open").arg(uri).status();
+        let status = open(uri).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("open system settings: {e}"))
+        })?;
+        if status.success() {
+            return Ok(());
+        }
+        let fallback =
+            open("x-apple.systempreferences:com.apple.preference.security").map_err(|e| {
+                LlError::with_detail(
+                    ErrorCode::Internal,
+                    format!("open privacy & security settings: {e}"),
+                )
             })?;
-        Ok(())
+        if fallback.success() {
+            Ok(())
+        } else {
+            Err(LlError::with_detail(
+                ErrorCode::Internal,
+                "无法打开系统隐私与安全性设置",
+            ))
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -4386,14 +4642,14 @@ mod tests {
         use std::cell::Cell;
         let granted = Cell::new(false);
         let calls = Cell::new(0);
-        let status = request_screen_if_needed(
+        let status = request_permission_if_needed(
             || granted.get(),
             || {
                 calls.set(calls.get() + 1);
             },
         );
         assert_eq!(status, MicPermState::Denied); // still requires settings/quit
-        let status = request_screen_if_needed(
+        let status = request_permission_if_needed(
             || granted.get(),
             || {
                 calls.set(calls.get() + 1);
@@ -4401,12 +4657,24 @@ mod tests {
             },
         );
         assert_eq!(status, MicPermState::Granted);
-        let status = request_screen_if_needed(
+        let status = request_permission_if_needed(
             || granted.get(),
             || panic!("already authorized must not request again"),
         );
         assert_eq!(status, MicPermState::Granted);
         assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn mock_permission_preflight_never_advertises_native_control() {
+        let (rt, dir) = test_runtime("permission-preflight");
+        let permissions = perm_check_all_impl(&rt).await;
+        assert_eq!(permissions.mic, MicPermState::Granted);
+        assert_eq!(permissions.accessibility, MicPermState::Unknown);
+        assert!(!permissions.remote_control_ready);
+        assert!(!rt.supports_native_control());
+        assert!(!rt.can_host_control());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -4829,6 +5097,115 @@ mod tests {
             .unwrap(),
             "a stale token must not wait for the full acknowledgement deadline"
         );
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn share_swap_commit_preserves_old_owner_on_invalid_consent_or_capture_failure() {
+        let (mut rt, dir) = test_runtime("approved-swap");
+        // Use the real CaptureManager with a deterministic synthetic OS
+        // backend. The desktop's permissive MockVideoCapture accepts any
+        // source ID and cannot exercise a missing-source failure.
+        let sources = rt.capture.list_sources().await.unwrap();
+        rt.capture = Arc::new(ll_capture::CaptureManager::new_with_backend(
+            ll_capture::MockCaptureBackend::with_sources(sources),
+        ));
+        rt.begin_room_operation();
+        room_join_impl(&rt, "TEAM-ABC".into(), None).await.unwrap();
+        let original = {
+            let mut session = rt.session.write().unwrap();
+            let self_id = session.self_peer_id.clone().unwrap();
+            let coord = session.coord.as_mut().unwrap();
+            coord.state_epoch = 10;
+            coord.share.status = ShareCoordStatus::Active;
+            coord.share.share_epoch = 3;
+            let mut other = coord.peers[0].clone();
+            other.peer_id = "old-owner".into();
+            other.nickname = "Remote fixture".into();
+            other.avatar_slot = 1;
+            coord.peers.push(other);
+            coord.share.sharer_peer_id = Some("old-owner".into());
+            coord.share.pending_swap = Some(PendingSwapState {
+                swap_id: "approved-swap".into(),
+                requester_peer_id: self_id,
+                expires_at_ms: AppRuntime::now_ms().saturating_add(30_000),
+                approved: false,
+            });
+            coord.clone()
+        };
+        let attempt = |source: &str| {
+            share_swap_commit_impl(
+                &rt,
+                "approved-swap".into(),
+                QualityPresetId::Office1080p30,
+                ShareSourceKind::Display,
+                source.to_string(),
+                false,
+                None,
+            )
+        };
+        assert_eq!(
+            attempt("display-1").await.unwrap_err().code,
+            ErrorCode::InvalidState
+        );
+        assert!(rt.capture.active_capture_source().is_none());
+        assert_eq!(rt.ui_snapshot().coord.unwrap().share, original.share);
+        let mut expired = original.clone();
+        let pending = expired.share.pending_swap.as_mut().unwrap();
+        pending.approved = true;
+        pending.expires_at_ms = 0;
+        rt.session.write().unwrap().coord = Some(expired);
+        assert_eq!(
+            attempt("display-1").await.unwrap_err().code,
+            ErrorCode::InvalidState
+        );
+        assert!(rt.capture.active_capture_source().is_none());
+
+        let mut approved = original.clone();
+        approved.share.pending_swap.as_mut().unwrap().approved = true;
+        rt.session.write().unwrap().coord = Some(approved.clone());
+        assert!(attempt("missing-display").await.is_err());
+        assert!(rt.capture.active_capture_source().is_none());
+        assert_eq!(rt.ui_snapshot().coord.unwrap().share, approved.share);
+
+        let completed = attempt("display-1").await.unwrap();
+        let coord = completed.coord.unwrap();
+        assert_eq!(coord.share.sharer_peer_id, completed.self_peer_id);
+        assert_eq!(coord.share.share_epoch, 4);
+        assert!(coord.share.pending_swap.is_none());
+        assert_eq!(coord.share.source_display_id.as_deref(), Some("display-1"));
+        assert!(rt.capture.active_capture_source().is_some());
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_swap_cleanup_cannot_touch_a_new_generation() {
+        let (rt, dir) = test_runtime("stale-swap-cleanup");
+        rt.begin_room_operation();
+        room_join_impl(&rt, "TEAM-ABC".into(), None).await.unwrap();
+        let stale = rt.begin_share_transition().unwrap();
+        rt.invalidate_room_operation();
+        rt.shutdown_room_locked().await;
+        rt.begin_room_operation();
+        room_join_impl(&rt, "TEAM-NEW".into(), None).await.unwrap();
+        share_start_impl(
+            &rt,
+            QualityPresetId::Office1080p30,
+            ShareSourceKind::Display,
+            "display-1".into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let current = rt.ui_snapshot();
+        let _op = rt.room_op.lock().await;
+        cleanup_failed_swap_locked(&rt, stale).await;
+        assert_eq!(rt.ui_snapshot().coord, current.coord);
+        assert!(rt.capture.active_capture_source().is_some());
+        drop(_op);
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

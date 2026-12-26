@@ -10,6 +10,7 @@ import {
 } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
 import { getEmergencyHotkeyLabel } from "./utils";
+import { NativeControlReadinessNotice, useNativeControlReadiness } from "./NativeControlReadiness";
 
 export function HostGrantModal() {
   const open = useAppStore((s) => s.activeModal === "host_grant");
@@ -42,7 +43,9 @@ export function HostGrantModal() {
   const [submitting, setSubmitting] = useState(false);
 
   const canGamepad = !isTauriRuntime() && Boolean(selfPeer?.capabilities.canBeControlledGamepad);
-  const canNativeGrant = !isTauriRuntime() || Boolean(snapshot.phase === "active" && existingDisplayId && share?.sharerPeerId === selfPeerId && selfPeer?.capabilities.canBeControlledKm);
+  const nativeRuntime = isTauriRuntime();
+  const readiness = useNativeControlReadiness(open && nativeRuntime);
+  const canNativeGrant = !nativeRuntime || Boolean(snapshot.phase === "active" && existingDisplayId && share?.sharerPeerId === selfPeerId && readiness.ready);
   const hotkey = getEmergencyHotkeyLabel(platform);
 
   useEffect(() => {
@@ -154,6 +157,10 @@ export function HostGrantModal() {
               选择一位房内成员授予键鼠控制权限，你可随时暂停操作或按{" "}
               <strong className="mono">{hotkey}</strong> 紧急停止。
             </Dialog.Description>
+            {nativeRuntime && <NativeControlReadinessNotice readiness={readiness} platform={platform}
+              onError={(message) => showToast(message, "warn")} />}
+            {nativeRuntime && (!existingDisplayId || share?.sharerPeerId !== selfPeerId) &&
+              <div role="note" className="ll-field-error">原生键鼠控制仅支持自己共享完整显示器时授权，语音房或窗口分享不能授权。</div>}
 
             <div className="ll-field">
               <div className="ll-field-label">选择授权对象</div>

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatPanel } from "../components/ChatPanel";
+import { ShareSwapBanner, useShareSwapRequest } from "../components/ShareSwapBanner";
 import { displayVideoFps, LiveMediaMetrics, formatRate } from "../components/LiveMediaMetrics";
 import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
 import { HostControlBanner } from "../features/remote/HostControlBanner";
@@ -158,13 +159,13 @@ export function FullscreenStage() {
     }
   };
 
+  const shareSwap = useShareSwapRequest();
   const handleStopOrSwap = async () => {
     try {
       if (isSharer) {
         await ipcClient.shareStop();
-      } else if (share && !isTauriRuntime()) {
-        await ipcClient.shareSwapRequest(share.shareEpoch);
-        showToast("已申请换你共享屏幕", "info");
+      } else {
+        await shareSwap.request();
       }
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
@@ -197,6 +198,7 @@ export function FullscreenStage() {
       <EmergencyStillSharingBanner fullscreen />
       <div style={{position: "absolute", top: 8, left: 8, right: 8, zIndex: "var(--ll-z-hud)"}} data-remote-chrome="true">
         <HostControlBanner />
+        <ShareSwapBanner />
       </div>
 
       {/* Top 6px hotzone always wakes HUD even during active control focus */}
@@ -322,7 +324,7 @@ export function FullscreenStage() {
         <button
           type="button"
           className={`ll-btn sm${isSharer ? " stop" : ""}`}
-          disabled={!isSharer && isTauriRuntime()} title={!isSharer && isTauriRuntime() ? "安全换主尚未通过验收" : undefined}
+          disabled={!isSharer && !shareSwap.canRequest}
           onClick={() => void handleStopOrSwap()}
         >
           {isSharer ? (

@@ -32,7 +32,7 @@ import { moveDirectionalFocus } from "../components/keyboardNavigation";
 import { ChatPanel } from "../components/ChatPanel";
 import { displayVideoFps, LiveMediaMetrics } from "../components/LiveMediaMetrics";
 import { PeerCard } from "../components/PeerCard";
-import { ShareSwapBanner } from "../components/ShareSwapBanner";
+import { ShareSwapBanner, useShareSwapRequest } from "../components/ShareSwapBanner";
 import {
   InviteCodeModal,
   type ActiveInviteItem,
@@ -283,15 +283,7 @@ export function RoomWorkbench() {
     }
   };
 
-  const handleRequestSwapShare = async () => {
-    if (!share || isTauriRuntime()) return;
-    try {
-      await ipcClient.shareSwapRequest(share.shareEpoch);
-      showToast("已申请换你共享屏幕，等待对方确认", "info");
-    } catch (err) {
-      showToast(extractErrorMessage(err), "warn");
-    }
-  };
+  const shareSwap = useShareSwapRequest();
 
   const handleSenderPresetChange = async (presetId: QualityPresetId) => {
     if (!isSharer || isReconnecting || changingSenderPreset || presetId === share?.presetId) return;
@@ -608,7 +600,7 @@ export function RoomWorkbench() {
                       <button
                         type="button"
                         className="ll-btn sm control"
-                        disabled={!hostKmEligible || isReconnecting || peers.length <= 1 || isControlActive} title="需共享整屏并具备键鼠权限"
+                        disabled={snapshot.phase !== "active" || !share || share.sourceKind !== "display" || !share.sourceDisplayId || peers.length <= 1 || isControlActive} title="需共享整屏并具备键鼠权限"
                         onClick={() => openModal("host_grant")}
                       >
                         <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -620,8 +612,8 @@ export function RoomWorkbench() {
                       <button
                         type="button"
                         className="ll-btn sm"
-                        disabled={isTauriRuntime()} title="安全换主尚未通过验收，暂未开放"
-                        onClick={() => void handleRequestSwapShare()}
+                        disabled={!shareSwap.canRequest}
+                        onClick={() => void shareSwap.request()}
                       >
                         换我共享屏幕
                       </button>
@@ -910,8 +902,8 @@ export function RoomWorkbench() {
             <button
               type="button"
               className="ll-btn"
-              disabled={isTauriRuntime()} title="安全换主尚未通过验收，暂未开放"
-                        onClick={() => void handleRequestSwapShare()}
+              disabled={!shareSwap.canRequest}
+                        onClick={() => void shareSwap.request()}
             >
               <Monitor size={16} strokeWidth={1.75} aria-hidden="true" />
               <span>换我共享屏幕</span>

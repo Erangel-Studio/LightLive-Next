@@ -673,9 +673,62 @@ mod tests {
         engine_a.set_encoded_video_callback(Some(Arc::new(move |packet| {
             let _ = new_tx.try_send(packet);
         })));
-        // A capture/send is closed before the new owner can begin sending.
-        engine_a.set_local_share_allowed(false);
-        engine_a.stop_screen_video().await.unwrap();
+        // Prepare the requester exactly as the desktop command does: capture
+        // and negotiate its new track before the commit, but with its local
+        // sending gate still closed. The original owner must keep sending.
+        engine_b
+            .start_screen_video(width, height, QualityPresetId::Office1080p30)
+            .await
+            .expect("prepare requester video without taking ownership");
+        assert!(!engine_b.push_bgra_video_frame(width, height, &bgra, origin_us));
+        while video_rx.try_recv().is_ok() {}
+        let mut old_frame_received = false;
+        let mut old_frames_accepted = 0usize;
+        let mut preparation_tick = tokio::time::interval(Duration::from_millis(33));
+        let preparation_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < preparation_deadline
+            && (!old_frame_received || old_frames_accepted == 0)
+        {
+            while let Ok(packet) = video_rx.try_recv() {
+                assert_eq!(packet.share_epoch, epoch1);
+                old_frame_received = true;
+            }
+            assert!(
+                new_rx.try_recv().is_err(),
+                "requester leaked an unapproved frame"
+            );
+            tokio::select! {
+                Some(sig) = out_a.recv() => forward_signal(&mut ws_a, sig).await,
+                Some(sig) = out_b.recv() => forward_signal(&mut ws_b, sig).await,
+                Some(Ok(Message::Text(txt))) = ws_a.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        apply_inbound_rtc_signal(&engine_a, &env).await;
+                    }
+                }
+                Some(Ok(Message::Text(txt))) = ws_b.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        apply_inbound_rtc_signal(&engine_b, &env).await;
+                    }
+                }
+                _ = preparation_tick.tick() => {
+                    frame_index += 1;
+                    // AdaptFrame may skip a source frame for the configured
+                    // 30fps cadence. Assert actual continued delivery instead
+                    // of requiring every submitted frame to be encoded.
+                    old_frames_accepted += usize::from(engine_a.push_bgra_video_frame(
+                        width, height, &bgra, origin_us + (frame_index + 1) * 33_333,
+                    ));
+                    assert!(!engine_b.push_bgra_video_frame(
+                        width, height, &bgra, origin_us + (frame_index + 1) * 33_333,
+                    ));
+                }
+            }
+        }
+        if !old_frame_received || old_frames_accepted == 0 {
+            engine_a.shutdown_all().await;
+            engine_b.shutdown_all().await;
+            panic!("old owner must remain visible during preparation: received={old_frame_received}, accepted={old_frames_accepted}");
+        }
         ws_send(
             &mut ws_b,
             "share_swap_commit",
@@ -686,10 +739,54 @@ mod tests {
             }),
         )
         .await;
-        let committed = ws_recv_until_type(&mut ws_a, "state_sync").await;
-        let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
-        let swapped: RoomCoordSnapshot =
-            serde_json::from_value(committed.payload["snapshot"].clone()).unwrap();
+        // The desktop signaling reader keeps forwarding RTC while waiting
+        // for state_sync. Do likewise: waiting on a single message type would
+        // silently discard the prepared requester's SDP/ICE negotiation.
+        let mut committed_a: Option<RoomCoordSnapshot> = None;
+        let mut committed_b: Option<RoomCoordSnapshot> = None;
+        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < ack_deadline
+            && (committed_a.is_none() || committed_b.is_none())
+        {
+            tokio::select! {
+                Some(sig) = out_a.recv() => forward_signal(&mut ws_a, sig).await,
+                Some(sig) = out_b.recv() => forward_signal(&mut ws_b, sig).await,
+                Some(Ok(Message::Text(txt))) = ws_a.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        if env.msg_type == "state_sync" {
+                            let snapshot: RoomCoordSnapshot = serde_json::from_value(env.payload["snapshot"].clone()).unwrap();
+                            if snapshot.share.share_epoch == epoch1 + 1 && snapshot.share.sharer_peer_id.as_ref() == Some(&peer_b) {
+                                engine_a.set_share_owner(snapshot.share.share_epoch, Some(&peer_b));
+                                committed_a = Some(snapshot);
+                            }
+                        } else {
+                            apply_inbound_rtc_signal(&engine_a, &env).await;
+                        }
+                    }
+                }
+                Some(Ok(Message::Text(txt))) = ws_b.next() => {
+                    if let Ok(env) = serde_json::from_str::<WsEnvelope<Value>>(&txt) {
+                        if env.msg_type == "state_sync" {
+                            let snapshot: RoomCoordSnapshot = serde_json::from_value(env.payload["snapshot"].clone()).unwrap();
+                            if snapshot.share.share_epoch == epoch1 + 1 && snapshot.share.sharer_peer_id.as_ref() == Some(&peer_b) {
+                                engine_b.set_share_owner(snapshot.share.share_epoch, Some(&peer_b));
+                                committed_b = Some(snapshot);
+                            }
+                        } else {
+                            apply_inbound_rtc_signal(&engine_b, &env).await;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        let swapped = committed_a.expect("old owner must receive confirmed swap");
+        assert_eq!(
+            committed_b
+                .expect("requester must receive confirmed swap")
+                .share,
+            swapped.share
+        );
         let epoch2 = swapped.share.share_epoch;
         assert_eq!(epoch2, epoch1 + 1);
         assert_eq!(
@@ -706,12 +803,15 @@ mod tests {
             origin_us + (frame_index + 2) * 33_333
         ));
 
-        engine_b
-            .start_screen_video(width, height, QualityPresetId::Office1080p30)
-            .await
-            .unwrap();
-        engine_b.set_local_share_allowed(true);
+        // Acknowledge atomically changed ownership before opening B; A's
+        // stale capture is now stopped independently of the commit.
+        engine_a.stop_screen_video().await.unwrap();
+        assert!(engine_b.set_local_share_allowed_at_epoch(epoch2));
+        // New owner can have a negotiated encoder from the prepare phase;
+        // force a new IDR only after authoritative sender enable.
+        engine_b.request_keyframe().await.unwrap();
         let mut got_new = false;
+        let mut new_frames_accepted = 0usize;
         let mut frame_index2 = 0u64;
         let mut tick = tokio::time::interval(Duration::from_millis(33));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -740,15 +840,17 @@ mod tests {
                     }
                 }
                 _ = tick.tick() => {
-                    let _ = engine_b.push_bgra_video_frame(width, height, &bgra, origin_us + (frame_index2 + 1) * 33_333);
+                    new_frames_accepted += usize::from(engine_b.push_bgra_video_frame(width, height, &bgra, origin_us + (frame_index2 + 1) * 33_333));
                     frame_index2 += 1;
                 }
             }
         }
         if !got_new {
+            let tap = engine_a.video_tap_statistics();
+            let stats = engine_b.collect_stats().await;
             engine_a.shutdown_all().await;
             engine_b.shutdown_all().await;
-            panic!("new authoritative sharer never delivered an H264 keyframe");
+            panic!("new authoritative sharer never delivered an H264 keyframe: accepted={new_frames_accepted}, tap={tap:?}, encoder={:?}", stats.and_then(|s| s.encoder_details));
         }
 
         // 8. Sanitized diagnostic zero-leak check + clean room_leave

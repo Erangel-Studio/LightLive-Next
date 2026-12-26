@@ -38,8 +38,9 @@ export function SettingsHelpModal() {
   const showToast = useAppStore((s) => s.showToast);
   const [confirmInstall, setConfirmInstall] = useState(false);
   const [permissionRefresh, setPermissionRefresh] = useState(0);
-  const [requestingScreen, setRequestingScreen] = useState(false);
-  const screenRequestLock = useRef(false);
+  const [requestingPermission, setRequestingPermission] = useState<"screen" | "accessibility" | null>(null);
+  const [checkStatus, setCheckStatus] = useState<"checking" | "complete" | "error">("checking");
+  const permissionRequestLock = useRef(false);
   const phase = useAppStore((s) => s.snapshot.phase);
   const inRoom = phase !== "lobby";
   const handleInstall = async (confirmed = false) => {
@@ -53,16 +54,33 @@ export function SettingsHelpModal() {
     if (!open || settingsTab !== "permissions") return;
     let active = true;
     const refresh = () => {
-      if (!screenRequestLock.current) setPermissionRefresh((n) => n + 1);
+      if (!permissionRequestLock.current) setPermissionRefresh((n) => n + 1);
     };
-    if (!requestingScreen) {
+    const refreshOnVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    if (!requestingPermission) {
+      setCheckStatus("checking");
       void ipcClient.permCheckAll().then((next) => {
-        if (active) setPermissions(next);
-      }).catch((err) => { if (active) showToast(extractErrorMessage(err), "warn"); });
+        if (active) {
+          setPermissions(next);
+          setCheckStatus("complete");
+        }
+      }).catch((err) => {
+        if (active) {
+          setCheckStatus("error");
+          showToast(extractErrorMessage(err), "warn");
+        }
+      });
     }
     window.addEventListener("focus", refresh);
-    return () => { active = false; window.removeEventListener("focus", refresh); };
-  }, [open, settingsTab, permissionRefresh, requestingScreen, setPermissions, showToast]);
+    document.addEventListener("visibilitychange", refreshOnVisible);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refreshOnVisible);
+    };
+  }, [open, settingsTab, permissionRefresh, requestingPermission, setPermissions, showToast]);
   useEffect(() => { if (!open) setConfirmInstall(false); }, [open]);
 
   const handleDefaultPresetChange = async (preset: QualityPresetId) => {
@@ -116,20 +134,21 @@ export function SettingsHelpModal() {
   };
 
   const handleRefreshPerms = () => {
-    if (!screenRequestLock.current) setPermissionRefresh((n) => n + 1);
+    if (!permissionRequestLock.current) setPermissionRefresh((n) => n + 1);
   };
 
-  const handleRequestScreen = async () => {
-    if (screenRequestLock.current) return;
-    screenRequestLock.current = true;
-    setRequestingScreen(true);
+  const handleRequestPermission = async (kind: "screen" | "accessibility") => {
+    if (permissionRequestLock.current) return;
+    permissionRequestLock.current = true;
+    setRequestingPermission(kind);
     try {
-      await ipcClient.permRequestScreen();
+      if (kind === "screen") await ipcClient.permRequestScreen();
+      else await ipcClient.permRequestAccessibility();
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
     } finally {
-      screenRequestLock.current = false;
-      setRequestingScreen(false);
+      permissionRequestLock.current = false;
+      setRequestingPermission(null);
       handleRefreshPerms();
     }
   };
@@ -254,13 +273,17 @@ export function SettingsHelpModal() {
                   <button
                     type="button"
                     className="ll-btn sm"
-                    disabled={requestingScreen}
+                    disabled={requestingPermission !== null}
+                    aria-busy={checkStatus === "checking"}
                     onClick={handleRefreshPerms}
                   >
                     <RefreshCw size={13} strokeWidth={1.75} aria-hidden="true" />
                     <span>重新检测权限</span>
                   </button>
                 </div>
+                <span role="status" style={{ fontSize: "var(--ll-text-xs)", color: "var(--ll-ink-muted)" }}>
+                  {requestingPermission ? "正在等待系统权限申请…" : checkStatus === "checking" ? "正在检测当前应用的实际权限…" : checkStatus === "complete" ? "权限检测完成" : "检测失败，请重试；上次结果仅供参考"}
+                </span>
 
                 {[
                   {
@@ -272,13 +295,13 @@ export function SettingsHelpModal() {
                   {
                     kind: "screen" as const,
                     title: "屏幕录制权限",
-                    desc: "在当前运行的应用中检测屏幕录制授权，不会自动开始共享",
+                    desc: platform === "macos" ? "在当前运行的应用中检测屏幕录制授权，不会自动开始共享" : "Windows 屏幕捕获无需单独录屏授权，实际共享仍受系统窗口保护等限制",
                     status: permissions.screen,
                   },
                   {
                     kind: "accessibility" as const,
                     title: "辅助功能权限",
-                    desc: "后续允许他人协助操控键鼠时按需开启",
+                    desc: platform === "macos" ? "允许 LightLive 发送系统键鼠事件；仅系统授权不等于已允许某位成员控制" : "Windows 键鼠控制无需单独系统授权；仍受安全热键、系统权限和本次明确同意限制",
                     status: permissions.accessibility,
                   },
                 ].map((item) => (
@@ -305,9 +328,11 @@ export function SettingsHelpModal() {
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                       <span className={`ll-pill${item.status === "granted" ? " accent" : ""}`}>
-                        {permLabel(item.status)}
+                        {platform === "windows" && item.kind !== "mic" ? "无需单独授权" : permLabel(item.status)}
                       </span>
-                      {!(item.kind === "screen" && platform === "macos" && permissions.screen !== "granted") && <button
+                      {!(platform === "windows" && item.kind !== "mic") &&
+                        !(platform === "macos" && item.kind === "screen" && permissions.screen !== "granted") &&
+                        !(platform === "macos" && item.kind === "accessibility" && permissions.accessibility !== "granted") && <button
                         type="button"
                         className="ll-btn sm"
                         onClick={() => void ipcClient.permOpenSettings(item.kind).catch((err) => showToast(extractErrorMessage(err), "warn"))}
@@ -318,11 +343,28 @@ export function SettingsHelpModal() {
                   </div>
                 ))}
                 {platform === "macos" && permissions.screen !== "granted" && <ScreenPermissionRecovery
-                  requesting={requestingScreen} showRefresh={false}
-                  onRequest={() => void handleRequestScreen()}
+                  requesting={requestingPermission === "screen"} disabled={requestingPermission !== null} showRefresh={false}
+                  onRequest={() => void handleRequestPermission("screen")}
                   onRefresh={handleRefreshPerms}
                   onError={(message) => showToast(message, "warn")}
                 />}
+                {platform === "macos" && permissions.accessibility !== "granted" && (
+                  <div role="alert" className="ll-field-error" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <strong>当前运行的 LightLive 未获得完整键鼠控制系统权限</strong>
+                    <span>点击申请由 macOS 决定是否显示权限请求。也可在「隐私与安全性」中的「辅助功能」或新版系统的「设备控制与数据访问 / 系统与 App 保护覆盖」中选择当前安装的 LightLive。仅在你明确同意时才开启，并不会自动授权房间其他成员。</span>
+                    <span>若设置已开启而检测仍未通过，确认授权的是 Applications 中当前版本，完全退出应用后重新打开，再检测。切勿关闭系统保护或修改权限数据库。</span>
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                      <button type="button" className="ll-btn sm" disabled={requestingPermission !== null}
+                        onClick={() => void handleRequestPermission("accessibility")}>
+                        {requestingPermission === "accessibility" ? "正在申请权限…" : "申请辅助功能权限"}
+                      </button>
+                      <button type="button" className="ll-btn sm" disabled={requestingPermission !== null}
+                        onClick={() => void ipcClient.permOpenSettings("accessibility").catch((err) => showToast(extractErrorMessage(err), "warn"))}>
+                        前往系统设置
+                      </button>
+                    </div>
+                  </div>
+                )}
               </Tabs.Content>
 
               <Tabs.Content value="update" style={{ paddingTop: "16px", display: "flex", flexDirection: "column", gap: "14px" }}>

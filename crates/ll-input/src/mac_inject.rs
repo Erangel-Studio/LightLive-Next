@@ -93,22 +93,70 @@ extern "C" {
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *const c_void);
+    // CFIndex is a signed pointer-sized integer on macOS.
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        count: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+    static kAXTrustedCheckOptionPrompt: *const c_void;
 }
 
 /// Returns `true` if the current process holds macOS Accessibility permission
 /// required for `CGEventPost`.
 pub fn is_accessibility_trusted() -> bool {
+    // Both checks must pass. Event posting is a separate capability on
+    // some macOS versions; the AX result by itself cannot authorize CGEventPost.
     unsafe { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
+}
+
+/// Invoked exclusively for an explicit local user request on the app's main
+/// thread. Prompt via the exact CoreGraphics permission API first; if that is
+/// already available but AX trust is not, request AX trust separately. Neither
+/// return value grants access: the caller must perform a fresh effective check.
+pub fn request_accessibility_access() {
+    // SAFETY: all globals are immutable CoreFoundation singletons; the local
+    // dictionary retains them using the standard callbacks and is released exactly once.
+    unsafe {
+        if !CGPreflightPostEventAccess() {
+            let _ = CGRequestPostEventAccess();
+            return;
+        }
+        if !AXIsProcessTrusted() {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let options = CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
+            );
+            if !options.is_null() {
+                let _ = AXIsProcessTrustedWithOptions(options);
+                CFRelease(options);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
