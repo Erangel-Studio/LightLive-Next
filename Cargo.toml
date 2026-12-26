@@ -15,7 +15,7 @@ members = [
 exclude = ["vendor/webrtc-sys"]
 
 [workspace.package]
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 license = "Apache-2.0"
 

@@ -1,6 +1,6 @@
 {
   "name": "signaling",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "private": true,
   "type": "module",
   "engines": { "node": "^22.19.0 || >=24.0.0" },
