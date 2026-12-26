@@ -326,6 +326,9 @@ export interface VoiceProcessingDiagnostics {
   referenceDropped?: number;
   referenceGapMs?: number | null;
   processorResets?: number;
+  estimatedErleDb?: number;
+  estimatedEchoDelayMs?: number;
+  estimatedErlDb?: number;
   playout?: {
     mixerUnderrunEvents: number;
     mixerOverflowSamples: number;

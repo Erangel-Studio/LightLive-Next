@@ -63,9 +63,10 @@ describe("voice preferences and local microphone test", () => {
     render(<AudioDeviceModal />);
     await waitFor(() => expect(screen.queryByText("正在获取音频设备…")).not.toBeInTheDocument());
     expect(screen.getAllByText("等待实际状态")).toHaveLength(3);
+    expect(screen.getByText("AEC 估计回声衰减（ERLE）").parentElement).toHaveTextContent("--");
     act(() => useAppStore.getState().setAudioLevels({
       roomSessionId: "test-room-a", selfRms: .05, selfSpeaking: true, peerSpeaking: {},
-      voiceProcessing: { aecActive: true, nsActive: false, agcActive: true, rawRms: 0.1, processedRms: 0.05, processingMs: 1.24, degraded: true, captureDropped: 8, captureQueueFull: 2, captureStale: 3, captureInvalidPcm: 1, captureNativeSendFailed: 2, referenceDropped: 7, processorResets: 1, referenceGapMs: 20, playout: { mixerUnderrunEvents: 2, skippedClockTicks: 1, mixerOverflowSamples: 480, mixerClockDiscardedSamples: 960, deviceUnderrunSamples: 240, deviceOverflowSamples: 480, nativeReferenceDrops: 3 } },
+      voiceProcessing: { aecActive: true, nsActive: false, agcActive: true, rawRms: 0.1, processedRms: 0.05, processingMs: 1.24, degraded: true, captureDropped: 8, captureQueueFull: 2, captureStale: 3, captureInvalidPcm: 1, captureNativeSendFailed: 2, referenceDropped: 7, processorResets: 1, referenceGapMs: 20, estimatedErleDb: 27.83, estimatedEchoDelayMs: 36, estimatedErlDb: 10.83, playout: { mixerUnderrunEvents: 2, skippedClockTicks: 1, mixerOverflowSamples: 480, mixerClockDiscardedSamples: 960, deviceUnderrunSamples: 240, deviceOverflowSamples: 480, nativeReferenceDrops: 3 } },
     }));
     expect(screen.getAllByText("运行中")).toHaveLength(2);
     expect(screen.getByText("未运行（已请求开启）")).toBeInTheDocument();
@@ -76,6 +77,9 @@ describe("voice preferences and local microphone test", () => {
     expect(screen.getByText("无效 PCM / 发送失败").parentElement).toHaveTextContent("1 / 2");
     expect(screen.getByText("回声参考丢帧 / DSP 重置").parentElement).toHaveTextContent("7 / 1");
     expect(screen.getByText("最近回声参考间隔").parentElement).toHaveTextContent("20 ms");
+    expect(screen.getByText("AEC 估计回声衰减（ERLE）").parentElement).toHaveTextContent("27.8 dB");
+    expect(screen.getByText("AEC 估计延迟").parentElement).toHaveTextContent("36 ms");
+    expect(screen.getByText("AEC 估计回声耦合损耗（ERL）").parentElement).toHaveTextContent("10.8 dB");
     expect(screen.getByText("设备补静音 / 丢弃（samples）").parentElement).toHaveTextContent("240 / 480");
     expect(screen.getByText("混音溢出 / 时钟丢弃（samples）").parentElement).toHaveTextContent("480 / 960");
     const snapshot = structuredClone(useAppStore.getState().snapshot);
@@ -83,6 +87,7 @@ describe("voice preferences and local microphone test", () => {
     act(() => useAppStore.getState().setSnapshot(snapshot));
     expect(screen.queryByText("运行中")).not.toBeInTheDocument();
     expect(screen.queryByText("1.24 ms")).not.toBeInTheDocument();
+    expect(screen.queryByText("27.8 dB")).not.toBeInTheDocument();
   });
 
   it("expires microphone processing telemetry when the capture path stops emitting", async () => {

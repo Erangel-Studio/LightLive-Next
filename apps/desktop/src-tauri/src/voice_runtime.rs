@@ -15,6 +15,7 @@ const MAX_REFERENCE_AGE: Duration = Duration::from_millis(200);
 // An isolated 10ms gap is not a reason to relearn the acoustic path. Only
 // rebuild on a substantial observed break in render continuity.
 const RESET_REFERENCE_GAP: Duration = Duration::from_millis(100);
+const RESET_CAPTURE_GAP: Duration = Duration::from_millis(100);
 const RESET_REFERENCE_DROPS: u64 = 10;
 const MAX_MIC_QUEUE_AGE: Duration = Duration::from_millis(80);
 const MAX_STATUS_AGE: Duration = Duration::from_millis(500);
@@ -142,6 +143,9 @@ impl VoiceTelemetry {
             reference_gap_ms: r.reference_gap_ms,
             reference_dropped: r.reference_dropped,
             processor_resets: r.processor_resets,
+            estimated_erle_db: r.estimated_erle_db,
+            estimated_echo_delay_ms: r.estimated_echo_delay_ms,
+            estimated_erl_db: r.estimated_erl_db,
             playout: None,
             degraded: (self.requested.echo_cancellation && !r.aec_active)
                 || (self.requested.noise_suppression && !r.ns_active)
@@ -267,6 +271,7 @@ pub struct VoiceWorker {
     processor_resets: u64,
     pending: Vec<RenderFrame>,
     last_render: Option<Instant>,
+    last_capture: Option<Instant>,
 }
 
 impl VoiceWorker {
@@ -281,6 +286,7 @@ impl VoiceWorker {
             processor_resets: 0,
             pending: Vec::with_capacity(MAX_REFERENCE_FRAMES),
             last_render: None,
+            last_capture: None,
         }
     }
 
@@ -311,14 +317,29 @@ impl VoiceWorker {
         self.discontinuity = discontinuity;
         self.reference_dropped = self.reference_dropped.saturating_add(dropped);
         self.drops_since_render = self.drops_since_render.saturating_add(dropped);
-        if changed || config != self.config {
+        // A batched native capture can skip a substantial period (e.g. queue
+        // overflow, device resume) or re-anchor its hardware clock backwards.
+        // AEC3's render/capture history is sample-based: leaving that old
+        // alignment intact while capture resumes can return echo until it
+        // reacquires. Don't reset for an isolated missing 10ms quantum.
+        let capture_discontinuity = self.last_capture.is_some_and(|last| {
+            frame.at < last || frame.at.saturating_duration_since(last) >= RESET_CAPTURE_GAP
+        });
+        self.last_capture = Some(frame.at);
+        let dsp_changed = config.echo_cancellation != self.config.echo_cancellation
+            || config.noise_suppression != self.config.noise_suppression
+            || config.automatic_gain != self.config.automatic_gain;
+        if changed || dsp_changed || (config.echo_cancellation && capture_discontinuity) {
             self.processor = VoiceProcessor::new(config);
             self.processor_resets = self.processor_resets.saturating_add(1);
-            self.config = config;
-            self.reference = reference;
             self.last_render = None;
             self.drops_since_render = 0;
+        } else if config.input_gain_percent != self.config.input_gain_percent {
+            self.processor
+                .set_input_gain_percent(config.input_gain_percent);
         }
+        self.config = config;
+        self.reference = reference;
         for render in self.pending.drain(..) {
             // Never feed retrograde references after later audio was processed.
             if self.last_render.is_some_and(|at| render.at < at) {
@@ -456,9 +477,11 @@ mod tests {
         assert!(recovered.aec_active);
         assert_eq!(recovered.processor_resets, initial_resets);
         // Long absence is marked stale; don't repeatedly reset on capture.
-        for ms in [130, 140, 180] {
+        for ms in (30..=180).step_by(10) {
             let stale = capture(&mut worker, ms);
-            assert!(!stale.aec_active && !stale.render_reference);
+            if ms > 120 {
+                assert!(!stale.aec_active && !stale.render_reference);
+            }
             assert_eq!(stale.reference_gap_ms, Some(ms - 20));
             assert_eq!(stale.processor_resets, initial_resets);
         }
@@ -471,6 +494,55 @@ mod tests {
             capture(&mut worker, 200).processor_resets,
             resumed.processor_resets
         );
+    }
+
+    #[test]
+    fn capture_discontinuity_realigns_aec_even_with_continuous_render() {
+        let runtime = VoiceRuntime::default();
+        let reference = Arc::new(RenderReference::default());
+        runtime.replace_reference(Some(reference.clone()));
+        let config = VoiceProcessingConfig::default();
+        let mut worker = VoiceWorker::new(config);
+        let start = Instant::now();
+        let capture = |worker: &mut VoiceWorker, ms, config| {
+            let at = start + Duration::from_millis(ms);
+            let mut frame = MicFrame {
+                at,
+                enqueued_at: at,
+                pcm: [1234; SAMPLES],
+            };
+            worker.process(&runtime, &mut frame, config)
+        };
+        reference.push(&[300; SAMPLES], start);
+        let initial = capture(&mut worker, 0, config).processor_resets;
+        // A single missed 10ms frame doesn't restart the learned path.
+        for ms in [10, 20] {
+            reference.push(&[300; SAMPLES], start + Duration::from_millis(ms));
+        }
+        assert_eq!(capture(&mut worker, 20, config).processor_resets, initial);
+        // Keep perfect 10ms render continuity, but skip microphone delivery
+        // for 120ms. This is a capture gap, not a render gap.
+        for ms in (30..=140).step_by(10) {
+            reference.push(&[300; SAMPLES], start + Duration::from_millis(ms));
+        }
+        let resumed = capture(&mut worker, 140, config);
+        assert!(resumed.aec_active);
+        assert_eq!(resumed.processor_resets, initial + 1);
+        // A manual gain change is now post-DSP and must preserve adaptation.
+        let more_gain = VoiceProcessingConfig {
+            automatic_gain: config.automatic_gain,
+            input_gain_percent: 150,
+            ..config
+        };
+        reference.push(&[300; SAMPLES], start + Duration::from_millis(150));
+        assert_eq!(
+            capture(&mut worker, 150, more_gain).processor_resets,
+            initial + 1
+        );
+        // A retrograde mic clock cannot use the prior reference history.
+        let backwards = capture(&mut worker, 40, more_gain);
+        assert_eq!(backwards.processor_resets, initial + 2);
+        assert!(!backwards.render_reference);
     }
 
     #[test]

@@ -15,12 +15,15 @@
  */
 
 #include "livekit/apm.h"
+#include "webrtc-sys/src/apm.rs.h"
 
 #include "api/audio/builtin_audio_processing_builder.h"
+#include "api/audio/audio_processing_statistics.h"
 #include "api/environment/environment_factory.h"
 
 #include <iostream>
 #include <memory>
+#include <limits>
 
 namespace livekit_ffi {
 
@@ -55,6 +58,17 @@ int AudioProcessingModule::process_reverse_stream(const int16_t* src,
 
 int AudioProcessingModule::set_stream_delay_ms(int delay_ms) {
   return apm_->set_stream_delay_ms(delay_ms);
+}
+
+EchoStatistics AudioProcessingModule::echo_statistics() {
+  const auto stats = apm_->GetStatistics();
+  const double unavailable = std::numeric_limits<double>::quiet_NaN();
+  EchoStatistics result{};
+  result.return_loss_enhancement_db =
+      stats.echo_return_loss_enhancement.value_or(unavailable);
+  result.delay_ms = stats.delay_ms.value_or(-1);
+  result.return_loss_db = stats.echo_return_loss.value_or(unavailable);
+  return result;
 }
 
 std::unique_ptr<AudioProcessingModule> create_apm(

@@ -4,12 +4,12 @@
 //! and feeds the actual mixed render stream before capture. The application is
 //! responsible for room/producer generation fencing and microphone consent.
 
-use libwebrtc::native::apm::AudioProcessingModule;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
+use webrtc_sys::apm::MonoVoiceApm;
 
+#[cfg(test)]
 const SAMPLE_RATE: i32 = 48_000;
-const CHANNELS: i32 = 1;
 pub const VOICE_FRAME_SAMPLES: usize = 480;
 // The public libwebrtc APM interface expects a delay in [0, 500] ms.
 const MAX_STREAM_DELAY_MS: u32 = 500;
@@ -67,12 +67,45 @@ pub struct VoiceProcessingResult {
     /// Cumulative processor resets during this microphone generation.
     #[serde(default)]
     pub processor_resets: u64,
+    /// WebRTC internal estimates, not the network RTT or an acoustic lab test.
+    #[serde(default)]
+    pub estimated_erle_db: Option<f64>,
+    #[serde(default)]
+    pub estimated_echo_delay_ms: Option<u32>,
+    #[serde(default)]
+    pub estimated_erl_db: Option<f64>,
 }
 
 pub struct VoiceProcessor {
     config: VoiceProcessingConfig,
-    apm: Option<AudioProcessingModule>,
+    apm: Option<MonoVoiceApm>,
     last_render_at: Option<Instant>,
+    last_non_silent_render_at: Option<Instant>,
+    echo_stats: EchoMetrics,
+    echo_stats_frames: u8,
+}
+
+#[derive(Default, Clone, Copy)]
+struct EchoMetrics {
+    erle_db: Option<f64>,
+    delay_ms: Option<u32>,
+    erl_db: Option<f64>,
+}
+
+impl EchoMetrics {
+    fn from_native(stats: webrtc_sys::apm::ffi::EchoStatistics) -> Self {
+        Self {
+            erle_db: stats
+                .return_loss_enhancement_db
+                .is_finite()
+                .then_some(stats.return_loss_enhancement_db),
+            delay_ms: u32::try_from(stats.delay_ms).ok(),
+            erl_db: stats
+                .return_loss_db
+                .is_finite()
+                .then_some(stats.return_loss_db),
+        }
+    }
 }
 
 impl VoiceProcessor {
@@ -80,10 +113,9 @@ impl VoiceProcessor {
         config.input_gain_percent = config.input_gain_percent.min(200);
         let apm = (config.echo_cancellation || config.noise_suppression || config.automatic_gain)
             .then(|| {
-                AudioProcessingModule::new(
+                MonoVoiceApm::new(
                     config.echo_cancellation,
                     config.automatic_gain,
-                    true,
                     config.noise_suppression,
                 )
             });
@@ -91,11 +123,20 @@ impl VoiceProcessor {
             config,
             apm,
             last_render_at: None,
+            last_non_silent_render_at: None,
+            echo_stats: EchoMetrics::default(),
+            echo_stats_frames: 0,
         }
     }
 
     pub fn config(&self) -> VoiceProcessingConfig {
         self.config
+    }
+
+    /// The gain is post-DSP, so changing only the user gain must not reset
+    /// the learned acoustic path or the other APM filters.
+    pub fn set_input_gain_percent(&mut self, percent: u16) {
+        self.config.input_gain_percent = percent.min(200);
     }
 
     /// Processes a copy, never modifies samples destined for the speakers.
@@ -116,11 +157,14 @@ impl VoiceProcessor {
             return true;
         }
         let mut reference = *frame;
-        let success = self.apm.as_mut().is_some_and(|apm| {
-            apm.process_reverse_stream(&mut reference, SAMPLE_RATE, CHANNELS)
-                .is_ok()
-        });
+        let success = self
+            .apm
+            .as_mut()
+            .is_some_and(|apm| apm.process_render(&mut reference));
         self.last_render_at = success.then_some(rendered_at);
+        if success && frame.iter().any(|sample| sample.unsigned_abs() >= 100) {
+            self.last_non_silent_render_at = Some(rendered_at);
+        }
         success
     }
 
@@ -155,15 +199,13 @@ impl VoiceProcessor {
             .and_then(|at| captured_at.checked_duration_since(at));
         let render_reference = reference_age.is_some_and(|age| age <= MAX_REFERENCE_AGE);
         let valid_delay = delay_ms.filter(|delay| *delay <= MAX_STREAM_DELAY_MS);
-        let mut clipping = [false; VOICE_FRAME_SAMPLES];
+        let mut clipping = frame.map(|sample| sample == i16::MIN || sample == i16::MAX);
         let mut processed = *frame;
-        for (sample, clipped) in processed.iter_mut().zip(clipping.iter_mut()) {
-            // Integer calculation gives deterministic saturating gain and avoids
-            // float allocation/conversion overflow on the realtime path.
-            let scaled = i32::from(*sample) * i32::from(self.config.input_gain_percent) / 100;
-            *clipped = scaled <= i32::from(i16::MIN) || scaled >= i32::from(i16::MAX);
-            *sample = scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        }
+
+        // Feed AEC3 the unmodified microphone signal. In particular, applying
+        // a manual boost before AEC can clip an otherwise linear speaker echo
+        // into distortion the acoustic filter cannot model. Apply the user's
+        // outgoing mic gain after echo/noise cancellation instead.
 
         let mut delay_known = false;
         let success = match self.apm.as_mut() {
@@ -173,25 +215,53 @@ impl VoiceProcessor {
                     // capture/playout measurement is available. Never invent
                     // a 0ms device delay or substitute network RTT.
                     if let Some(delay) = valid_delay {
-                        delay_known = apm.set_stream_delay_ms(delay as i32).is_ok();
+                        delay_known = apm.set_stream_delay_ms(delay as i32);
                     }
                 }
-                apm.process_stream(&mut processed, SAMPLE_RATE, CHANNELS)
-                    .is_ok()
+                apm.process_capture(&mut processed)
             }
             None => true,
         };
+        // APM statistics have their own one-second aggregation window. Sample
+        // once per second of successful capture with real non-silent render
+        // activity; don't make silence, missing references, or stale samples
+        // look like proof that cancellation is effective.
+        let echo_active = success
+            && self.config.echo_cancellation
+            && render_reference
+            && self
+                .last_non_silent_render_at
+                .and_then(|at| captured_at.checked_duration_since(at))
+                .is_some_and(|age| age <= Duration::from_secs(1));
+        if echo_active {
+            self.echo_stats_frames += 1;
+            if self.echo_stats_frames >= 100 {
+                self.echo_stats_frames = 0;
+                if let Some(apm) = self.apm.as_mut() {
+                    self.echo_stats = EchoMetrics::from_native(apm.echo_statistics());
+                }
+            }
+        } else {
+            self.echo_stats = EchoMetrics::default();
+            self.echo_stats_frames = 0;
+        }
         if self.config.input_gain_percent == 0 {
-            // APM tails may otherwise generate output after gain reaches zero.
+            // APM still learns the real acoustic path, but its tails must not
+            // generate outgoing audio after the user sets gain to zero.
             frame.fill(0);
         } else if success {
-            *frame = processed;
+            for ((output, sample), clipped) in
+                frame.iter_mut().zip(processed).zip(clipping.iter_mut())
+            {
+                let scaled = i32::from(sample) * i32::from(self.config.input_gain_percent) / 100;
+                *clipped |= sample == i16::MIN
+                    || sample == i16::MAX
+                    || scaled <= i32::from(i16::MIN)
+                    || scaled >= i32::from(i16::MAX);
+                *output = scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            }
         }
-        let clipped_samples = clipping
-            .iter()
-            .zip(frame.iter())
-            .filter(|(clipped, sample)| **clipped || **sample == i16::MIN || **sample == i16::MAX)
-            .count() as u16;
+        let clipped_samples = clipping.iter().filter(|clipped| **clipped).count() as u16;
         VoiceProcessingResult {
             processed: success,
             aec_active: success && self.config.echo_cancellation && render_reference,
@@ -205,6 +275,9 @@ impl VoiceProcessor {
             delay_known,
             reference_gap_ms: reference_age
                 .map(|age| age.as_millis().min(u128::from(u64::MAX)) as u64),
+            estimated_erle_db: self.echo_stats.erle_db,
+            estimated_echo_delay_ms: self.echo_stats.delay_ms,
+            estimated_erl_db: self.echo_stats.erl_db,
             ..Default::default()
         }
     }
@@ -421,6 +494,98 @@ mod tests {
                 "independent near-end voiced signal must be preserved: {near_output_db:.2} dB, correlation={near_correlation:.3}"
             );
         }
+    }
+
+    #[test]
+    fn loud_linear_echo_is_cancelled_before_manual_microphone_boost() {
+        // Use the same loud, unclipped echo path in two independent AEC3
+        // instances. A manual 200% boost must alter the cancelled output, not
+        // introduce clipping before acoustic path estimation.
+        let mut normal = VoiceProcessor::new(config(true, false, false, 100));
+        let mut boosted = VoiceProcessor::new(config(true, false, false, 200));
+        let mut seed = 0x7d39_29a1u32;
+        let mut history = [[0_i16; VOICE_FRAME_SAMPLES]; 4];
+        let mut normal_energy = 0.0;
+        let mut boosted_energy = 0.0;
+        let mut raw_energy = 0.0;
+        let mut pre_gain_would_clip = 0;
+        for step in 0..800 {
+            let mut reference = [0; VOICE_FRAME_SAMPLES];
+            for sample in &mut reference {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *sample = ((seed >> 16) as i32 - 32768) as i16;
+            }
+            // 40ms linear echo at high volume, no ADC clipping.
+            let raw =
+                history[step % history.len()].map(|sample| (i32::from(sample) * 3 / 4) as i16);
+            history[step % history.len()] = reference;
+            let mut a = raw;
+            let mut b = raw;
+            assert!(normal.process_render(&reference));
+            assert!(boosted.process_render(&reference));
+            assert!(normal.process_capture(&mut a, Some(40)).processed);
+            assert!(boosted.process_capture(&mut b, Some(40)).processed);
+            if step >= 500 {
+                pre_gain_would_clip += raw.iter().filter(|s| s.unsigned_abs() > 16384).count();
+                raw_energy += energy(&raw);
+                normal_energy += energy(&a);
+                boosted_energy += energy(&b);
+                // The two DSP paths receive identical raw PCM and the boost
+                // is applied only afterward, including saturating output.
+                assert!(a.iter().zip(b).all(|(&sample, boosted)| {
+                    (i32::from(boosted)
+                        - (i32::from(sample) * 2).clamp(i32::from(i16::MIN), i32::from(i16::MAX)))
+                    .abs()
+                        <= 2
+                }));
+            }
+        }
+        assert!(
+            pre_gain_would_clip > 10_000,
+            "fixture must exercise pre-AEC clipping"
+        );
+        assert!(attenuation_db(raw_energy, normal_energy) > 15.0);
+        assert!(attenuation_db(raw_energy, boosted_energy) > 8.0);
+    }
+
+    #[test]
+    fn native_echo_statistics_are_optional_and_expire_without_render() {
+        let mut processor = VoiceProcessor::new(config(true, false, false, 100));
+        let start = Instant::now();
+        let mut seed = 0x9843_72fau32;
+        let mut prev = 0.0;
+        let mut history = [[0_i16; VOICE_FRAME_SAMPLES]; 4];
+        let mut measured = VoiceProcessingResult::default();
+        for step in 0..800 {
+            let at = start + Duration::from_millis(step as u64 * 10);
+            let mut reference = [0; VOICE_FRAME_SAMPLES];
+            for sample in &mut reference {
+                *sample = excitation(&mut seed, &mut prev, 15_000.0);
+            }
+            let mut mic = history[step % 4].map(|s| s / 2);
+            history[step % 4] = reference;
+            assert!(processor.process_render_at(&reference, at));
+            measured = processor.process_capture_at(&mut mic, Some(40), at);
+            if step < 99 {
+                assert!(measured.estimated_erle_db.is_none());
+            }
+        }
+        let erle = measured
+            .estimated_erle_db
+            .expect("AEC reports actual native ERLE");
+        assert!(erle.is_finite());
+        assert!(measured.estimated_echo_delay_ms.is_some());
+        assert!(measured.estimated_erl_db.is_some_and(f64::is_finite));
+        eprintln!(
+            "WebRTC internal ERLE={erle:.2}dB delay={:?}ms ERL={:?}dB",
+            measured.estimated_echo_delay_ms, measured.estimated_erl_db
+        );
+        let mut silent = [0; VOICE_FRAME_SAMPLES];
+        let stale =
+            processor.process_capture_at(&mut silent, None, start + Duration::from_secs(10));
+        assert!(stale.estimated_erle_db.is_none());
+        assert!(stale.estimated_echo_delay_ms.is_none());
+        assert!(stale.estimated_erl_db.is_none());
     }
 
     #[test]

@@ -43,6 +43,8 @@ struct AudioProcessingConfig {
   }
 };
 
+struct EchoStatistics;
+
 class AudioProcessingModule {
  public:
   AudioProcessingModule(const AudioProcessingConfig& config);
@@ -62,6 +64,7 @@ class AudioProcessingModule {
                              int num_channels);
 
   int set_stream_delay_ms(int delay_ms);
+  EchoStatistics echo_statistics();
 
  private:
   webrtc::scoped_refptr<webrtc::AudioProcessing> apm_;

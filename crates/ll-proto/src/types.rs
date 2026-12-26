@@ -900,6 +900,12 @@ pub struct VoiceDspSummary {
     #[serde(default)]
     pub processor_resets: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_erle_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_echo_delay_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_erl_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playout: Option<VoicePlayoutSummary>,
     pub degraded: bool,
 }
