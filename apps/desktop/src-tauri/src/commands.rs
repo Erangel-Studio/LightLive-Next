@@ -1285,7 +1285,7 @@ async fn configure_share_pipeline(runtime: &AppRuntime, token:(u64,u64), kind: S
     runtime.reset_share_pipeline(token)?;
     runtime.audio.stop_share_audio().await?;
     let source = runtime.capture.start_capture(kind, id, preset).await?;
-    let (w,h) = ll_capture::fit_dimensions_to_preset(source.bounds.width.max(2) as u32, source.bounds.height.max(2) as u32, preset);
+    let (w,h) = ll_capture::fit_source_dimensions_to_preset(&source, preset);
     if let Some(engine) = &runtime.real_media { engine.start_screen_video(w,h,preset).await?; engine.set_share_audio_active(with_audio); }
     runtime.media.set_share_preset(preset).await?;
     if with_audio {
@@ -1502,9 +1502,7 @@ pub async fn share_switch_source_impl(
 
     let hide_mirror = source_kind == ShareSourceKind::Display
         && runtime.capture.is_self_window_on_display(&source_id);
-    let raw_w = src.bounds.width.max(2) as u32;
-    let raw_h = src.bounds.height.max(2) as u32;
-    let (width, height) = ll_capture::fit_dimensions_to_preset(raw_w, raw_h, preset);
+    let (width, height) = ll_capture::fit_source_dimensions_to_preset(&src, preset);
     if let Some(engine) = &runtime.real_media {
         let _ = engine.start_screen_video(width, height, preset).await;
     }
@@ -3461,6 +3459,51 @@ mod tests {
             self_nickname: Some("new nick".into()), ..Default::default()
         }).is_err());
         assert_eq!(rt.settings.read().unwrap().self_nickname, before.self_nickname);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn share_start_and_source_switch_advertise_native_retina_or_safe_4k() {
+        let (mut rt, dir) = test_runtime("retina-native-share");
+        let make_source = |id: &str, width, height| CaptureSourceInfo {
+            id: id.into(),
+            name: id.into(),
+            kind: ShareSourceKind::Display,
+            is_primary: id == "display:retina",
+            bounds: ll_proto::DisplayBounds {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                coord_space: ll_proto::DisplayCoordSpace::MacGlobalPt,
+            },
+            scale_factor_pct: 200,
+            thumb_data_url: None,
+        };
+        let capture = Arc::new(ll_capture::CaptureManager::new_with_backend(
+            ll_capture::MockCaptureBackend::with_sources(vec![
+                make_source("display:retina", 1728, 1117),
+                make_source("display:5k", 2560, 1440),
+            ]),
+        ));
+        rt.capture = capture.clone();
+        room_join_impl(&rt, "RETINA-SHARE-TEST".into(), None).await.unwrap();
+        let started = share_start_impl(
+            &rt, QualityPresetId::Ultra4k60, ShareSourceKind::Display,
+            "display:retina".into(), false, None,
+        ).await.unwrap().coord.unwrap().share;
+        assert_eq!((started.display_width, started.display_height), (3456, 2234));
+        let frame = capture.backend().emit_synthetic_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (3456, 2234));
+        assert_eq!(capture.active_source().unwrap().bounds.width, 1728);
+
+        let switched = share_switch_source_impl(
+            &rt, ShareSourceKind::Display, "display:5k".into(), false, None,
+        ).await.unwrap().coord.unwrap().share;
+        assert_eq!((switched.display_width, switched.display_height), (3840, 2160));
+        let frame = capture.backend().emit_synthetic_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (3840, 2160));
+        room_leave_impl(&rt, false).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

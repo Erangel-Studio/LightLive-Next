@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ll_proto::ports::CaptureSourceInfo;
-use ll_proto::{DisplayBounds, LlError, QualityPresetId, ShareSourceKind};
+use ll_proto::{DisplayBounds, DisplayCoordSpace, LlError, QualityPresetId, ShareSourceKind};
 
 /// Pixel layout of [`CapturedRawFrame::i420_or_bgra`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,35 @@ pub fn fit_dimensions_to_preset(src_w: u32, src_h: u32, preset: QualityPresetId)
     (even_floor(out_w), even_floor(out_h))
 }
 
+/// Fits a capture source's backing pixels to the encoder preset. macOS bounds
+/// are logical points; Windows bounds already represent physical pixels even
+/// when its UI DPI scale is greater than 100%. Never mutate input geometry.
+pub fn fit_source_dimensions_to_preset(
+    source: &CaptureSourceInfo,
+    preset: QualityPresetId,
+) -> (u32, u32) {
+    let scale = match source.bounds.coord_space {
+        DisplayCoordSpace::MacGlobalPt if (50..=400).contains(&source.scale_factor_pct) => {
+            source.scale_factor_pct
+        }
+        _ => 100,
+    };
+    let to_pixels = |dimension: i32| {
+        let pixels = (dimension.max(2) as u64) * u64::from(scale) / 100;
+        pixels.min(u64::from(u32::MAX)) as u32
+    };
+    let width = to_pixels(source.bounds.width);
+    let height = to_pixels(source.bounds.height);
+    // Only macOS Ultra uses the native-fit exception. A 3456×2234 Retina
+    // display is below 4K's total-pixel budget even though taller than 2160.
+    if source.bounds.coord_space == DisplayCoordSpace::MacGlobalPt
+        && preset.allows_native_ultra_dimensions(width, height)
+    {
+        return (even_floor(width), even_floor(height));
+    }
+    fit_dimensions_to_preset(width, height, preset)
+}
+
 fn even_floor(v: u32) -> u32 {
     if v <= 2 {
         2
@@ -116,6 +145,81 @@ pub trait CaptureOsBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_dimensions_use_macos_backing_pixels_but_not_windows_dpi() {
+        let mut source = CaptureSourceInfo {
+            id: "display:test".into(),
+            name: "Test display".into(),
+            kind: ShareSourceKind::Display,
+            is_primary: true,
+            bounds: DisplayBounds {
+                x: -1728,
+                y: 0,
+                width: 1728,
+                height: 1117,
+                coord_space: DisplayCoordSpace::MacGlobalPt,
+            },
+            scale_factor_pct: 200,
+            thumb_data_url: None,
+        };
+        // Native 3456×2234 Retina panel fits within the 4K pixel budget.
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (3456, 2234)
+        );
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Office1080p30),
+            (1670, 1080)
+        );
+        assert_eq!(source.bounds.width, 1728);
+        assert_eq!(source.bounds.x, -1728);
+        // A 5K Mac display exceeds both the pixel budget and safe axis cap.
+        source.bounds.width = 2560;
+        source.bounds.height = 1440;
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (3840, 2160)
+        );
+        // A 4:3 Mac display can exceed the pixel budget within the axis cap.
+        source.bounds.width = 1800;
+        source.bounds.height = 1350;
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (2880, 2160)
+        );
+        // Axis limit also applies to an extreme aspect ratio below the pixel budget.
+        source.bounds.width = 2000;
+        source.bounds.height = 400;
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (3840, 768)
+        );
+        source.bounds.width = 1728;
+        source.bounds.height = 1117;
+        // Same bounds in the WinVirtualPx space are already pixels.
+        source.bounds.coord_space = DisplayCoordSpace::WinVirtualPx;
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (1728, 1116)
+        );
+        // A Windows source with the same physical size retains the normal 16:9 box.
+        source.bounds.width = 3456;
+        source.bounds.height = 2234;
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (3340, 2160)
+        );
+        source.bounds.width = 1728;
+        source.bounds.height = 1117;
+        // Missing/invalid scale gracefully uses a 1x source, not a 0px capture.
+        source.bounds.coord_space = DisplayCoordSpace::MacGlobalPt;
+        source.scale_factor_pct = 0;
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (1728, 1116)
+        );
+    }
 
     #[test]
     fn preset_dimension_scaling_preserves_aspect_and_even_alignment() {

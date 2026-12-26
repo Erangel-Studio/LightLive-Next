@@ -81,6 +81,21 @@ pub struct QualityPresetSpec {
 }
 
 impl QualityPresetId {
+    /// A native Retina frame may be taller than 2160 without exceeding the
+    /// Ultra preset's 4K pixel budget. Keep both axes within the 3840px
+    /// encoder bound; this is not a 5K/6K preset.
+    pub fn allows_native_ultra_dimensions(self, width: u32, height: u32) -> bool {
+        if self != Self::Ultra4k60 || width < 2 || height < 2 {
+            return false;
+        }
+        let spec = self.spec();
+        let max_axis = spec.width.max(spec.height);
+        width <= max_axis
+            && height <= max_axis
+            && u64::from(width) * u64::from(height)
+                <= u64::from(spec.width) * u64::from(spec.height)
+    }
+
     pub const fn spec(self) -> QualityPresetSpec {
         use DegradationPreference::*;
         use QualityPresetId::*;
@@ -644,6 +659,92 @@ pub struct UpdateManifest {
     pub signature_ed25519: Option<String>,
 }
 
+/// Address categories for diagnostic ICE candidates. Never serialize the actual address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IceAddressKind {
+    Unknown,
+    Mdns,
+    Loopback,
+    Private,
+    LinkLocal,
+    CarrierNat,
+    Synthetic,
+    Public,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IceCandidateKind {
+    Host,
+    Srflx,
+    Prflx,
+    Relay,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IceRouteProtocol {
+    Udp,
+    Tcp,
+    Tls,
+    Unknown,
+}
+
+/// Only known ICE service port categories, never an arbitrary peer port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IcePortKind {
+    StunTurn,
+    TlsTurn,
+    Https,
+    Http,
+    Dns,
+    Other,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaIceRouteDetails {
+    pub local_candidate_type: IceCandidateKind,
+    pub remote_candidate_type: IceCandidateKind,
+    pub local_address_kind: IceAddressKind,
+    pub remote_address_kind: IceAddressKind,
+    pub protocol: IceRouteProtocol,
+    pub remote_port_kind: IcePortKind,
+    pub relay_protocol: IceRouteProtocol,
+    /// Cumulative counters for the selected pair, not the whole process.
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    /// Rates are absent on the first sample, after a route change, or unavailable telemetry.
+    pub tx_kbps: Option<u32>,
+    pub rx_kbps: Option<u32>,
+    pub available_outgoing_kbps: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderLimitation {
+    None,
+    Cpu,
+    Bandwidth,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaEncoderDetails {
+    pub quality_limitation_reason: EncoderLimitation,
+    pub encoder_target_kbps: Option<u32>,
+    pub sender_allocation_kbps: Option<u32>,
+    pub sender_target_fps: Option<u32>,
+    pub sender_scale_down: Option<f64>,
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaStatsSummary {
@@ -656,6 +757,10 @@ pub struct MediaStatsSummary {
     pub rtt_ms: u32,
     pub loss_pct: f32,
     pub quality_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ice_route_details: Option<MediaIceRouteDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_details: Option<MediaEncoderDetails>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
