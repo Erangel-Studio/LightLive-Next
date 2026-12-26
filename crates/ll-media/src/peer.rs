@@ -4,7 +4,6 @@
 //! - H.264 codec preference & 6-preset bitrate/framerate/degradation control
 //! - 1 Hz `MediaStatsSummary` extraction
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
