@@ -56,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, windows-latest]
+        os: [macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -180,10 +180,14 @@ jobs:
           - os: windows-latest
             platform_key: windows-x64
             target: x86_64-pc-windows-msvc
-          - os: macos-26
+          - os: macos-15-intel
             platform_key: macos-aarch64
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
+    env:
+      # The Intel macOS runner cross-builds the shipped arm64 artifact.
+      # Keep libwebrtc aligned with the Cargo target, not the host CPU.
+      LK_WEBRTC_CPU_TAG: ${{ matrix.platform_key == 'macos-aarch64' && 'arm64' || '' }}
     steps:
       - uses: actions/checkout@v4
 

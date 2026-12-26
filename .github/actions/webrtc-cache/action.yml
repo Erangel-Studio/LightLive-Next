@@ -24,7 +24,8 @@ runs:
           process.exit(0);
         }
 
-        const key = `${process.platform}-${process.arch}`;
+        const hostArch = process.env.LK_WEBRTC_CPU_TAG || process.arch;
+        const key = `${process.platform}-${hostArch}`;
         const targets = {
           'darwin-arm64': { osTag: 'mac', cpuTag: 'arm64', libName: 'libwebrtc.a', dirBase: path.join(process.env.RUNNER_TEMP, 'll-webrtc') },
           'darwin-x64': { osTag: 'mac', cpuTag: 'x64', libName: 'libwebrtc.a', dirBase: path.join(process.env.RUNNER_TEMP, 'll-webrtc') },
