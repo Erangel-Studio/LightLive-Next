@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatPanel } from "../components/ChatPanel";
-import { LiveMediaMetrics, formatRate } from "../components/LiveMediaMetrics";
+import { displayVideoFps, LiveMediaMetrics, formatRate } from "../components/LiveMediaMetrics";
 import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
 import { HostControlBanner } from "../features/remote/HostControlBanner";
 import { EmergencyStillSharingBanner } from "../features/remote/EmergencyStillSharingBanner";
@@ -143,10 +143,11 @@ export function FullscreenStage() {
   }, [peers, snapshot.selfPeerId, snapshot.localVoice.muted, audioLevels]);
 
   const recvPct = Math.round(snapshot.localVoice.recvShareGain * 100);
+  const displayFps = displayVideoFps(mediaStats, isSharer);
   const hudResolution =
     isSharer && peers.length <= 1 ? "本机共享 · 暂无观众" :
-    mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && (isSharer || videoFrameAvailable)
-      ? `${mediaStats.height}p${mediaStats.fps}${mediaStats.rttMs > 0 ? ` · ${mediaStats.rttMs}ms` : ""}`
+    mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && displayFps != null && displayFps > 0 && (isSharer || videoFrameAvailable)
+      ? `${mediaStats.height}p${displayFps}${mediaStats.rttMs > 0 ? ` · ${mediaStats.rttMs}ms` : ""}`
       : isSharer ? "本机共享 · 等待发送统计" : "等待有效画面";
 
   const handleToggleMic = async () => {
@@ -235,7 +236,7 @@ export function FullscreenStage() {
             {mediaStats ? `${mediaStats.width}×${mediaStats.height}` : "--"}
           </span>
           <span className="tabular-nums mono">
-            {mediaStats ? `${mediaStats.fps} fps` : "--"}
+            {mediaStats && displayFps != null ? `${displayFps} fps` : "--"}
           </span>
           <span className="tabular-nums mono">视频 {formatRate(mediaStats?.bitrateKbps)}</span>
           <span className="tabular-nums mono">

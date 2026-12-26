@@ -21,6 +21,13 @@ export function formatLoss(stats: MediaStatsPayload | null): string {
   return stats && Number.isFinite(stats.lossPct) ? `${stats.lossPct.toFixed(1)}%` : "--";
 }
 
+/** Prefer the sender's one-second encoder sample over adaptation-smoothed RTP fps. */
+export function displayVideoFps(stats: MediaStatsPayload | null, isSharer: boolean): number | null {
+  const encoded = stats?.encoderDetails?.encodedFps;
+  if (isSharer && encoded != null && Number.isFinite(encoded) && encoded > 0) return encoded;
+  return stats?.fps ?? null;
+}
+
 /** Selected ICE path throughput, not whole-device internet speed. */
 export function LiveMediaMetrics({ stats, onDetails }: { stats: MediaStatsPayload | null; onDetails: () => void }) {
   return (

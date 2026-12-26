@@ -1780,6 +1780,19 @@ impl PeerSession {
                 0
             };
 
+            // The native outbound-rtp `framesPerSecond` field is a separate
+            // WebRTC estimate and can lag or describe only one simulcast layer
+            // (e.g. 22 fps while the frame/encode counters are 52 fps). For a
+            // sharer, prefer the counter-derived encoded rate when available;
+            // this is the same one-second window used by encoder diagnostics
+            // and prevents the UI from reporting a stale layer estimate.
+            fps = effective_video_fps(
+                fps,
+                encoder_details
+                    .as_ref()
+                    .and_then(|details| details.encoded_fps),
+            );
+
             let observed_encoder_shortfall = encoder_details.as_mut().is_some_and(|details| {
                 let measured = details.encoded_fps.unwrap_or(fps);
                 details.fps_below_target = details.sender_target_fps.map(|target| {
@@ -1968,6 +1981,13 @@ fn video_connection_budget_reserves_audio_without_forcing_video_floor() {
         );
         assert_eq!(settings.start_bitrate_bps, None);
     }
+}
+
+#[test]
+fn media_fps_prefers_counter_derived_encoder_rate_over_stale_rtp_estimate() {
+    assert_eq!(effective_video_fps(22, Some(52)), 52);
+    assert_eq!(effective_video_fps(22, Some(0)), 22);
+    assert_eq!(effective_video_fps(22, None), 22);
 }
 
 fn apply_video_encoding_budget(encoding: &mut RtpEncodingParameters, video_kbps: u32) {
@@ -2502,6 +2522,10 @@ fn encoder_details(
 
 fn positive_kbps(bps: f64) -> Option<u32> {
     (bps.is_finite() && bps > 0.0).then(|| (bps / 1000.0).round() as u32)
+}
+
+fn effective_video_fps(rtp_fps: u32, encoded_fps: Option<u32>) -> u32 {
+    encoded_fps.filter(|fps| *fps > 0).unwrap_or(rtp_fps)
 }
 
 fn candidate_kind(candidate: Option<IceCandidateType>) -> IceCandidateKind {

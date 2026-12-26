@@ -3,7 +3,7 @@ import { Activity, Copy, Download, RefreshCw, X } from "lucide-react";
 import { ipcClient } from "../../ipc/client";
 import { extractErrorMessage } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
-import { encoderName, formatLoss, formatRate } from "../LiveMediaMetrics";
+import { displayVideoFps, encoderName, formatLoss, formatRate } from "../LiveMediaMetrics";
 
 function Metric({ label, value }: { label: string; value: string }) {
   return <div className="ll-stat-box"><span className="ll-stat-label">{label}</span><span className="ll-stat-value tabular-nums mono">{value}</span></div>;
@@ -28,6 +28,7 @@ export function ShareDetailsModal() {
   const route = mediaStats?.iceRouteDetails;
   const voice = mediaStats?.voiceTransport;
   const encoder = isSharing && isSharer ? mediaStats?.encoderDetails : null;
+  const displayFps = displayVideoFps(mediaStats, isSharer);
   const encoderLimitation = encoder ? ({ none: "无报告限制", cpu: "CPU", bandwidth: "带宽", other: "其他" }[encoder.qualityLimitationReason]) : "--";
 
 
@@ -63,7 +64,7 @@ export function ShareDetailsModal() {
         ? "点对点直连"
         : "等待连接";
 
-  const hasVideo = Boolean(mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && mediaStats.bitrateKbps > 0 && (isSharer || videoFrameAvailable));
+  const hasVideo = Boolean(mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && displayFps != null && displayFps > 0 && mediaStats.bitrateKbps > 0 && (isSharer || videoFrameAvailable));
   const qualityLabel = isReconnecting ? "正在重连" : !isSharing ? "未共享画面" :
     isSharer && noViewers ? "本机共享中 · 暂无观众（无发送统计）" :
     !hasVideo ? (isSharer && permissions.screen !== "granted" ? "等待有效画面（请检查录屏权限）" : "等待有效画面或采集异常") :
@@ -138,7 +139,7 @@ export function ShareDetailsModal() {
               <h3 className="ll-diagnostic-heading">视频 · {isSharer ? "本端发送" : "本端接收"}</h3>
               <div className="ll-stats-grid">
                 <Metric label="画面分辨率" value={mediaStats && mediaStats.width > 2 && mediaStats.height > 2 ? `${mediaStats.width}×${mediaStats.height}` : "--"} />
-                <Metric label="实时帧率" value={optionalNumber(mediaStats?.fps, "fps")} />
+                <Metric label="实时帧率" value={optionalNumber(displayFps, "fps")} />
                 <Metric label="视频码率" value={formatRate(mediaStats?.bitrateKbps)} />
                 <Metric label="当前状态" value={qualityLabel} />
               </div>

@@ -30,7 +30,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { moveDirectionalFocus } from "../components/keyboardNavigation";
 import { ChatPanel } from "../components/ChatPanel";
-import { LiveMediaMetrics } from "../components/LiveMediaMetrics";
+import { displayVideoFps, LiveMediaMetrics } from "../components/LiveMediaMetrics";
 import { PeerCard } from "../components/PeerCard";
 import { ShareSwapBanner } from "../components/ShareSwapBanner";
 import {
@@ -337,10 +337,11 @@ export function RoomWorkbench() {
     ? `${mediaStats.connectionType === "relay" ? "中继" : mediaStats.connectionType === "direct" ? "直连" : "连接检测中"}${mediaStats.rttMs > 0 ? ` · ${mediaStats.rttMs} ms` : ""}`
     : "已连接";
 
+  const displayFps = displayVideoFps(mediaStats, isSharer);
   const resolutionText =
     isSharer && peers.length <= 1 ? "本机共享 · 暂无观众" :
-    mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && (isSharer || videoFrameAvailable)
-      ? `${mediaStats.width}×${mediaStats.height} · ${mediaStats.fps}fps`
+    mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && displayFps != null && displayFps > 0 && (isSharer || videoFrameAvailable)
+      ? `${mediaStats.width}×${mediaStats.height} · ${displayFps}fps`
       : isSharer ? "本机共享 · 等待发送统计" : "等待有效画面";
 
   const showMirrorGuard =
