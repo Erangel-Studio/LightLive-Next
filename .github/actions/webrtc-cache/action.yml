@@ -1,0 +1,163 @@
+name: Setup cached official libwebrtc
+description: Cache the verified official libwebrtc prebuilt directory across CI jobs via LK_CUSTOM_WEBRTC.
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve libwebrtc cache metadata
+      id: meta
+      shell: bash
+      run: |
+        node <<'EOF'
+        const fs = require('node:fs');
+        const os = require('node:os');
+        const path = require('node:path');
+
+        const output = (k, v) => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${k}=${v}\n`);
+        const skip = (reason) => {
+          console.log(`Skipping shared libwebrtc CI cache: ${reason}`);
+          output('enabled', 'false');
+        };
+
+        if (process.env.LK_CUSTOM_WEBRTC) {
+          skip('LK_CUSTOM_WEBRTC is already explicitly set');
+          process.exit(0);
+        }
+
+        const key = `${process.platform}-${process.arch}`;
+        const targets = {
+          'darwin-arm64': { osTag: 'mac', cpuTag: 'arm64', libName: 'libwebrtc.a', dirBase: path.join(process.env.RUNNER_TEMP, 'll-webrtc') },
+          'darwin-x64': { osTag: 'mac', cpuTag: 'x64', libName: 'libwebrtc.a', dirBase: path.join(process.env.RUNNER_TEMP, 'll-webrtc') },
+          'win32-x64': { osTag: 'win', cpuTag: 'x64', libName: 'webrtc.lib', dirBase: 'D:\\w' },
+        };
+        const spec = targets[key];
+        if (!spec) {
+          skip(`unsupported platform/arch ${key}`);
+          process.exit(0);
+        }
+
+        const readLockedVer = (lockPath) => {
+          if (!fs.existsSync(lockPath)) return undefined;
+          const text = fs.readFileSync(lockPath, 'utf8');
+          const m = text.match(/\[\[package\]\]\r?\nname = "webrtc-sys-build"\r?\nversion = "([^"]+)"/);
+          return m?.[1];
+        };
+
+        const rootVer = readLockedVer('Cargo.lock');
+        const tauriVer = readLockedVer(path.join('apps', 'desktop', 'src-tauri', 'Cargo.lock'));
+        if (!rootVer || !tauriVer || rootVer !== tauriVer) {
+          skip(`webrtc-sys-build lock mismatch (root=${rootVer}, tauri=${tauriVer})`);
+          process.exit(0);
+        }
+
+        const cargoHome = process.env.CARGO_HOME || path.join(os.homedir(), '.cargo');
+        const registrySrc = path.join(cargoHome, 'registry', 'src');
+        if (!fs.existsSync(registrySrc)) {
+          skip('Cargo registry src not yet populated');
+          process.exit(0);
+        }
+
+        const tags = new Set();
+        for (const entry of fs.readdirSync(registrySrc)) {
+          const libRs = path.join(registrySrc, entry, `webrtc-sys-build-${rootVer}`, 'src', 'lib.rs');
+          if (!fs.existsSync(libRs)) continue;
+          const m = fs.readFileSync(libRs, 'utf8').match(/pub const WEBRTC_TAG:\s*&str\s*=\s*"([^"]+)";/);
+          if (m?.[1]) tags.add(m[1]);
+        }
+        if (tags.size !== 1) {
+          skip(`expected exactly 1 WEBRTC_TAG for webrtc-sys-build ${rootVer}, found ${tags.size}`);
+          process.exit(0);
+        }
+
+        const [tag] = tags;
+        const isDebug = process.env.LK_DEBUG_WEBRTC === 'true';
+        const triple = `${spec.osTag}-${spec.cpuTag}-${isDebug ? 'debug' : 'release'}`;
+        const dir = path.join(spec.dirBase, triple);
+
+        output('enabled', 'true');
+        output('os_tag', spec.osTag);
+        output('cpu_tag', spec.cpuTag);
+        output('is_debug', String(isDebug));
+        output('lib_name', spec.libName);
+        output('triple', triple);
+        output('tag', tag);
+        output('build_ver', rootVer);
+        output('dir', dir);
+        EOF
+
+    - name: Cache official libwebrtc prebuilt directory
+      if: steps.meta.outputs.enabled == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.meta.outputs.dir }}
+        key: libwebrtc-v1-${{ steps.meta.outputs.triple }}-${{ steps.meta.outputs.tag }}-${{ steps.meta.outputs.build_ver }}
+
+    - name: Validate restored libwebrtc cache and configure LK_CUSTOM_WEBRTC
+      if: steps.meta.outputs.enabled == 'true'
+      shell: bash
+      env:
+        CACHE_DIR: ${{ steps.meta.outputs.dir }}
+        CACHE_OS_TAG: ${{ steps.meta.outputs.os_tag }}
+        CACHE_CPU_TAG: ${{ steps.meta.outputs.cpu_tag }}
+        CACHE_IS_DEBUG: ${{ steps.meta.outputs.is_debug }}
+        CACHE_LIB_NAME: ${{ steps.meta.outputs.lib_name }}
+      run: |
+        node <<'EOF'
+        const fs = require('node:fs');
+        const path = require('node:path');
+
+        const dir = process.env.CACHE_DIR;
+        const libName = process.env.CACHE_LIB_NAME;
+        const osTag = process.env.CACHE_OS_TAG;
+        const cpuTag = process.env.CACHE_CPU_TAG;
+        const isDebug = process.env.CACHE_IS_DEBUG;
+
+        const isNonEmptyRegularFile = (p) => {
+          try {
+            const st = fs.lstatSync(p);
+            return st.isFile() && st.size > 0;
+          } catch {
+            return false;
+          }
+        };
+
+        const isValid = () => {
+          try {
+            if (!fs.lstatSync(dir).isDirectory()) return false;
+          } catch {
+            return false;
+          }
+          const required = [
+            path.join(dir, 'lib', libName),
+            path.join(dir, 'include', 'api', 'peer_connection_interface.h'),
+            path.join(dir, 'webrtc.ninja'),
+            path.join(dir, 'desktop_capture.ninja'),
+            path.join(dir, 'args.gn'),
+          ];
+          if (!required.every(isNonEmptyRegularFile)) return false;
+          if (osTag === 'mac') {
+            const argsGn = fs.readFileSync(path.join(dir, 'args.gn'), 'utf8');
+            if (!/^target_os = "mac"$/m.test(argsGn)) return false;
+            if (!new RegExp(`^target_cpu = "${cpuTag}"$`, 'm').test(argsGn)) return false;
+            if (!new RegExp(`^is_debug = ${isDebug}$`, 'm').test(argsGn)) return false;
+          }
+          return true;
+        };
+
+        const pathExistsNoFollow = (p) => {
+          try {
+            fs.lstatSync(p);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        if (pathExistsNoFollow(dir) && !isValid()) {
+          console.log(`::warning::Removed incomplete or mismatched cached libwebrtc dir: ${dir}`);
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+
+        fs.appendFileSync(process.env.GITHUB_ENV, `LK_CUSTOM_WEBRTC=${dir}\n`);
+        console.log(`Configured LK_CUSTOM_WEBRTC=${dir} (present=${pathExistsNoFollow(dir)})`);
+        EOF

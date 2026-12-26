@@ -41,12 +41,37 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Cache Cargo registry & target
+      # Keep the root workspace and Tauri shell on one target directory so shared
+      # crates are compiled and cached once. Windows uses a short path to stay
+      # well below MAX_PATH for prebuilt libwebrtc/abseil headers.
+      - name: Use short shared Cargo target (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '[System.IO.File]::AppendAllText($env:GITHUB_ENV, "CARGO_TARGET_DIR=D:\t`n")'
+
+      - name: Use shared Cargo target (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry & shared target (Windows)
+        if: runner.os == 'Windows'
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> apps/desktop/src-tauri/target
+          shared-key: wave0-cargo-windows
+          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          workspaces: '. -> D:\t'
+
+      - name: Cache Cargo registry & shared target (macOS)
+        if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wave0-cargo-macos
+          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          workspaces: ". -> target"
+
+      - name: Setup cached official libwebrtc
+        uses: ./.github/actions/webrtc-cache
 
       - name: Clippy workspace (zero warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -81,7 +106,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: node --test scripts/release-quality.test.mjs
+      - run: pnpm test:release
       - run: pnpm --filter signaling typecheck
       - run: pnpm --filter signaling test
       - run: pnpm --filter desktop typecheck

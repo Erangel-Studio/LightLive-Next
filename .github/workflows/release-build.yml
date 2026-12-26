@@ -80,9 +80,9 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      # Keep the root workspace and the Tauri shell on one target directory.
-      # This lets the packaging job restore native/WebRTC objects produced by
-      # this job instead of compiling the same dependency graph again.
+      # Keep the root workspace and the Tauri shell on one target directory per
+      # job, with separate keys for debug test-rust and release build-desktop so
+      # concurrent jobs do not overwrite each other's cache.
       - name: Use short shared Cargo target (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -97,15 +97,20 @@ jobs:
         if: runner.os == 'Windows'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-cargo-windows
+          shared-key: release-test-cargo-windows
+          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
           workspaces: '. -> D:\t'
 
       - name: Cache Cargo registry & shared target (macOS)
         if: runner.os == 'macOS'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-cargo-macos
+          shared-key: release-test-cargo-macos
+          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
           workspaces: ". -> target"
+
+      - name: Setup cached official libwebrtc
+        uses: ./.github/actions/webrtc-cache
 
       - name: Clippy & Test workspace crates
         shell: bash
@@ -208,15 +213,20 @@ jobs:
         if: matrix.platform_key == 'windows-x64'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-cargo-windows
+          shared-key: release-build-cargo-windows
+          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
           workspaces: '. -> D:\t'
 
       - name: Cache Cargo registry & shared target (macOS)
         if: matrix.platform_key == 'macos-aarch64'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-cargo-macos
+          shared-key: release-build-cargo-macos
+          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
           workspaces: ". -> target"
+
+      - name: Setup cached official libwebrtc
+        uses: ./.github/actions/webrtc-cache
 
       - name: Install JS dependencies & build frontend
         run: |

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, existsSync, renameSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { frontendManifest, publishFrontend } from './build-frontend-stable.mjs';
+import { buildFrontend, canSkipFrontendBuild, frontendInputDigest, frontendManifest, publishFrontend } from './build-frontend-stable.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'lightlive-front-'));
@@ -68,4 +68,102 @@ test('unexpected symlinks are rejected without replacing the old tree', { skip: 
   symlinkSync(join(f.next, 'index.html'), join(f.next, 'alias.html'));
   assert.throws(() => publishFrontend(f), /Unexpected build output/);
   assert.equal(frontendManifest(f.dist), before);
+});
+
+function appFixture(t) {
+  const workspace = mkdtempSync(join(tmpdir(), 'lightlive-front-app-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const app = join(workspace, 'apps', 'desktop');
+  mkdirSync(join(app, 'src'), { recursive: true });
+  writeFileSync(join(workspace, 'package.json'), '{"name":"ws"}\n');
+  writeFileSync(join(workspace, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+  writeFileSync(join(app, 'package.json'), '{"name":"desktop"}\n');
+  writeFileSync(join(app, 'index.html'), '<html></html>\n');
+  writeFileSync(join(app, 'vite.config.ts'), 'export default {}\n');
+  writeFileSync(join(app, 'tsconfig.json'), '{}\n');
+  writeFileSync(join(app, 'src', 'main.tsx'), 'console.log(1)\n');
+  const scriptPath = join(workspace, 'build-frontend-stable.mjs');
+  writeFileSync(scriptPath, '// script v1\n');
+  const runFake = (outContent = 'bundle-v1') => {
+    const calls = [];
+    const runCommand = (args) => {
+      calls.push(args);
+      if (args[1] === 'vite') {
+        const outDir = args[args.indexOf('--outDir') + 1];
+        mkdirSync(outDir, { recursive: true });
+        writeFileSync(join(outDir, 'index.html'), outContent);
+      }
+    };
+    return { calls, runCommand };
+  };
+  return { workspace, app, scriptPath, runFake };
+}
+
+test('buildFrontend skips tsc and vite when inputs and dist are unchanged', t => {
+  const f = appFixture(t);
+  const first = f.runFake('v1');
+  assert.equal(buildFrontend(f.app, { env: {}, workspaceRoot: f.workspace, scriptPath: f.scriptPath, runCommand: first.runCommand }), true);
+  assert.equal(first.calls.length, 2);
+
+  const second = f.runFake('v1');
+  assert.equal(buildFrontend(f.app, { env: {}, workspaceRoot: f.workspace, scriptPath: f.scriptPath, runCommand: second.runCommand }), false);
+  assert.equal(second.calls.length, 0);
+});
+
+test('buildFrontend rebuilds on source, lockfile, env, .env, script, or dist tampering', t => {
+  const f = appFixture(t);
+  const stampPath = join(f.app, '.vite', 'build-stable-stamp.json');
+  const opts = (env = {}, runCommand = f.runFake('v1').runCommand) => ({
+    env,
+    workspaceRoot: f.workspace,
+    scriptPath: f.scriptPath,
+    stampPath,
+    runCommand,
+  });
+
+  // Initial build
+  assert.equal(buildFrontend(f.app, opts()), true);
+
+  // Source change
+  writeFileSync(join(f.app, 'src', 'main.tsx'), 'console.log(2)\n');
+  assert.equal(buildFrontend(f.app, opts()), true);
+  assert.equal(buildFrontend(f.app, opts()), false);
+
+  // Lockfile change
+  writeFileSync(join(f.workspace, 'pnpm-lock.yaml'), 'lockfileVersion: 9.1\n');
+  assert.equal(buildFrontend(f.app, opts()), true);
+
+  // VITE_* env change
+  assert.equal(buildFrontend(f.app, opts({ VITE_API_URL: 'https://example.test' })), true);
+  assert.equal(buildFrontend(f.app, opts({ VITE_API_URL: 'https://example.test' })), false);
+
+  // Added .env.production file
+  writeFileSync(join(f.app, '.env.production'), 'VITE_FLAG=1\n');
+  assert.equal(buildFrontend(f.app, opts({ VITE_API_URL: 'https://example.test' })), true);
+
+  // Script change
+  writeFileSync(f.scriptPath, '// script v2\n');
+  assert.equal(buildFrontend(f.app, opts({ VITE_API_URL: 'https://example.test' })), true);
+
+  // Tampered dist
+  writeFileSync(join(f.app, 'dist', 'index.html'), 'tampered');
+  assert.equal(buildFrontend(f.app, opts({ VITE_API_URL: 'https://example.test' })), true);
+  assert.equal(readFileSync(join(f.app, 'dist', 'index.html'), 'utf8'), 'v1');
+});
+
+test('buildFrontend fails closed when inputs contain symlinks or stamp is invalid', { skip: process.platform === 'win32' }, t => {
+  const f = appFixture(t);
+  const stampPath = join(f.app, '.vite', 'build-stable-stamp.json');
+  const dist = join(f.app, 'dist');
+  const opts = { env: {}, workspaceRoot: f.workspace, scriptPath: f.scriptPath, stampPath, runCommand: f.runFake('v1').runCommand };
+
+  assert.equal(buildFrontend(f.app, opts), true);
+
+  writeFileSync(stampPath, '{corrupt');
+  assert.equal(canSkipFrontendBuild({ dist, stampPath, inputDigest: frontendInputDigest(f.app, opts) }), false);
+  assert.equal(buildFrontend(f.app, opts), true);
+
+  symlinkSync(join(f.app, 'src', 'main.tsx'), join(f.app, 'src', 'link.tsx'));
+  assert.equal(frontendInputDigest(f.app, opts), undefined);
+  assert.equal(buildFrontend(f.app, opts), true);
 });
