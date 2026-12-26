@@ -6,6 +6,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A newer push supersedes an older main-branch verification. This prevents
+# stale commits from occupying runners while keeping pull-request runs isolated.
+concurrency:
+  group: wave0-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 

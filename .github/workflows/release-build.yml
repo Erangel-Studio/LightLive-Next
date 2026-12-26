@@ -69,7 +69,7 @@ jobs:
           cache: 'pnpm'
 
       - name: Install JS workspace deps (for wrangler E2E smoke)
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --prefer-offline
 
       - name: Worker WebSocket integration (Windows / Node 22)
         if: matrix.os == 'windows-latest'
@@ -80,12 +80,32 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Cache Cargo registry & target
+      # Keep the root workspace and the Tauri shell on one target directory.
+      # This lets the packaging job restore native/WebRTC objects produced by
+      # this job instead of compiling the same dependency graph again.
+      - name: Use short shared Cargo target (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '[System.IO.File]::AppendAllText($env:GITHUB_ENV, "CARGO_TARGET_DIR=D:\t`n")'
+
+      - name: Use shared Cargo target (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry & shared target (Windows)
+        if: runner.os == 'Windows'
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> apps/desktop/src-tauri/target
+          shared-key: release-cargo-windows
+          workspaces: '. -> D:\t'
+
+      - name: Cache Cargo registry & shared target (macOS)
+        if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-cargo-macos
+          workspaces: ". -> target"
 
       - name: Clippy & Test workspace crates
         shell: bash
@@ -124,7 +144,7 @@ jobs:
           cache: 'pnpm'
 
       - name: Install workspace JS dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --prefer-offline
 
       - name: Run Worker signaling tests
         shell: bash
@@ -145,7 +165,9 @@ jobs:
 
   build-desktop:
     name: Build Desktop (${{ matrix.platform_key }})
-    needs: [release-preflight, test-rust, test-js]
+    # Packaging is independent of the test jobs. Run it concurrently and let
+    # sign-and-publish-r2 gate publication on all tests plus both artifacts.
+    needs: release-preflight
     strategy:
       fail-fast: false
       matrix:
@@ -172,23 +194,33 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo registry & target (Windows)
+      - name: Use short shared Cargo target (Windows)
+        if: matrix.platform_key == 'windows-x64'
+        shell: pwsh
+        run: '[System.IO.File]::AppendAllText($env:GITHUB_ENV, "CARGO_TARGET_DIR=D:\t`n")'
+
+      - name: Use shared Cargo target (macOS)
+        if: matrix.platform_key == 'macos-aarch64'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry & shared target (Windows)
         if: matrix.platform_key == 'windows-x64'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: build-desktop-windows
-          workspaces: "apps/desktop/src-tauri -> D:\\t"
+          shared-key: release-cargo-windows
+          workspaces: '. -> D:\t'
 
-      - name: Cache Cargo registry & target (macOS)
+      - name: Cache Cargo registry & shared target (macOS)
         if: matrix.platform_key == 'macos-aarch64'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: build-desktop-macos
-          workspaces: "apps/desktop/src-tauri -> apps/desktop/src-tauri/target"
+          shared-key: release-cargo-macos
+          workspaces: ". -> target"
 
       - name: Install JS dependencies & build frontend
         run: |
-          pnpm install --frozen-lockfile
+          pnpm install --frozen-lockfile --prefer-offline
           pnpm --filter desktop build
 
       - name: Build Tauri bundle (Windows x64 NSIS)
@@ -196,7 +228,6 @@ jobs:
         shell: pwsh
         env:
           # Keep MSVC include paths for prebuilt libwebrtc/abseil well below Windows MAX_PATH (260).
-          CARGO_TARGET_DIR: D:\t
           LL_UPDATE_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL }}
         run: |
           pnpm --filter desktop tauri build --target ${{ matrix.target }} --bundles nsis
@@ -243,7 +274,7 @@ jobs:
           pnpm --filter desktop tauri build --target ${{ matrix.target }} --bundles app
           OUT_DIR="dist-artifacts/macos-aarch64"
           mkdir -p "${OUT_DIR}"
-          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/LightLive.app"
+          APP_PATH="${CARGO_TARGET_DIR}/${{ matrix.target }}/release/bundle/macos/LightLive.app"
           test -d "${APP_PATH}"
           VERSION="${{ needs.release-preflight.outputs.version }}"
           # Fail closed before generating distributable artifacts. The app
@@ -276,7 +307,7 @@ jobs:
 
   sign-and-publish-r2:
     name: Sign latest.json & Upload to R2
-    needs: [release-preflight, build-desktop]
+    needs: [release-preflight, test-rust, test-js, build-desktop]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_r2 == true
     runs-on: ubuntu-latest
     steps:
