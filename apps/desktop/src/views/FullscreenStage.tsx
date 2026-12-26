@@ -28,6 +28,8 @@ export function FullscreenStage() {
   const audioLevels = useAppStore((s) => s.audioLevels);
   const mediaStats = useAppStore((s) => s.mediaStats);
   const videoFrameAvailable = useAppStore((s) => s.videoFrameAvailable);
+  const localPreviewExpanded = useAppStore((s) => s.localPreviewExpanded);
+  const setLocalPreviewExpanded = useAppStore((s) => s.setLocalPreviewExpanded);
   const setFullscreen = useAppStore((s) => s.setFullscreen);
   const fullscreenChatOpen = useAppStore((s) => s.fullscreenChatOpen);
   const setFullscreenChatOpen = useAppStore((s) => s.setFullscreenChatOpen);
@@ -127,9 +129,10 @@ export function FullscreenStage() {
 
   const recvPct = Math.round(snapshot.localVoice.recvShareGain * 100);
   const hudResolution =
+    isSharer && peers.length <= 1 ? "本机共享 · 暂无观众" :
     mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && (isSharer || videoFrameAvailable)
       ? `${mediaStats.height}p${mediaStats.fps} · ${mediaStats.rttMs}ms`
-      : "等待有效画面";
+      : isSharer ? "本机共享 · 等待发送统计" : "等待有效画面";
 
   const handleToggleMic = async () => {
     try {
@@ -189,10 +192,13 @@ export function FullscreenStage() {
       />
 
       {/* 16:9 contain video canvas wrapped with controller focus overlay */}
-      <ControllerFocusOverlay
-        shareEpoch={share?.shareEpoch ?? 0}
-        inFullscreen
-      />
+      {isSharer && snapshot.localShare.hideLocalMirror && !localPreviewExpanded ? (
+        <div className="ll-mirror-guard">
+          <Monitor size={28} aria-hidden="true" />
+          <span>正在分享完整屏幕 · 已隐藏本机回显以避免无限镜像</span>
+          <button type="button" className="ll-btn sm" onClick={() => setLocalPreviewExpanded(true)}>展开本机预览</button>
+        </div>
+      ) : <ControllerFocusOverlay shareEpoch={share?.shareEpoch ?? 0} inFullscreen />}
 
       {/* Pointer-events-none active speaker pill */}
       {activeSpeakers.length > 0 && (

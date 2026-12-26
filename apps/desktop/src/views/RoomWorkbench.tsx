@@ -335,9 +335,10 @@ export function RoomWorkbench() {
     : "已连接";
 
   const resolutionText =
+    isSharer && peers.length <= 1 ? "本机共享 · 暂无观众" :
     mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && mediaStats.fps > 0 && (isSharer || videoFrameAvailable)
       ? `${mediaStats.width}×${mediaStats.height} · ${mediaStats.fps}fps`
-      : "等待有效画面";
+      : isSharer ? "本机共享 · 等待发送统计" : "等待有效画面";
 
   const showMirrorGuard =
     isSharer && snapshot.localShare.hideLocalMirror && !localPreviewExpanded;

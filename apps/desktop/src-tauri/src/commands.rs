@@ -1892,6 +1892,12 @@ fn video_attach_channel_impl(runtime:&Arc<AppRuntime>, share_epoch:ShareEpoch, o
     Ok(subscription)
 }
 
+/// Latest local-only preview; never subscribes to or sends a WebRTC video frame.
+#[tauri::command]
+pub fn video_local_preview(runtime: State<'_, Arc<AppRuntime>>, share_epoch: ShareEpoch) -> Response {
+    Response::new(runtime.local_preview_packet(share_epoch).unwrap_or_default())
+}
+
 #[tauri::command]
 pub async fn video_attach_channel(
     runtime: State<'_, Arc<AppRuntime>>,

@@ -812,6 +812,19 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Return only local pixels while the exact share authority is still live.
+    pub fn local_preview_packet(&self, epoch: u32) -> Option<Vec<u8>> {
+        let gate = self.local_sender_gate.lock().ok()?;
+        if gate.1 || gate.2 != 0 || epoch == 0 { return None; }
+        let session = self.session.read().ok()?;
+        if session.phase != RoomPhase::Active || !session.coord.as_ref().is_some_and(|c|
+            c.share.status == ShareCoordStatus::Active && c.share.share_epoch == epoch
+            && session.self_peer_id.is_some() && c.share.sharer_peer_id == session.self_peer_id) {
+            return None;
+        }
+        self.real_capture.as_ref()?.local_preview_packet(epoch)
+    }
+
     pub fn detach_video_channel(&self, expected:Option<u32>) {
         let Ok(_lock)=self.video_channel_op.lock() else{return;};
         let generation=self.video_channel_generation.load(Ordering::Acquire);
@@ -890,6 +903,7 @@ impl AppRuntime {
         gate.1 = false;
         gate.2 = 0;
         gate.0 = gate.0.wrapping_add(1);
+        if let Some(capture)=&self.real_capture {capture.clear_local_preview();}
         let mut generation = 0;
         self.room_generation.send_modify(|g| { *g = g.wrapping_add(1); generation = *g; });
         if let Some(media)=&self.real_media {media.set_inbound_host_generation(generation);}
@@ -1246,6 +1260,7 @@ impl AppRuntime {
     }
 
     fn close_local_sender_locked(&self) {
+        if let Some(capture)=&self.real_capture {capture.clear_local_preview();}
         self.share_audio_generation.fetch_add(1,Ordering::SeqCst);
         if let Some(engine)=&self.real_media {
             engine.set_local_share_allowed(false);
@@ -1298,7 +1313,11 @@ impl AppRuntime {
             || coord.share.source_display_id.as_deref()!=if kind==ShareSourceKind::Display {Some(source_id)}else{None}
             || coord.share.display_width!=width || coord.share.display_height!=height || coord.share.has_audio!=with_audio
             || (with_audio && self.native_audio.as_ref().is_some_and(|p|!p.is_share_audio_active())) {return false;}
-        self.real_media.as_ref().is_none_or(|m| m.set_local_share_allowed_at_epoch(epoch))
+        let allowed = self.real_media.as_ref().is_none_or(|m| m.set_local_share_allowed_at_epoch(epoch));
+        if allowed {
+            if let Some(capture)=&self.real_capture {capture.enable_local_preview(epoch, kind, source_id);}
+        }
+        allowed
     }
 
     pub async fn stop_local_share(&self) {

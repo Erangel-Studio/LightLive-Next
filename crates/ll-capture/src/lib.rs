@@ -5,6 +5,7 @@ pub mod backend;
 #[cfg(target_os = "macos")]
 pub mod mac_sck;
 pub mod manager;
+mod local_preview;
 pub mod mock;
 #[cfg(target_os = "windows")]
 pub mod win_wgc;

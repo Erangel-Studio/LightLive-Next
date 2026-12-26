@@ -218,6 +218,20 @@ describe("V1 Views smoke tests", () => {
     expect(screen.getByText(/等待有效画面/)).toBeInTheDocument();
   });
 
+  it("routes a solo self-share to local preview, never remote video or fake sending stats", async () => {
+    const remote = vi.spyOn(ipcClient, "attachVideoChannel");
+    const local = vi.spyOn(ipcClient, "localPreview").mockResolvedValue(null);
+    const snap = buildRoomSnapshot({ solo: true, sharing: true, sharerIsSelf: true });
+    useAppStore.getState().setSnapshot(snap);
+    render(<RoomWorkbench />);
+    expect(screen.getByTestId("local-preview")).toBeInTheDocument();
+    expect(screen.getByText("本机共享 · 暂无观众")).toBeInTheDocument();
+    await waitFor(() => expect(local).toHaveBeenCalledWith(3));
+    expect(remote).not.toHaveBeenCalled();
+    remote.mockRestore();
+    local.mockRestore();
+  });
+
   it("renders RoomWorkbench in solo voice-only state with 1-click copy key & empty chat", () => {
     useAppStore.getState().setSnapshot(buildRoomSnapshot({ solo: true, sharing: false }));
     render(<RoomWorkbench />);

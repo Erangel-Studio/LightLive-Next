@@ -273,6 +273,7 @@ pub fn run() {
             commands::share_takeover_coord,
             commands::share_set_viewer_preset,
             commands::video_attach_channel,
+            commands::video_local_preview,
             commands::video_detach_channel,
             commands::video_channel_stats,
             commands::video_request_keyframe,

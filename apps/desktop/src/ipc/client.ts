@@ -1010,6 +1010,11 @@ export const ipcClient = {
     };
   },
 
+  async localPreview(shareEpoch: number): Promise<Uint8Array | null> {
+    if (!isTauriRuntime()) return null;
+    return normalizeVideoChannelPacket(await invoke<unknown>("video_local_preview", { shareEpoch }));
+  },
+
   async videoRequestKeyframe(shareEpoch: number): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke("video_request_keyframe", { shareEpoch });

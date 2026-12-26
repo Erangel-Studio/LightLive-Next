@@ -18,6 +18,7 @@ import {
 } from "react";
 import { ipcClient, isTauriRuntime } from "../../ipc/client";
 import { CONTROL_SCOPE_KM, extractErrorMessage, type CtrlInputEvent } from "../../ipc/types";
+import { LocalPreviewCanvas } from "../../renderer/LocalPreviewCanvas";
 import { WebCodecsCanvas } from "../../renderer/WebCodecsCanvas";
 import { useAppStore } from "../../store/useAppStore";
 import {
@@ -449,14 +450,16 @@ export function ControllerFocusOverlay({
         if (isFocused) e.preventDefault();
       }}
     >
-      <WebCodecsCanvas
+      {selfPeerId && share?.sharerPeerId === selfPeerId ? (
+        <LocalPreviewCanvas shareEpoch={shareEpoch} />
+      ) : <WebCodecsCanvas
         shareEpoch={shareEpoch}
         isControlFocused={isFocused}
         onDecoderStall={() => {
           void releaseFocus();
           setDecoderStallNotice(true);
         }}
-      />
+      />}
 
       {/* Visually-hidden IME capture sink when actively controlling */}
       {isFocused && (

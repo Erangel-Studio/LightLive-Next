@@ -30,6 +30,7 @@ struct ManagerState {
     active_source: Option<CaptureSourceInfo>,
     active_preset: Option<QualityPresetId>,
     generation: u64,
+    local_preview: crate::local_preview::LocalPreview,
     frame_callback: Option<FrameCallback>,
     event_callback: Option<CaptureEventCallback>,
 }
@@ -99,6 +100,25 @@ impl<B: CaptureOsBackend> CaptureManager<B> {
         configured.or_else(|| self.backend.query_self_window_bounds())
     }
 
+    /// Enable preview only for the currently authorized native source.
+    pub fn enable_local_preview(&self, epoch: u32, kind: ShareSourceKind, source_id: &str) {
+        if let Ok(mut guard) = self.state.write() {
+            if epoch != 0 && guard.generation != 0 && guard.active_source.as_ref().is_some_and(|s| s.kind == kind && s.id == source_id) {
+                guard.local_preview.enable(epoch);
+            }
+        }
+    }
+
+    pub fn clear_local_preview(&self) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.local_preview.clear();
+        }
+    }
+
+    pub fn local_preview_packet(&self, epoch: u32) -> Option<Vec<u8>> {
+        self.state.read().ok()?.local_preview.packet(epoch)
+    }
+
     /// Registers or clears the callback receiving raw captured frames.
     pub fn set_frame_callback(&self, cb: Option<FrameCallback>) {
         if let Ok(mut guard) = self.state.write() {
@@ -159,6 +179,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         preset: QualityPresetId,
     ) -> Result<CaptureSourceInfo, LlError> {
         let _operation = self.operation.lock().await;
+        self.clear_local_preview();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_event = Arc::clone(&closed);
@@ -168,8 +189,9 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         let initialized = Arc::new(AtomicBool::new(false));
         let initialized_cb = Arc::clone(&initialized);
         let on_frame: FrameCallback = Arc::new(move |frame: CapturedRawFrame| {
-            let cb = state_for_frame.read().ok().and_then(|g| {
+            let cb = state_for_frame.write().ok().and_then(|mut g| {
                 if g.generation == generation {
+                    g.local_preview.accept(&frame);
                     g.frame_callback.clone()
                 } else {
                     None
@@ -209,6 +231,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
                             guard.active_source = None;
                             guard.active_preset = None;
                             guard.generation = 0;
+                            guard.local_preview.clear();
                         }
                         guard.cached_sources.retain(|s| s.id != *closed_id);
                     }
@@ -232,6 +255,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
             guard.active_source = None;
             guard.active_preset = None;
             guard.generation = 0;
+            guard.local_preview.clear();
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "capture source closed during initialization",
@@ -266,6 +290,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         // Invalidate before asynchronous OS teardown so no late frame is delivered.
         if let Ok(mut guard) = self.state.write() {
             guard.generation = 0;
+            guard.local_preview.clear();
         }
         self.backend.stop_capture().await?;
         let mut guard = self.state.write().map_err(|_| {
@@ -458,6 +483,36 @@ mod tests {
 
         // Stopping again is idempotent
         manager.stop_capture().await.expect("idempotent stop");
+    }
+
+    #[tokio::test]
+    async fn local_preview_requires_active_source_and_clears_at_switch_stop_and_close() {
+        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        manager.start_capture(ShareSourceKind::Display, "display:win-primary", QualityPresetId::Saver720p30).await.unwrap();
+        manager.backend().emit_synthetic_frame();
+        assert!(manager.local_preview_packet(7).is_none());
+        manager.enable_local_preview(7, ShareSourceKind::Display, "wrong-id");
+        manager.backend().emit_synthetic_frame();
+        assert!(manager.local_preview_packet(7).is_none());
+        manager.enable_local_preview(7, ShareSourceKind::Display, "display:win-primary");
+        manager.backend().emit_synthetic_frame();
+        assert!(manager.local_preview_packet(7).is_some());
+        assert!(manager.local_preview_packet(8).is_none());
+
+        manager.start_capture(ShareSourceKind::Window, "window:game-1001", QualityPresetId::Saver720p30).await.unwrap();
+        assert!(manager.local_preview_packet(7).is_none());
+        manager.enable_local_preview(8, ShareSourceKind::Window, "window:game-1001");
+        manager.backend().emit_synthetic_frame();
+        assert!(manager.local_preview_packet(8).is_some());
+        manager.backend().simulate_source_closed("window:game-1001");
+        assert!(manager.local_preview_packet(8).is_none());
+
+        manager.start_capture(ShareSourceKind::Display, "display:win-primary", QualityPresetId::Saver720p30).await.unwrap();
+        manager.enable_local_preview(9, ShareSourceKind::Display, "display:win-primary");
+        manager.backend().emit_synthetic_frame();
+        assert!(manager.local_preview_packet(9).is_some());
+        manager.stop_capture().await.unwrap();
+        assert!(manager.local_preview_packet(9).is_none());
     }
 
     #[tokio::test]
