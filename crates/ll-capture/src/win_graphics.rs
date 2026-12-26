@@ -68,6 +68,15 @@ impl Drop for Apartment {
     }
 }
 
+struct StagingTextures {
+    width: u32,
+    height: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    textures: [ID3D11Texture2D; 2],
+    write_index: usize,
+    has_previous_copy: bool,
+}
+
 pub(super) struct WgcCapture {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
@@ -78,12 +87,7 @@ pub(super) struct WgcCapture {
     context: ID3D11DeviceContext,
     device: IDirect3DDevice,
     size: SizeInt32,
-    staging: Option<(
-        u32,
-        u32,
-        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-        ID3D11Texture2D,
-    )>,
+    staging: Option<StagingTextures>,
     _apartment: Apartment,
 }
 
@@ -239,8 +243,10 @@ impl WgcCapture {
                 "frame texture does not match captured source",
             ));
         }
-        if !self.staging.as_ref().is_some_and(|(w, h, fmt, _)| {
-            *w == desc.Width && *h == desc.Height && *fmt == desc.Format
+        if !self.staging.as_ref().is_some_and(|staging| {
+            staging.width == desc.Width
+                && staging.height == desc.Height
+                && staging.format == desc.Format
         }) {
             let staged = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
@@ -249,26 +255,62 @@ impl WgcCapture {
                 MiscFlags: 0,
                 ..desc
             };
-            let mut staging = None;
+            let mut staging_a = None;
+            let mut staging_b = None;
             unsafe {
                 self.native_device
-                    .CreateTexture2D(&staged, None, Some(&mut staging))
+                    .CreateTexture2D(&staged, None, Some(&mut staging_a))
+                    .and_then(|_| {
+                        self.native_device
+                            .CreateTexture2D(&staged, None, Some(&mut staging_b))
+                    })
             }
             .map_err(|e| error("staging texture", e))?;
-            self.staging = Some((
-                desc.Width,
-                desc.Height,
-                desc.Format,
-                staging.ok_or_else(|| LlError::new(ErrorCode::Internal))?,
-            ));
+            self.staging = Some(StagingTextures {
+                width: desc.Width,
+                height: desc.Height,
+                format: desc.Format,
+                textures: [
+                    staging_a.ok_or_else(|| LlError::new(ErrorCode::Internal))?,
+                    staging_b.ok_or_else(|| LlError::new(ErrorCode::Internal))?,
+                ],
+                write_index: 0,
+                has_previous_copy: false,
+            });
         }
-        let staging = &self.staging.as_ref().expect("created staging").3;
+        let (staging, has_previous_copy) = {
+            let state = self.staging.as_mut().expect("created staging");
+            let write_index = state.write_index;
+            let read_index = 1usize.saturating_sub(write_index);
+            let write_texture = &state.textures[write_index];
+            unsafe { self.context.CopyResource(write_texture, &texture) };
+            state.write_index = read_index;
+            let read_texture = state.textures[read_index].clone();
+            let ready = state.has_previous_copy;
+            state.has_previous_copy = true;
+            (read_texture, ready)
+        };
+        // Pipeline GPU copies: map the previous staging texture while the next
+        // frame is being copied. The first frame seeds the pipeline only.
+        if !has_previous_copy {
+            let _ = frame.Close();
+            return Ok(None);
+        }
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            self.context.CopyResource(staging, &texture);
-            self.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| error("map texture", e))?;
+            if let Err(e) = self.context.Map(
+                &staging,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            ) {
+                if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING {
+                    let _ = frame.Close();
+                    return Ok(None);
+                }
+                return Err(error("map texture", e));
+            }
         }
         let out = if mapped.pData.is_null() || mapped.RowPitch < sw * 4 {
             Err(LlError::new(ErrorCode::Internal))
@@ -288,7 +330,7 @@ impl WgcCapture {
             }))
         };
         unsafe {
-            self.context.Unmap(staging, 0);
+            self.context.Unmap(&staging, 0);
         }
         let _ = frame.Close();
         out
