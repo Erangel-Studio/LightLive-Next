@@ -305,6 +305,7 @@ impl AudioPipelinePort for MockAudioPipeline {
 #[derive(Default)]
 pub struct MockVideoCapture {
     capturing: AtomicBool,
+    active_source: Mutex<Option<CaptureSourceInfo>>,
 }
 
 impl MockVideoCapture {
@@ -334,6 +335,8 @@ impl MockVideoCapture {
 
 #[async_trait]
 impl VideoCapturePort for MockVideoCapture {
+    fn active_capture_source(&self) -> Option<CaptureSourceInfo> { self.active_source.lock().ok().and_then(|s| s.clone()) }
+
     async fn list_sources(&self) -> Result<Vec<CaptureSourceInfo>, LlError> {
         Ok(vec![Self::default_primary_display()])
     }
@@ -348,11 +351,13 @@ impl VideoCapturePort for MockVideoCapture {
         let mut src = Self::default_primary_display();
         src.kind = source_kind;
         src.id = source_id.to_owned();
+        if let Ok(mut active) = self.active_source.lock() { *active = Some(src.clone()); }
         Ok(src)
     }
 
     async fn stop_capture(&self) -> Result<(), LlError> {
         self.capturing.store(false, Ordering::SeqCst);
+        if let Ok(mut active) = self.active_source.lock() { *active = None; }
         Ok(())
     }
 

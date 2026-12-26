@@ -5,6 +5,7 @@ import {
   CONTROL_SCOPE_NONE,
   DEFAULT_LOCAL_SETTINGS,
   ERROR_MESSAGES_ZH,
+  getPresetSpec,
   INITIAL_UI_SNAPSHOT,
   type AppUiSnapshot,
   type AudioDeviceList,
@@ -87,6 +88,7 @@ class MockDesktopBackend {
   };
   private snapshot: AppUiSnapshot = structuredClone(INITIAL_UI_SNAPSHOT);
   private rawKey = "";
+  private activeShareSource: { sourceKind: ShareSourceKind; sourceId: string; withAudio: boolean } | null = null;
   private snapshotListeners = new Set<SnapshotListener>();
   private audioListeners = new Set<AudioLevelsListener>();
   private statsListeners = new Set<MediaStatsListener>();
@@ -405,6 +407,13 @@ class MockDesktopBackend {
     withAudio: boolean;
   }): Promise<void> {
     if (!this.snapshot.coord || !this.snapshot.selfPeerId) return;
+    const source = (await this.listCaptureSources()).find((v) => v.id === params.sourceId && v.kind === params.sourceKind);
+    const scale = source?.bounds.coordSpace === "mac_global_pt" ? source.scaleFactorPct / 100 : 1;
+    const width = (source?.bounds.width ?? 2560) * scale;
+    const height = (source?.bounds.height ?? 1440) * scale;
+    const preset = getPresetSpec(params.presetId);
+    const fit = Math.min(1, preset.width / width, preset.height / height);
+    this.activeShareSource = { sourceKind: params.sourceKind, sourceId: params.sourceId, withAudio: params.withAudio };
     this.snapshot.canRevealKey = false;
     this.snapshot.localShare.hideLocalMirror = params.sourceKind === "display";
     this.snapshot.coord.share = {
@@ -414,16 +423,44 @@ class MockDesktopBackend {
       presetId: params.presetId,
       sourceKind: params.sourceKind,
       sourceDisplayId: params.sourceKind === "display" ? params.sourceId : null,
-      displayWidth: 2560,
-      displayHeight: 1440,
+      displayWidth: Math.max(2, Math.floor(width * fit / 2) * 2),
+      displayHeight: Math.max(2, Math.floor(height * fit / 2) * 2),
       hasAudio: params.withAudio,
       pendingSwap: null,
     };
     this.emitSnapshot();
+    // Browser-only synthetic telemetry follows the selected mock source and
+    // preset. Native telemetry always comes from the actual RTP statistics.
+    const share = this.snapshot.coord.share;
+    for (const fn of this.statsListeners) {
+      fn({ shareEpoch: share.shareEpoch, connectionType: "direct", rttMs: 22, lossPct: 0,
+        width: share.displayWidth, height: share.displayHeight, fps: preset.fps,
+        bitrateKbps: preset.maxBitrateKbps, qualityState: "stable" });
+    }
+  }
+
+  async setSenderPreset(presetId: QualityPresetId): Promise<void> {
+    const source = this.activeShareSource;
+    const share = this.snapshot.coord?.share;
+    if (!source || share?.status !== "active" || share.sharerPeerId !== this.snapshot.selfPeerId) {
+      throw makeError("LL_E_INVALID_STATE");
+    }
+    if (share.presetId === presetId) return;
+    await this.stopShare();
+    await this.startShare({ ...source, presetId });
+  }
+
+  async switchShareSource(params: { sourceKind: ShareSourceKind; sourceId: string; withAudio: boolean }): Promise<void> {
+    const share = this.snapshot.coord?.share;
+    if (share?.status !== "active" || share.sharerPeerId !== this.snapshot.selfPeerId) {
+      throw makeError("LL_E_INVALID_STATE");
+    }
+    await this.startShare({ ...params, presetId: share.presetId });
   }
 
   async stopShare(): Promise<void> {
     if (!this.snapshot.coord) return;
+    this.activeShareSource = null;
     this.snapshot.canRevealKey = true;
     this.snapshot.localShare.hideLocalMirror = false;
     this.snapshot.coord.share = {
@@ -938,12 +975,14 @@ export const ipcClient = {
     macAppPid?: number | null;
   }): Promise<void> {
     if (!isTauriRuntime()) {
-      return mockBackend.startShare({
-        presetId: "office_1080p30",
-        ...params,
-      });
+      return mockBackend.switchShareSource(params);
     }
     await invoke("share_switch_source", params);
+  },
+
+  async shareSetSenderPreset(presetId: QualityPresetId): Promise<void> {
+    if (!isTauriRuntime()) return mockBackend.setSenderPreset(presetId);
+    await invoke("share_set_sender_preset", { presetId });
   },
 
   async shareStop(): Promise<void> {

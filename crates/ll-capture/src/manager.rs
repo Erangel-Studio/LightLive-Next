@@ -164,6 +164,8 @@ impl<B: CaptureOsBackend> CaptureManager<B> {
 
 #[async_trait]
 impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
+    fn active_capture_source(&self) -> Option<CaptureSourceInfo> { self.active_source() }
+
     async fn list_sources(&self) -> Result<Vec<CaptureSourceInfo>, LlError> {
         let sources = self.backend.list_sources().await?;
         if let Ok(mut guard) = self.state.write() {

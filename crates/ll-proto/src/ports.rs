@@ -69,6 +69,8 @@ pub trait AudioPipelinePort: Send + Sync {
 
 #[async_trait]
 pub trait VideoCapturePort: Send + Sync {
+    /// Exact currently captured source; never infer a window from the display list.
+    fn active_capture_source(&self) -> Option<CaptureSourceInfo> { None }
     async fn list_sources(&self) -> Result<Vec<CaptureSourceInfo>, LlError>;
     async fn start_capture(
         &self,

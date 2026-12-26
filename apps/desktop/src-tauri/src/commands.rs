@@ -1304,12 +1304,27 @@ pub async fn share_start_impl(
     mac_app_pid: Option<u32>,
 ) -> Result<AppUiSnapshot, LlError> {
     let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    share_start_locked(runtime, preset_id, source_kind, source_id, with_audio, mac_app_pid, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn share_start_locked(
+    runtime: &AppRuntime,
+    preset_id: QualityPresetId,
+    source_kind: ShareSourceKind,
+    source_id: String,
+    with_audio: bool,
+    mac_app_pid: Option<u32>,
+    expected_generation: Option<u64>,
+) -> Result<AppUiSnapshot, LlError> {
     let snapshot = runtime.ui_snapshot();
-    if snapshot.phase != RoomPhase::Active || snapshot.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active)
+    if expected_generation.is_some_and(|generation| generation != *runtime.room_generation.borrow())
+        || snapshot.phase != RoomPhase::Active || snapshot.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active)
         || (runtime.real_media.is_some() && !runtime.has_live_signaling()) {
         return Err(LlError::new(ErrorCode::InvalidState));
     }
     let token=runtime.begin_share_transition()?;
+    if expected_generation.is_some_and(|generation| generation != token.0) { return Err(LlError::new(ErrorCode::InvalidState)); }
     let started = configure_share_pipeline(runtime,token,source_kind,&source_id,preset_id,with_audio,mac_app_pid).await;
     let (width, height) = match started {
         Ok(value) => value,
@@ -1567,8 +1582,13 @@ pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlEr
     let stop=runtime.begin_user_share_stop()?;
     let _operation=runtime.room_op.lock().await;
     if !stop.is_current() { return Err(LlError::new(ErrorCode::InvalidState)); }
+    let generation = *runtime.room_generation.borrow();
+    share_stop_locked(runtime, generation).await
+}
+
+async fn share_stop_locked(runtime: &AppRuntime, generation: u64) -> Result<AppUiSnapshot, LlError> {
     runtime.stop_local_share().await;
-    if !stop.is_current() { return Err(LlError::new(ErrorCode::InvalidState)); }
+    if *runtime.room_generation.borrow() != generation { return Err(LlError::new(ErrorCode::InvalidState)); }
 
     let snap={
         let mut sess=runtime.session.write().map_err(|_|LlError::new(ErrorCode::Internal))?;
@@ -1593,6 +1613,55 @@ pub async fn share_stop_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlEr
     };
     runtime.refresh_wake_lock();
     runtime.record_event("info","share.stopped",None);
+    Ok(snap)
+}
+
+/// Reconfigure the exact existing source via the already-deployed share
+/// stop/start protocol. Keep room_op held; a user stop still cuts transmission
+/// immediately, and its pending barrier prevents a cancelled switch restarting.
+pub async fn share_set_sender_preset_impl(runtime: &AppRuntime, preset_id: QualityPresetId) -> Result<AppUiSnapshot, LlError> {
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    let generation = *runtime.room_generation.borrow();
+    let snapshot = runtime.ui_snapshot();
+    let coord = snapshot.coord.as_ref().filter(|c| snapshot.phase == RoomPhase::Active
+        && c.share.status == ShareCoordStatus::Active
+        && snapshot.self_peer_id.is_some() && c.share.sharer_peer_id == snapshot.self_peer_id)
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    if coord.share.preset_id == preset_id { return Ok(snapshot); }
+    let source = runtime.capture.active_capture_source().ok_or_else(|| LlError::with_detail(
+        ErrorCode::InvalidState, "No active capture source; choose a source again"))?;
+    let with_audio = coord.share.has_audio;
+    let mac_app_pid = *runtime.share_audio_pid.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+    let old_epoch = coord.share.share_epoch;
+    let old_state = coord.state_epoch;
+    share_stop_locked(runtime, generation).await?;
+    // The existing authoritative worker acknowledges idle with the previous
+    // share epoch. Never steal the room if someone else starts sharing.
+    let idle = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let current = runtime.ui_snapshot();
+            if *runtime.room_generation.borrow() != generation || current.phase != RoomPhase::Active { return false; }
+            let Some(coord) = current.coord else { return false; };
+            if coord.share.share_epoch != old_epoch { return false; }
+            if coord.state_epoch > old_state {
+                if coord.share.status == ShareCoordStatus::Idle { return true; }
+                if coord.share.sharer_peer_id != current.self_peer_id { return false; }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.unwrap_or(false);
+    if !idle { return Err(LlError::new(ErrorCode::ShareStartTimeout)); }
+    share_start_locked(runtime, preset_id, source.kind, source.id, with_audio, mac_app_pid, Some(generation)).await
+}
+
+#[tauri::command]
+pub async fn share_set_sender_preset(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    preset_id: QualityPresetId,
+) -> Result<AppUiSnapshot, LlError> {
+    let snap = share_set_sender_preset_impl(&runtime, preset_id).await?;
+    emit_snapshot(&app, &snap);
     Ok(snap)
 }
 
@@ -3496,6 +3565,30 @@ mod tests {
         let frame = capture.backend().emit_synthetic_frame().unwrap();
         assert_eq!((frame.width, frame.height), (3456, 2234));
         assert_eq!(capture.active_source().unwrap().bounds.width, 1728);
+
+        // Switching the sender's active preset uses the same source, not a
+        // new source picker/default. Capture and authoritative geometry are
+        // reconfigured for each new sharing epoch.
+        let room_generation = *rt.room_generation.borrow();
+        let mut previous_epoch = started.share_epoch;
+        for (preset, expected) in [
+            (QualityPresetId::High1440p60, (2226, 1440)),
+            (QualityPresetId::Office1080p30, (1670, 1080)),
+            (QualityPresetId::Ultra4k60, (3456, 2234)),
+        ] {
+            let switched = share_set_sender_preset_impl(&rt, preset).await.unwrap().coord.unwrap().share;
+            assert_eq!(switched.preset_id, preset);
+            assert_eq!((switched.display_width, switched.display_height), expected);
+            assert_eq!(switched.source_display_id.as_deref(), Some("display:retina"));
+            assert!(switched.share_epoch > previous_epoch);
+            previous_epoch = switched.share_epoch;
+            assert_eq!(*rt.room_generation.borrow(), room_generation);
+            let frame = capture.backend().emit_synthetic_frame().unwrap();
+            assert_eq!((frame.width, frame.height), expected);
+            assert_eq!(capture.active_preset(), Some(preset));
+        }
+        let same = share_set_sender_preset_impl(&rt, QualityPresetId::Ultra4k60).await.unwrap().coord.unwrap().share;
+        assert_eq!(same.share_epoch, previous_epoch);
 
         let switched = share_switch_source_impl(
             &rt, ShareSourceKind::Display, "display:5k".into(), false, None,

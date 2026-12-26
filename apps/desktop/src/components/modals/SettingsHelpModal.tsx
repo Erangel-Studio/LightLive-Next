@@ -185,7 +185,7 @@ export function SettingsHelpModal() {
 
                 <div className="ll-field">
                   <label className="ll-field-label" htmlFor="ll-default-preset">
-                    默认屏幕共享画质预设
+                    默认屏幕共享画质预设（下次共享生效）
                   </label>
                   <select
                     id="ll-default-preset"

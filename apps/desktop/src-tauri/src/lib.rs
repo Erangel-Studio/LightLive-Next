@@ -266,6 +266,7 @@ pub fn run() {
             commands::share_start,
             commands::share_switch_source,
             commands::share_stop,
+            commands::share_set_sender_preset,
             commands::share_swap_request,
             commands::share_swap_decide,
             commands::share_swap_commit,

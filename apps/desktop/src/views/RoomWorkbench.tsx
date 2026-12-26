@@ -86,6 +86,7 @@ export function RoomWorkbench() {
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [changingSenderPreset, setChangingSenderPreset] = useState(false);
 
   // Wave 3 extension panels state
   const activeModal = useAppStore((s) => s.activeModal);
@@ -288,6 +289,20 @@ export function RoomWorkbench() {
       showToast("已申请换你共享屏幕，等待对方确认", "info");
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
+  const handleSenderPresetChange = async (presetId: QualityPresetId) => {
+    if (!isSharer || isReconnecting || changingSenderPreset || presetId === share?.presetId) return;
+    setChangingSenderPreset(true);
+    try {
+      await ipcClient.shareSetSenderPreset(presetId);
+      setSelectedPreset(presetId);
+      showToast(`已切换发送画质：${getPresetSpec(presetId).shortLabel}`, "success");
+    } catch (err) {
+      showToast(extractErrorMessage(err), "error");
+    } finally {
+      setChangingSenderPreset(false);
     }
   };
 
@@ -713,7 +728,21 @@ export function RoomWorkbench() {
                       </select>
                     </>
                   ) : (
-                    <span>每位观看者可独立适配清晰度，互不拖累画质</span>
+                    <>
+                      <span>发送画质：</span>
+                      <select
+                        className="ll-select"
+                        style={{ width: "auto", height: "28px", fontSize: "var(--ll-text-xs)", padding: "0 8px" }}
+                        aria-label="当前发送画质"
+                        title="切换会短暂重新启动屏幕共享，保持同一画面来源"
+                        disabled={changingSenderPreset || isReconnecting}
+                        value={share?.presetId ?? selectedPreset}
+                        onChange={(e) => void handleSenderPresetChange(e.target.value as QualityPresetId)}
+                      >
+                        {QUALITY_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.labelZh}</option>)}
+                      </select>
+                      {changingSenderPreset && <span role="status">正在切换…</span>}
+                    </>
                   )}
                 </div>
 
@@ -813,6 +842,7 @@ export function RoomWorkbench() {
               <button
                 type="button"
                 className="ll-btn primary ll-split-main"
+                disabled={changingSenderPreset}
                 onClick={() => openModal("source_picker", { sourcePickerMode: "start" })}
               >
                 <Monitor size={16} strokeWidth={1.75} aria-hidden="true" />

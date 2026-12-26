@@ -218,3 +218,27 @@ test("denied recording permission is recoverable from the source picker without 
   await start.click();
   await expect(page.getByRole("button", { name: "停止共享", exact: true })).toBeVisible();
 });
+
+test("active sender can switch 4K, 1440p and 1080p without leaving room", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.locator("#ll-room-key-input").fill("SYNTHETIC-SENDER-PRESET");
+  await page.getByRole("button", { name: "进入房间", exact: true }).click();
+  await page.getByRole("button", { name: /共享屏幕 ·/ }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("radio", { checked: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "开始共享", exact: true }).click();
+  const sender = page.getByRole("combobox", { name: "当前发送画质" });
+  await expect(sender).toBeVisible();
+  for (const [preset, geometry] of [
+    ["ultra_4k60", "3840×2160 · 60fps"],
+    ["high_1440p60", "2560×1440 · 60fps"],
+    ["game_1080p60", "1920×1080 · 60fps"],
+  ]) {
+    await sender.selectOption(preset);
+    await expect(sender).toHaveValue(preset);
+    await expect(page.getByText(geometry, { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "停止共享", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "退出房间", exact: true })).toBeVisible();
+  }
+});
