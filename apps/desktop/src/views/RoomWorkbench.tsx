@@ -331,7 +331,7 @@ export function RoomWorkbench() {
       : "语音通话";
 
   const connPillText = isReconnecting ? "重连中…" : mediaStats
-    ? `${mediaStats.connectionType === "relay" ? "中继" : "直连"} · ${mediaStats.rttMs} ms`
+    ? `${mediaStats.connectionType === "relay" ? "中继" : mediaStats.connectionType === "direct" ? "直连" : "连接检测中"}${mediaStats.rttMs > 0 ? ` · ${mediaStats.rttMs} ms` : ""}`
     : "已连接";
 
   const resolutionText =

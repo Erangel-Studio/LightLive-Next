@@ -1263,23 +1263,8 @@ impl PeerSession {
                 .await
                 .ok()?
                 .ok()?;
-            let mut local_cands: HashMap<String, Option<IceCandidateType>> = HashMap::new();
-            let mut remote_cands: HashMap<String, Option<IceCandidateType>> = HashMap::new();
-
-            for st in &stats {
-                match st {
-                    RtcStats::LocalCandidate(lc) => {
-                        local_cands.insert(lc.rtc.id.clone(), lc.local_candidate.candidate_type);
-                    }
-                    RtcStats::RemoteCandidate(rc) => {
-                        remote_cands.insert(rc.rtc.id.clone(), rc.remote_candidate.candidate_type);
-                    }
-                    _ => {}
-                }
-            }
-
-            let mut connection_type = "direct".to_owned();
-            let mut rtt_ms = 0u32;
+            let (connection_type, rtt_ms) = selected_ice_route(&stats);
+            let connection_type = connection_type.to_owned();
             let mut width = 0u32;
             let mut height = 0u32;
             let mut fps = 0u32;
@@ -1289,29 +1274,6 @@ impl PeerSession {
 
             for st in &stats {
                 match st {
-                    RtcStats::CandidatePair(cp)
-                        if cp.candidate_pair.nominated
-                            || cp.candidate_pair.state
-                                == Some(IceCandidatePairState::Succeeded) =>
-                    {
-                        let local_is_relay = local_cands
-                            .get(&cp.candidate_pair.local_candidate_id)
-                            .copied()
-                            .flatten()
-                            == Some(IceCandidateType::Relay);
-                        let remote_is_relay = remote_cands
-                            .get(&cp.candidate_pair.remote_candidate_id)
-                            .copied()
-                            .flatten()
-                            == Some(IceCandidateType::Relay);
-                        if local_is_relay || remote_is_relay {
-                            connection_type = "relay".to_owned();
-                        }
-                        if cp.candidate_pair.current_round_trip_time > 0.0 {
-                            rtt_ms =
-                                (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32;
-                        }
-                    }
                     RtcStats::OutboundRtp(ob) if ob.stream.kind == "video" => {
                         if ob.outbound.frame_width > 0 {
                             width = ob.outbound.frame_width;
@@ -1341,9 +1303,6 @@ impl PeerSession {
                         }
                     }
                     RtcStats::RemoteInboundRtp(rib) if rib.stream.kind == "video" => {
-                        if rtt_ms == 0 && rib.remote_inbound.round_trip_time > 0.0 {
-                            rtt_ms = (rib.remote_inbound.round_trip_time * 1000.0).round() as u32;
-                        }
                         if rib.remote_inbound.fraction_lost > 0.0 {
                             loss_pct =
                                 loss_pct.max((rib.remote_inbound.fraction_lost * 100.0) as f32);
@@ -1437,9 +1396,68 @@ fn apply_allocation_to_sender(
     Ok(())
 }
 
+/// Report the actual ICE route, not every candidate pair that passed a check.
+/// BUNDLE normally has one transport; when multiple are selected, describe the
+/// selected pair carrying the most traffic. Never infer direct/relay from an
+/// unselected candidate, and do not invent a latency when stats are incomplete.
+fn selected_ice_route(stats: &[RtcStats]) -> (&'static str, u32) {
+    let ids: Vec<&str> = stats.iter().filter_map(|s| match s {
+        RtcStats::Transport(t) if !t.transport.selected_candidate_pair_id.is_empty() =>
+            Some(t.transport.selected_candidate_pair_id.as_str()),
+        _ => None,
+    }).collect();
+    let pair = stats.iter().filter_map(|s| match s {
+        RtcStats::CandidatePair(p) if ids.contains(&p.rtc.id.as_str())
+            && p.candidate_pair.state == Some(IceCandidatePairState::Succeeded) => Some(p),
+        _ => None,
+    }).max_by_key(|p| (
+        p.candidate_pair.bytes_sent.saturating_add(p.candidate_pair.bytes_received),
+        p.rtc.id.as_str(),
+    ));
+    let Some(pair) = pair else { return ("unknown", 0); };
+    let local = stats.iter().find_map(|s| match s {
+        RtcStats::LocalCandidate(c) if c.rtc.id == pair.candidate_pair.local_candidate_id => c.local_candidate.candidate_type,
+        _ => None,
+    });
+    let remote = stats.iter().find_map(|s| match s {
+        RtcStats::RemoteCandidate(c) if c.rtc.id == pair.candidate_pair.remote_candidate_id => c.remote_candidate.candidate_type,
+        _ => None,
+    });
+    let route = match (local, remote) {
+        (Some(IceCandidateType::Relay), _) | (_, Some(IceCandidateType::Relay)) => "relay",
+        (Some(_), Some(_)) => "direct",
+        _ => "unknown",
+    };
+    let rtt = pair.candidate_pair.current_round_trip_time;
+    let rtt_ms = if rtt.is_finite() && rtt > 0.0 { (rtt * 1000.0).round() as u32 } else { 0 };
+    (route, rtt_ms)
+}
+
 #[cfg(test)]
 mod stats_tests {
     use super::*;
+
+    #[test]
+    fn ice_route_uses_selected_pair_not_succeeded_relay_probe() {
+        let fixtures = serde_json::json!([
+            {"type":"transport","id":"transport0","selectedCandidatePairId":"direct-pair"},
+            {"type":"candidate-pair","id":"relay-pair","state":"succeeded","nominated":true,"localCandidateId":"turn","remoteCandidateId":"remote","currentRoundTripTime":0.548},
+            {"type":"candidate-pair","id":"direct-pair","state":"succeeded","nominated":true,"localCandidateId":"host","remoteCandidateId":"remote","currentRoundTripTime":0.023},
+            {"type":"local-candidate","id":"host","candidateType":"srflx"},
+            {"type":"local-candidate","id":"turn","candidateType":"relay"},
+            {"type":"remote-candidate","id":"remote","candidateType":"host"}
+        ]);
+        let mut stats: Vec<RtcStats> = serde_json::from_value(fixtures).unwrap();
+        assert_eq!(selected_ice_route(&stats), ("direct", 23));
+        // A selected relay really should be reported as relay.
+        if let RtcStats::Transport(t) = &mut stats[0] {
+            t.transport.selected_candidate_pair_id = "relay-pair".to_owned();
+        }
+        assert_eq!(selected_ice_route(&stats), ("relay", 548));
+        // Successful checks alone are not evidence of the selected route.
+        stats.remove(0);
+        assert_eq!(selected_ice_route(&stats), ("unknown", 0));
+    }
 
     #[test]
     fn outbound_video_rate_uses_measured_bytes_and_resets() {
