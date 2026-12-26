@@ -63,6 +63,8 @@ pub enum QualityPresetId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DegradationPreference {
+    /// Keep the requested resolution and frame-rate targets; rate control may still drop frames.
+    MaintainFramerateAndResolution,
     MaintainResolution,
     MaintainFramerate,
     Balanced,
@@ -148,7 +150,7 @@ impl QualityPresetId {
                 fps: 60,
                 max_bitrate_kbps: 12000,
                 min_bitrate_kbps: 2500,
-                degradation: MaintainFramerate,
+                degradation: MaintainFramerateAndResolution,
             },
             Saver720p30 => QualityPresetSpec {
                 id: self,
@@ -733,10 +735,24 @@ pub enum EncoderLimitation {
     Other,
 }
 
+/// Only export known encoder families, never an arbitrary implementation string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderImplementationKind {
+    VideoToolbox,
+    OpenH264,
+    Other,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaEncoderDetails {
     pub quality_limitation_reason: EncoderLimitation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_implementation: Option<EncoderImplementationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_efficient_encoder: Option<bool>,
     pub encoder_target_kbps: Option<u32>,
     pub sender_allocation_kbps: Option<u32>,
     pub sender_target_fps: Option<u32>,

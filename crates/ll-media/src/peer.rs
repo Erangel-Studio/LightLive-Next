@@ -30,7 +30,7 @@ use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::MediaType;
 use ll_proto::{
-    CtrlRealtimePacket, CtrlReliableMsg, EncoderLimitation, ErrorCode, IceAddressKind,
+    CtrlRealtimePacket, CtrlReliableMsg, EncoderImplementationKind, EncoderLimitation, ErrorCode, IceAddressKind,
     IceCandidateKind, IcePortKind, IceRouteProtocol, LlError, MediaEncoderDetails, MediaEpoch,
     MediaIceRouteDetails, MediaStatsSummary, PeerId, QualityPresetId,
 };
@@ -1494,8 +1494,20 @@ fn encoder_details(
         QualityLimitationReason::Bandwidth => EncoderLimitation::Bandwidth,
         QualityLimitationReason::Other => EncoderLimitation::Other,
     };
+    let implementation = ob.outbound.encoder_implementation.to_ascii_lowercase();
+    let encoder_implementation = if implementation.contains("videotoolbox") {
+        EncoderImplementationKind::VideoToolbox
+    } else if implementation.contains("openh264") {
+        EncoderImplementationKind::OpenH264
+    } else if implementation.is_empty() {
+        EncoderImplementationKind::Unknown
+    } else {
+        EncoderImplementationKind::Other
+    };
     MediaEncoderDetails {
         quality_limitation_reason: reason,
+        encoder_implementation: Some(encoder_implementation),
+        power_efficient_encoder: (!implementation.is_empty()).then_some(ob.outbound.power_efficient_encoder),
         encoder_target_kbps: positive_kbps(ob.outbound.target_bitrate),
         sender_allocation_kbps: allocation.map(|alloc| alloc.target_bitrate_kbps),
         sender_target_fps: allocation.map(|alloc| alloc.target_fps),
@@ -1701,7 +1713,7 @@ mod stats_tests {
             {"type":"local-candidate","id":"local-turn","candidateType":"relay","address":"203.0.113.42","protocol":"udp","relayProtocol":"udp","url":"turn:private.example:3478","usernameFragment":"secret-ufrag"},
             {"type":"remote-candidate","id":"remote-host","candidateType":"srflx","address":"198.18.6.18","port":3478,"protocol":"udp","foundation":"secret-foundation"},
             {"type":"outbound-rtp","id":"old-video-track","transportId":"audio","kind":"video","active":false,"frameWidth":1920,"frameHeight":1080,"bytesSent":100000},
-            {"type":"outbound-rtp","id":"video-track","transportId":"video","kind":"video","active":true,"frameWidth":1152,"frameHeight":744,"bytesSent":1000,"targetBitrate":2500000,"qualityLimitationReason":"bandwidth","mediaSourceId":"screen-source"},
+            {"type":"outbound-rtp","id":"video-track","transportId":"video","kind":"video","active":true,"frameWidth":1152,"frameHeight":744,"bytesSent":1000,"targetBitrate":2500000,"qualityLimitationReason":"bandwidth","encoderImplementation":"SimulcastEncoderAdapter (OpenH264)","powerEfficientEncoder":false,"mediaSourceId":"screen-source"},
             {"type":"media-source","id":"screen-source","kind":"video","width":3456,"height":2234}
         ]);
         let stats: Vec<RtcStats> = serde_json::from_value(fixtures).unwrap();
@@ -1721,6 +1733,8 @@ mod stats_tests {
         }
         let encoder = encoder_details(&stats, video_outbound(&stats).unwrap(), None);
         assert_eq!(encoder.quality_limitation_reason, EncoderLimitation::Bandwidth);
+        assert_eq!(encoder.encoder_implementation, Some(EncoderImplementationKind::OpenH264));
+        assert_eq!(encoder.power_efficient_encoder, Some(false));
         assert_eq!(encoder.encoder_target_kbps, Some(2500));
         assert_eq!((encoder.source_width, encoder.source_height), (Some(3456), Some(2234)));
         assert_eq!(encoder.sender_allocation_kbps, None);

@@ -1941,6 +1941,73 @@ mod tests {
         engine_b.shutdown_all().await;
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn ultra_native_retina_frame_is_transmitted_without_resolution_adaptation() {
+        let peer_a = "peer_a".to_owned();
+        let peer_b = "peer_b".to_owned();
+        let preset = QualityPresetId::Ultra4k60;
+        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("NativeUltraRetinaLoopback7", &peer_a)),
+            share_preset: preset,
+            ..Default::default()
+        }));
+        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("NativeUltraRetinaLoopback7", &peer_b)),
+            ..Default::default()
+        }));
+        engine_a.set_share_owner(21, Some(&peer_a));
+        engine_b.set_share_owner(21, Some(&peer_a));
+        engine_a.set_local_share_allowed(true);
+        let received = Arc::new(StdMutex::new(None));
+        let sink = Arc::clone(&received);
+        engine_b.set_encoded_video_callback(Some(Arc::new(move |pkt| {
+            if pkt.codec == VIDEO_CODEC_H264_ANNEXB && (pkt.flags & VIDEO_FLAG_KEYFRAME) != 0 {
+                let mut g = sink.lock().unwrap();
+                if (pkt.width as u32) >= 3440 && (pkt.height as u32) >= 2220 {
+                    *g = Some((pkt.width, pkt.height));
+                }
+            }
+        })));
+        let a_rx = engine_a.take_outbound_signals().unwrap();
+        let b_rx = engine_b.take_outbound_signals().unwrap();
+        let (width, height) = (3456u32, 2234u32);
+        engine_a.start_screen_video(width, height, preset).await.unwrap();
+        engine_b.connect_peer(&peer_a, true).await.unwrap();
+        engine_a.connect_peer(&peer_b, false).await.unwrap();
+        let (h1, h2) = spawn_signal_bridge(
+            Arc::clone(&engine_a), Arc::clone(&engine_b), a_rx, b_rx, peer_a, peer_b,
+        );
+        // Synthetic static screen; this verifies real encoder + RTP + receiver, not a
+        // physical display or capacity of the user's Internet connection.
+        let mut i420 = I420Buffer::new(width, height);
+        let (y, u, v) = i420.data_mut();
+        y.fill(140);
+        u.fill(100);
+        v.fill(160);
+        for step in 0..180i64 {
+            let frame = VideoFrame {
+                rotation: VideoRotation::VideoRotation0,
+                timestamp_us: (step + 1) * 16_667,
+                buffer: &i420,
+                frame_metadata: None,
+            };
+            engine_a.push_video_frame(&frame);
+            tokio::time::sleep(Duration::from_millis(17)).await;
+            if received.lock().unwrap().is_some() { break; }
+        }
+        let dimensions = *received.lock().unwrap();
+        if let Some(stats) = engine_a.collect_stats().await {
+            eprintln!("native Ultra loopback: dimensions={:?}, encoder={:?}", dimensions, stats.encoder_details);
+        }
+        h1.abort();
+        h2.abort();
+        engine_a.shutdown_all().await;
+        engine_b.shutdown_all().await;
+        // A hardware encoder may round down a few pixels for alignment.
+        assert!(dimensions.is_some(), "no near-native 3456x2234 H.264 keyframe received");
+    }
+
     #[tokio::test]
     async fn engine_multi_viewer_isolation_and_hysteresis_recovery() {
         use crate::bitrate::{

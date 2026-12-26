@@ -103,6 +103,10 @@ fn step_demand(spec: QualityPresetSpec, degraded_step: u8, receiver_cap_kbps: Op
             .max(ABSOLUTE_MIN_BITRATE_KBPS as u64) as u32;
 
         let (fps, scale) = match spec.degradation {
+            // In Ultra, keep the configured pixel/frame targets while lowering the
+            // bitrate budget. The native encoder may drop frames when necessary;
+            // an explicit receiver cap below still takes precedence.
+            DegradationPreference::MaintainFramerateAndResolution => (spec.fps, 1.0),
             DegradationPreference::MaintainFramerate => match clamped_step {
                 1 => (spec.fps, 1.25),
                 2 => (spec.fps.min(45), 1.5),
@@ -555,6 +559,27 @@ impl MultiViewerBitrateController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ultra_keeps_pixel_and_fps_targets_without_overallocating_uplink() {
+        let input = ViewerBudgetInput {
+            peer_id: "viewer".to_owned(),
+            requested_preset: QualityPresetId::Ultra4k60,
+            loss_pct: 0.1,
+            rtt_ms: 150,
+            degraded_step: 1,
+        };
+        let alloc = allocate_fair_uplink(6_000, &[input]);
+        assert_eq!(alloc[0].target_bitrate_kbps, 6_000);
+        assert_eq!(alloc[0].target_fps, 60);
+        assert_eq!(alloc[0].scale_resolution_down_by, 1.0);
+        assert_eq!(alloc[0].quality_state, QUALITY_STATE_DEGRADED);
+
+        let cap = step_demand(QualityPresetId::Ultra4k60.spec(), 0, Some(2_000));
+        assert_eq!(cap.cap_kbps, 2_000);
+        assert_eq!(cap.target_fps, 30);
+        assert_eq!(cap.scale_resolution_down_by, 2.0);
+    }
 
     #[test]
     fn order_independent_fair_uplink_allocation_ab_vs_ba() {

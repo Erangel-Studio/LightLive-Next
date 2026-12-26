@@ -477,6 +477,7 @@ pub fn needs_turn_refresh(now_ms: u64, expires_at_ms: u64) -> bool {
 /// Maps `ll_proto::DegradationPreference` to `libwebrtc`'s `DegradationPreference`.
 pub fn map_degradation_preference(pref: DegradationPreference) -> RtcDegradationPreference {
     match pref {
+        DegradationPreference::MaintainFramerateAndResolution => RtcDegradationPreference::MaintainFramerateAndResolution,
         DegradationPreference::MaintainResolution => RtcDegradationPreference::MaintainResolution,
         DegradationPreference::MaintainFramerate => RtcDegradationPreference::MaintainFramerate,
         DegradationPreference::Balanced => RtcDegradationPreference::Balanced,
@@ -625,6 +626,22 @@ pub fn parse_h264_sps_codec_string(annex_b: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use ll_proto::{VIDEO_CODEC_H264_ANNEXB, VIDEO_CODEC_HEVC_ANNEXB};
+
+    #[test]
+    fn ultra_preserves_resolution_and_frame_rate_while_other_presets_keep_adaptation() {
+        assert_eq!(
+            map_degradation_preference(QualityPresetId::Ultra4k60.spec().degradation),
+            RtcDegradationPreference::MaintainFramerateAndResolution
+        );
+        assert_eq!(
+            map_degradation_preference(QualityPresetId::High1440p60.spec().degradation),
+            RtcDegradationPreference::MaintainFramerate
+        );
+        assert_eq!(
+            map_degradation_preference(QualityPresetId::Office1080p30.spec().degradation),
+            RtcDegradationPreference::MaintainResolution
+        );
+    }
 
     #[test]
     fn extract_sdp_dtls_fingerprint_handles_valid_and_split_sdp() {
