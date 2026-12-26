@@ -74,6 +74,9 @@ pub struct VoiceProcessingResult {
     pub estimated_echo_delay_ms: Option<u32>,
     #[serde(default)]
     pub estimated_erl_db: Option<f64>,
+    /// Actual host-clock capture age at DSP entry (not only queue age).
+    #[serde(default)]
+    pub capture_frame_age_ms: Option<u64>,
 }
 
 pub struct VoiceProcessor {

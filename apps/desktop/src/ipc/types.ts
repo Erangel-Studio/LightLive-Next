@@ -329,6 +329,14 @@ export interface VoiceProcessingDiagnostics {
   estimatedErleDb?: number;
   estimatedEchoDelayMs?: number;
   estimatedErlDb?: number;
+  captureFrameAgeMs?: number;
+  nativeCapture?: {
+    callbackCount: number;
+    inputSampleFrames: number;
+    droppedSampleFrames: number;
+    maxCallbackSampleFrames: number;
+    sampleRate: number;
+  };
   playout?: {
     mixerUnderrunEvents: number;
     mixerOverflowSamples: number;

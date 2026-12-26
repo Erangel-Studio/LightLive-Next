@@ -31,6 +31,16 @@ extern "C" {
         cap: usize,
     ) -> *mut c_void;
     fn ll_mac_mic_stop(handle: *mut c_void);
+    fn ll_mac_mic_stats(
+        handle: *mut c_void,
+        callback_count: *mut u64,
+        input_frames: *mut u64,
+        dropped_frames: *mut u64,
+        max_callback_frames: *mut u64,
+        sample_rate: *mut f64,
+    );
+    #[cfg(test)]
+    fn ll_mac_mic_ring_self_test() -> c_int;
     fn ll_mac_spk_start(
         device: u32,
         reference_enabled: c_int,
@@ -190,6 +200,16 @@ fn error_text(buf: &[c_char; 512]) -> String {
     }
 }
 
+/// Native device counters, measured in hardware sample frames, not 10ms PCM.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MacCaptureStats {
+    pub callback_count: u64,
+    pub input_frames: u64,
+    pub dropped_frames: u64,
+    pub max_callback_frames: u64,
+    pub sample_rate: f64,
+}
+
 pub struct MacMicCapture {
     handle: NonNull<c_void>,
     token: Option<CallbackToken>,
@@ -203,7 +223,7 @@ impl MacMicCapture {
     }
 
     /// The timestamp is the estimated host-clock end of the captured 10-ms
-    /// quantum, not the tap callback delivery time or a measured acoustic delay.
+    /// quantum, not the native IO delivery time or a measured acoustic delay.
     pub fn start_with_timestamps(
         device_id: Option<&str>,
         on_frame: TimedPcmCallback,
@@ -221,6 +241,23 @@ impl MacMicCapture {
             handle,
             token: Some(token),
         })
+    }
+
+    pub fn stats(&self) -> MacCaptureStats {
+        let mut stats = MacCaptureStats::default();
+        // SAFETY: immutable handle belongs to this live capture; native
+        // counters are atomic and the sample rate is fixed by the input device.
+        unsafe {
+            ll_mac_mic_stats(
+                self.handle.as_ptr(),
+                &mut stats.callback_count,
+                &mut stats.input_frames,
+                &mut stats.dropped_frames,
+                &mut stats.max_callback_frames,
+                &mut stats.sample_rate,
+            )
+        };
+        stats
     }
 }
 impl Drop for MacMicCapture {
@@ -377,6 +414,12 @@ pub fn list_running_apps() -> Vec<MacAppAudioSource> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn native_sink_ring_bounds_large_callbacks_and_preserves_fifo() {
+        // SAFETY: synthetic PCM fixture only; no OS capture/playout is opened.
+        assert_eq!(unsafe { ll_mac_mic_ring_self_test() }, 0);
+    }
 
     #[test]
     fn native_permission_status_maps_without_fake_grant() {

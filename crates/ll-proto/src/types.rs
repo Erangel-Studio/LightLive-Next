@@ -906,8 +906,24 @@ pub struct VoiceDspSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_erl_db: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_frame_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_capture: Option<VoiceNativeCaptureSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playout: Option<VoicePlayoutSummary>,
     pub degraded: bool,
+}
+
+/// Native input callback counters in the device sample clock, not 10ms
+/// processed PCM frames. Scoped to one native capture generation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceNativeCaptureSummary {
+    pub callback_count: u64,
+    pub input_sample_frames: u64,
+    pub dropped_sample_frames: u64,
+    pub max_callback_sample_frames: u64,
+    pub sample_rate: f64,
 }
 
 /// Local playback counters, scoped to an output generation, not network loss.

@@ -2609,9 +2609,15 @@ impl AppRuntime {
                         return;
                     }
                     if let Some(frame) = MicFrame::new_at(pcm, captured_at) {
-                        if mic_tx.try_send(frame).is_err() {
-                            rt.voice_runtime
-                                .capture_dropped(CaptureDropReason::QueueFull);
+                        match mic_tx.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                rt.voice_runtime
+                                    .capture_dropped(CaptureDropReason::QueueFull);
+                            }
+                            // The old DSP receiver has ended: this is lifecycle,
+                            // not a saturated live capture queue.
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
                         }
                     } else {
                         rt.voice_runtime
@@ -2700,6 +2706,21 @@ impl AppRuntime {
         sample: &crate::voice_runtime::VoiceTelemetry,
     ) -> ll_proto::VoiceDspSummary {
         let mut summary = sample.summary();
+        #[cfg(target_os = "macos")]
+        {
+            summary.native_capture = self.native_mic.try_lock().ok().and_then(|mic| {
+                mic.as_ref().map(|mic| {
+                    let stats = mic.stats();
+                    ll_proto::VoiceNativeCaptureSummary {
+                        callback_count: stats.callback_count,
+                        input_sample_frames: stats.input_frames,
+                        dropped_sample_frames: stats.dropped_frames,
+                        max_callback_sample_frames: stats.max_callback_frames,
+                        sample_rate: stats.sample_rate,
+                    }
+                })
+            });
+        }
         // Avoid waiting for device replacement and never fabricate zero counts.
         // The next telemetry tick can sample again.
         summary.playout = self.native_speaker.try_lock().ok().and_then(|speaker| {

@@ -18,6 +18,7 @@ const RESET_REFERENCE_GAP: Duration = Duration::from_millis(38);
 const RESET_CAPTURE_GAP: Duration = Duration::from_millis(100);
 const RESET_REFERENCE_DROPS: u64 = 10;
 const MAX_MIC_QUEUE_AGE: Duration = Duration::from_millis(80);
+const MAX_CAPTURE_FRAME_AGE: Duration = Duration::from_millis(120);
 const MAX_STATUS_AGE: Duration = Duration::from_millis(500);
 
 type Frame = [i16; SAMPLES];
@@ -157,6 +158,8 @@ impl VoiceTelemetry {
             estimated_erle_db: r.estimated_erle_db,
             estimated_echo_delay_ms: r.estimated_echo_delay_ms,
             estimated_erl_db: r.estimated_erl_db,
+            capture_frame_age_ms: r.capture_frame_age_ms,
+            native_capture: None,
             playout: None,
             degraded: (self.requested.echo_cancellation && !r.aec_active)
                 || (self.requested.noise_suppression && !r.ns_active)
@@ -253,7 +256,7 @@ impl MicFrame {
     }
 
     pub fn expired(&self) -> bool {
-        self.enqueued_at.elapsed() > MAX_MIC_QUEUE_AGE
+        self.enqueued_at.elapsed() > MAX_MIC_QUEUE_AGE || self.at.elapsed() > MAX_CAPTURE_FRAME_AGE
     }
 }
 
@@ -407,6 +410,12 @@ impl VoiceWorker {
                     .map(|age| age.as_millis().min(u128::from(u64::MAX)) as u64)
             });
         }
+        result.capture_frame_age_ms = Some(
+            started
+                .saturating_duration_since(frame.at)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+        );
         result.processing_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         result
     }
@@ -777,6 +786,16 @@ mod tests {
         assert!(!result.aec_active && !result.render_reference);
         assert!(result.ns_active && result.agc_active);
         assert_eq!(result.reference_gap_ms, None);
+    }
+
+    #[test]
+    fn freshly_enqueued_but_old_native_capture_is_not_treated_as_fresh() {
+        let stale =
+            MicFrame::new_at(&[0; SAMPLES], Instant::now() - Duration::from_millis(150)).unwrap();
+        assert!(stale.expired());
+        let fresh =
+            MicFrame::new_at(&[0; SAMPLES], Instant::now() - Duration::from_millis(30)).unwrap();
+        assert!(!fresh.expired());
     }
 
     #[test]

@@ -88,9 +88,15 @@ static BOOL ll_set_device(AVAudioIONode *node, uint32_t device, char *error, siz
 - (void)appendFloat:(const float *)data count:(size_t)count;
 - (void)appendInt16:(const int16_t *)data count:(size_t)count;
 - (void)appendAudioBuffer:(AVAudioPCMBuffer *)buffer atTime:(AVAudioTime *)when;
+- (void)resetCaptureTimeline;
 @end
 
 @implementation LLFramer
+- (void)resetCaptureTimeline {
+    _used = 0;
+    _captureTimelineValid = NO;
+    [self.converter reset];
+}
 - (void)appendFloat:(const float *)data count:(size_t)count {
     if (!data) return;
     for (size_t i = 0; i < count; ++i) {
@@ -168,10 +174,210 @@ static BOOL ll_set_device(AVAudioIONode *node, uint32_t device, char *error, siz
 }
 @end
 
-@interface LLMic : NSObject
+
+// AVAudioEngine taps may batch 100–400ms even when 480 frames are requested.
+// Use an input sink for hardware quanta instead. It runs on the realtime IO
+// thread, so its only work is a bounded copy into a preallocated SPSC ring.
+// Conversion, Rust callbacks and all locks/allocations run on a dedicated
+// non-realtime worker. The ring stores at most 80ms of sample frames.
+enum { LL_MIC_SLOTS = 8, LL_MIC_MAX_FRAMES = 8192, LL_MIC_MAX_BUFFERS = 32 };
+
+typedef struct {
+    uint32_t frames;
+    uint64_t hostStartNs;
+} LLMicSlot;
+
+@interface LLMicRing : NSObject {
+@public
+    LLMicSlot _slots[LL_MIC_SLOTS];
+    uint8_t *_storage;
+    uint32_t _capacity, _buffers, _bytesPerFrame;
+    double _rate;
+    atomic_uint_fast64_t _readIndex, _writeIndex, _queuedFrames;
+    atomic_uint_fast64_t _callbackCount, _inputFrames, _droppedFrames, _maxCallback;
+    atomic_bool _stopped;
+}
+- (instancetype)initWithRate:(double)rate buffers:(uint32_t)buffers bytesPerFrame:(uint32_t)bpf;
+@end
+
+@implementation LLMicRing
+- (instancetype)initWithRate:(double)rate buffers:(uint32_t)buffers bytesPerFrame:(uint32_t)bpf {
+    self = [super init];
+    if (!self || !isfinite(rate) || rate <= 0 || !buffers || buffers > LL_MIC_MAX_BUFFERS
+        || !bpf || bpf > 128 || buffers * bpf > 128) return nil;
+    _rate = rate;
+    _buffers = buffers;
+    _bytesPerFrame = bpf;
+    _capacity = (uint32_t)fmin(LL_MIC_MAX_FRAMES, ceil(rate * 0.08));
+    if (!_capacity) return nil;
+    _storage = calloc(LL_MIC_SLOTS * (size_t)_capacity * buffers, bpf);
+    if (!_storage) return nil;
+    atomic_init(&_readIndex, 0);
+    atomic_init(&_writeIndex, 0);
+    atomic_init(&_queuedFrames, 0);
+    atomic_init(&_callbackCount, 0);
+    atomic_init(&_inputFrames, 0);
+    atomic_init(&_droppedFrames, 0);
+    atomic_init(&_maxCallback, 0);
+    atomic_init(&_stopped, false);
+    return self;
+}
+- (void)dealloc {
+    free(_storage);
+}
+@end
+
+static uint8_t *ll_mic_plane(__unsafe_unretained LLMicRing *ring, uint64_t slot, uint32_t plane) {
+    return ring->_storage + ((slot % LL_MIC_SLOTS) * ring->_buffers + plane)
+        * (size_t)ring->_capacity * ring->_bytesPerFrame;
+}
+static uint64_t ll_mic_duration_ns(__unsafe_unretained LLMicRing *ring, uint32_t frames) {
+    return (uint64_t)((double)frames * NSEC_PER_SEC / ring->_rate);
+}
+
+// Producer owns the current write slot until release-publishing its index;
+// reader copies out before release-advancing read. No blocking or allocation.
+static void ll_mic_push(__unsafe_unretained LLMicRing *ring, const AudioBufferList *input, uint32_t frames,
+                        uint64_t hostStartNs) {
+    if (!frames || atomic_load_explicit(&ring->_stopped, memory_order_relaxed)) return;
+    atomic_fetch_add_explicit(&ring->_callbackCount, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ring->_inputFrames, frames, memory_order_relaxed);
+    uint64_t oldMax = atomic_load_explicit(&ring->_maxCallback, memory_order_relaxed);
+    if (frames > oldMax) atomic_store_explicit(&ring->_maxCallback, frames, memory_order_relaxed);
+
+    // Every plane must agree with the connected hardware format and frame count.
+    if (!input || input->mNumberBuffers != ring->_buffers) {
+        atomic_fetch_add_explicit(&ring->_droppedFrames, frames, memory_order_relaxed);
+        return;
+    }
+    const size_t bytes = (size_t)frames * ring->_bytesPerFrame;
+    for (uint32_t plane = 0; plane < ring->_buffers; plane++) {
+        const AudioBuffer *buf = &input->mBuffers[plane];
+        if (!buf->mData || buf->mDataByteSize < bytes) {
+            atomic_fetch_add_explicit(&ring->_droppedFrames, frames, memory_order_relaxed);
+            return;
+        }
+    }
+
+    uint64_t write = atomic_load_explicit(&ring->_writeIndex, memory_order_relaxed);
+    uint64_t read = atomic_load_explicit(&ring->_readIndex, memory_order_acquire);
+    uint64_t queued = atomic_load_explicit(&ring->_queuedFrames, memory_order_acquire);
+    if (write - read >= LL_MIC_SLOTS || queued >= ring->_capacity) {
+        atomic_fetch_add_explicit(&ring->_droppedFrames, frames, memory_order_relaxed);
+        return;
+    }
+    // Preserve freshest samples from an unusually large hardware quantum.
+    // The total queued sample duration stays bounded even for 8192-frame IO.
+    uint32_t kept = (uint32_t)MIN((uint64_t)frames, ring->_capacity - queued);
+    uint32_t skip = frames - kept;
+    if (skip) {
+        hostStartNs += ll_mic_duration_ns(ring, skip);
+        atomic_fetch_add_explicit(&ring->_droppedFrames, skip, memory_order_relaxed);
+    }
+    for (uint32_t plane = 0; plane < ring->_buffers; plane++) {
+        memcpy(ll_mic_plane(ring, write, plane),
+            (const uint8_t *)input->mBuffers[plane].mData + (size_t)skip * ring->_bytesPerFrame,
+            (size_t)kept * ring->_bytesPerFrame);
+    }
+    ring->_slots[write % LL_MIC_SLOTS] = (LLMicSlot){kept, hostStartNs};
+    atomic_fetch_add_explicit(&ring->_queuedFrames, kept, memory_order_release);
+    atomic_store_explicit(&ring->_writeIndex, write + 1, memory_order_release);
+}
+
+// Consumer releases the slot only after copying out, before DSP/conversion.
+static BOOL ll_mic_pop(LLMicRing *ring, AVAudioPCMBuffer *target, uint64_t *hostStartNs) {
+    uint64_t read = atomic_load_explicit(&ring->_readIndex, memory_order_relaxed);
+    uint64_t write = atomic_load_explicit(&ring->_writeIndex, memory_order_acquire);
+    if (read == write) return NO;
+    LLMicSlot slot = ring->_slots[read % LL_MIC_SLOTS];
+    target.frameLength = slot.frames;
+    AudioBufferList *output = target.mutableAudioBufferList;
+    for (uint32_t plane = 0; plane < ring->_buffers; plane++)
+        memcpy(output->mBuffers[plane].mData, ll_mic_plane(ring, read, plane),
+            (size_t)slot.frames * ring->_bytesPerFrame);
+    *hostStartNs = slot.hostStartNs;
+    atomic_fetch_sub_explicit(&ring->_queuedFrames, slot.frames, memory_order_release);
+    atomic_store_explicit(&ring->_readIndex, read + 1, memory_order_release);
+    return YES;
+}
+
+@interface LLMicWorker : NSObject
+@property(nonatomic,strong) LLMicRing *ring;
+@property(nonatomic,strong) LLFramer *framer;
+@property(nonatomic,strong) AVAudioPCMBuffer *buffer;
+@end
+@implementation LLMicWorker
+@end
+
+static void *ll_mic_worker(void *context) {
+    @autoreleasepool {
+        LLMicWorker *worker = (__bridge_transfer LLMicWorker *)context;
+        LLMicRing *ring = worker.ring;
+        uint64_t previousEndNs = 0;
+        while (!atomic_load_explicit(&ring->_stopped, memory_order_acquire)) {
+            @autoreleasepool {
+                uint64_t startNs = 0;
+                if (!ll_mic_pop(ring, worker.buffer, &startNs)) {
+                    const struct timespec wait = {0, 1000000}; // 1ms; never sleep on IO thread
+                    nanosleep(&wait, NULL);
+                    continue;
+                }
+                // Do not process backlog beyond the 80ms native live window.
+                const uint64_t now = ll_host_now_ns();
+                const uint64_t endNs = startNs + ll_mic_duration_ns(ring, worker.buffer.frameLength);
+                if (now > endNs && now - endNs > 80 * NSEC_PER_MSEC) {
+                    atomic_fetch_add_explicit(&ring->_droppedFrames, worker.buffer.frameLength, memory_order_relaxed);
+                    [worker.framer resetCaptureTimeline];
+                    previousEndNs = 0;
+                    continue;
+                }
+                // Native drops can be shorter than the framer's general
+                // 50ms clock re-anchor threshold. Do not join partial PCM
+                // across a measured discontinuity in hardware callback time.
+                uint64_t gap = startNs > previousEndNs ? startNs - previousEndNs : previousEndNs - startNs;
+                if (previousEndNs && gap > 3 * NSEC_PER_MSEC)
+                    [worker.framer resetCaptureTimeline];
+                previousEndNs = endNs;
+                AVAudioTime *time = [AVAudioTime timeWithHostTime:AudioConvertNanosToHostTime(startNs)];
+                [worker.framer appendAudioBuffer:worker.buffer atTime:time];
+            }
+        }
+    }
+    return NULL;
+}
+
+@interface LLMic : NSObject {
+@public
+    pthread_t _workerThread;
+    BOOL _workerStarted;
+}
 @property(nonatomic,strong) AVAudioEngine *engine;
+@property(nonatomic,strong) AVAudioSinkNode *sink;
+@property(nonatomic,strong) LLMicRing *ring;
+- (void)stop;
 @end
 @implementation LLMic
+- (void)stop {
+    if (self.ring) atomic_store_explicit(&self.ring->_stopped, true, memory_order_release);
+    @try { [self.engine stop]; }
+    @catch (__unused NSException *exception) {}
+    if (_workerStarted) {
+        if (pthread_equal(pthread_self(), _workerThread))
+            pthread_detach(_workerThread); // worker context owns its ring until exit
+        else
+            pthread_join(_workerThread, NULL);
+        _workerStarted = NO;
+    }
+    if (self.sink) {
+        @try {
+            if (self.sink.engine == self.engine) {
+                [self.engine disconnectNodeInput:self.sink];
+                [self.engine detachNode:self.sink];
+            }
+        } @catch (__unused NSException *exception) {}
+        self.sink = nil;
+    }
+}
 @end
 
 void *ll_mac_mic_start(uint32_t device, uintptr_t token, LLTimedPCMCallback callback, char *error, size_t cap) {
@@ -180,8 +386,8 @@ void *ll_mac_mic_start(uint32_t device, uintptr_t token, LLTimedPCMCallback call
             ll_error(error, cap, @"Microphone permission not granted");
             return NULL;
         }
+        LLMic *mic = [LLMic new];
         @try {
-            LLMic *mic = [LLMic new];
             mic.engine = [AVAudioEngine new];
             AVAudioInputNode *input = mic.engine.inputNode;
             if (!ll_set_device(input, device, error, cap)) return NULL;
@@ -189,20 +395,61 @@ void *ll_mac_mic_start(uint32_t device, uintptr_t token, LLTimedPCMCallback call
             if (!format.channelCount || format.sampleRate <= 0) {
                 ll_error(error, cap, @"Microphone is unavailable"); return NULL;
             }
-            LLFramer *framer = [LLFramer new];
-            framer.token = token; framer.timedPcm = callback;
-            [input installTapOnBus:0 bufferSize:480 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-                @autoreleasepool { [framer appendAudioBuffer:buffer atTime:when]; }
-            }];
+            const AudioStreamBasicDescription *asbd = format.streamDescription;
+            LLMicRing *ring = [[LLMicRing alloc] initWithRate:format.sampleRate
+                buffers:format.isInterleaved ? 1 : format.channelCount bytesPerFrame:asbd->mBytesPerFrame];
+            if (!ring) {
+                ll_error(error, cap, @"Unsupported microphone format or buffer allocation failed"); return NULL;
+            }
+            mic.ring = ring;
+
+            LLMicWorker *worker = [LLMicWorker new];
+            worker.ring = ring;
+            worker.framer = [LLFramer new];
+            worker.framer.token = token;
+            worker.framer.timedPcm = callback;
+            worker.buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:ring->_capacity];
+            if (!worker.buffer) {
+                ll_error(error, cap, @"Microphone buffer allocation failed"); return NULL;
+            }
+
+            // The sink strongly owns the ring only, not the engine or mic:
+            // no engine->block->engine cycle, and no dangling raw callback token.
+            mic.sink = [[AVAudioSinkNode alloc] initWithReceiverBlock:
+                ^OSStatus(const AudioTimeStamp *timestamp, AVAudioFrameCount frameCount, const AudioBufferList *inputData) {
+                    uint64_t hostStartNs;
+                    if (timestamp && (timestamp->mFlags & kAudioTimeStampHostTimeValid)) {
+                        hostStartNs = AudioConvertHostTimeToNanos(timestamp->mHostTime);
+                    } else {
+                        uint64_t now = ll_host_now_ns();
+                        uint64_t duration = ll_mic_duration_ns(ring, frameCount);
+                        hostStartNs = now > duration ? now - duration : 0;
+                    }
+                    ll_mic_push(ring, inputData, frameCount, hostStartNs);
+                    return noErr;
+                }];
+            [mic.engine attachNode:mic.sink];
+            [mic.engine connect:input to:mic.sink format:format];
+
+            // Start the non-RT worker before IO begins. On every failure path
+            // stop/join it and disconnect the sink before releasing its ring.
+            void *workerContext = (__bridge_retained void *)worker;
+            if (pthread_create(&mic->_workerThread, NULL, ll_mic_worker, workerContext) != 0) {
+                __unused LLMicWorker *release = (__bridge_transfer LLMicWorker *)workerContext;
+                [mic stop];
+                ll_error(error, cap, @"Microphone worker start failed"); return NULL;
+            }
+            mic->_workerStarted = YES;
             NSError *err = nil;
             [mic.engine prepare];
             if (![mic.engine startAndReturnError:&err]) {
-                [input removeTapOnBus:0];
+                [mic stop];
                 ll_error(error, cap, err.localizedDescription ?: @"Microphone start failed");
                 return NULL;
             }
             return (__bridge_retained void *)mic;
         } @catch (NSException *exception) {
+            [mic stop];
             ll_error(error, cap, exception.reason ?: @"Microphone start exception");
             return NULL;
         }
@@ -213,8 +460,78 @@ void ll_mac_mic_stop(void *handle) {
     if (!handle) return;
     @autoreleasepool {
         LLMic *mic = (__bridge_transfer LLMic *)handle;
-        [mic.engine stop];
-        [mic.engine.inputNode removeTapOnBus:0];
+        [mic stop];
+    }
+}
+
+void ll_mac_mic_stats(void *handle, uint64_t *callbackCount, uint64_t *inputFrames,
+                     uint64_t *droppedFrames, uint64_t *maxCallback, double *sampleRate) {
+    if (!handle) return;
+    LLMic *mic = (__bridge LLMic *)handle;
+    LLMicRing *ring = mic.ring;
+    *callbackCount = atomic_load_explicit(&ring->_callbackCount, memory_order_relaxed);
+    *inputFrames = atomic_load_explicit(&ring->_inputFrames, memory_order_relaxed);
+    *droppedFrames = atomic_load_explicit(&ring->_droppedFrames, memory_order_relaxed);
+    *maxCallback = atomic_load_explicit(&ring->_maxCallback, memory_order_relaxed);
+    *sampleRate = ring->_rate;
+}
+
+// Deterministic native fixture; never opens a microphone, speaker or engine.
+// Verify large callback truncation, hard sample capacity, chronological FIFO
+// order and timestamp adjustment on dropped initial samples.
+int ll_mac_mic_ring_self_test(void) {
+    @autoreleasepool {
+        const double rate = 48000;
+        AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+            sampleRate:rate channels:1 interleaved:NO];
+        LLMicRing *ring = [[LLMicRing alloc] initWithRate:rate buffers:1 bytesPerFrame:sizeof(float)];
+        AVAudioPCMBuffer *in = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:8192];
+        AVAudioPCMBuffer *out = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:ring->_capacity];
+        if (!ring || !in || !out || ring->_capacity != 3840) return 1;
+        uint64_t at = 0;
+        // A 4096-frame callback is 85.3ms; only its newest 80ms fit.
+        in.frameLength = 4096;
+        for (uint32_t i = 0; i < in.frameLength; i++) in.floatChannelData[0][i] = (float)i;
+        ll_mic_push(ring, in.audioBufferList, 4096, NSEC_PER_SEC);
+        if (atomic_load(&ring->_queuedFrames) != 3840 || atomic_load(&ring->_droppedFrames) != 256) return 2;
+        if (!ll_mic_pop(ring, out, &at) || out.frameLength != 3840
+            || out.floatChannelData[0][0] != 256
+            || at != NSEC_PER_SEC + ll_mic_duration_ns(ring, 256)) return 3;
+        // 8192 frames with 480 queued: trim oldest input to available capacity.
+        in.frameLength = 480;
+        in.floatChannelData[0][0] = 123;
+        ll_mic_push(ring, in.audioBufferList, 480, 2 * NSEC_PER_SEC);
+        in.frameLength = 8192;
+        for (uint32_t i = 0; i < in.frameLength; i++) in.floatChannelData[0][i] = (float)i;
+        ll_mic_push(ring, in.audioBufferList, 8192, 3 * NSEC_PER_SEC);
+        if (atomic_load(&ring->_queuedFrames) != 3840 || atomic_load(&ring->_maxCallback) != 8192
+            || atomic_load(&ring->_droppedFrames) != 256 + 4832) return 4;
+        if (!ll_mic_pop(ring, out, &at) || out.frameLength != 480
+            || out.floatChannelData[0][0] != 123 || at != 2 * NSEC_PER_SEC) return 5;
+        if (!ll_mic_pop(ring, out, &at) || out.frameLength != 3360
+            || out.floatChannelData[0][0] != 4832
+            || at != 3 * NSEC_PER_SEC + ll_mic_duration_ns(ring, 4832)) return 6;
+        if (atomic_load(&ring->_queuedFrames) != 0 || ll_mic_pop(ring, out, &at)) return 7;
+        for (int interleaved = 0; interleaved <= 1; interleaved++) {
+            AVAudioFormat *stereo = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                sampleRate:44100 channels:2 interleaved:interleaved != 0];
+            LLMicRing *dual = [[LLMicRing alloc] initWithRate:44100 buffers:interleaved ? 1 : 2
+                bytesPerFrame:stereo.streamDescription->mBytesPerFrame];
+            AVAudioPCMBuffer *source = [[AVAudioPCMBuffer alloc] initWithPCMFormat:stereo frameCapacity:441];
+            AVAudioPCMBuffer *dest = [[AVAudioPCMBuffer alloc] initWithPCMFormat:stereo frameCapacity:dual->_capacity];
+            if (!dual || !source || !dest || dual->_capacity != 3528) return 8;
+            source.frameLength = 441;
+            const AudioBufferList *abl = source.audioBufferList;
+            for (uint32_t plane = 0; plane < abl->mNumberBuffers; plane++)
+                memset(abl->mBuffers[plane].mData, 0x31 + plane, abl->mBuffers[plane].mDataByteSize);
+            ll_mic_push(dual, abl, 441, 9 * NSEC_PER_SEC);
+            if (!ll_mic_pop(dual, dest, &at) || dest.frameLength != 441 || at != 9 * NSEC_PER_SEC) return 9;
+            const AudioBufferList *actual = dest.audioBufferList;
+            for (uint32_t plane = 0; plane < abl->mNumberBuffers; plane++)
+                if (memcmp(abl->mBuffers[plane].mData, actual->mBuffers[plane].mData,
+                           abl->mBuffers[plane].mDataByteSize) != 0) return 10;
+        }
+        return 0;
     }
 }
 

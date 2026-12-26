@@ -100,7 +100,9 @@ describe("voice preferences and local microphone test", () => {
       render(<AudioDeviceModal />);
       const voiceProcessing = {
         aecActive: true, renderReference: true, estimatedErleDb: 31, estimatedEchoDelayMs: 42, estimatedErlDb: 11,
-        rawRms: Number.NaN, unexpectedDeviceId: "private-device-id",
+        rawRms: Number.NaN, unexpectedDeviceId: "private-device-id", captureFrameAgeMs: 8,
+        nativeCapture: { callbackCount: 20, inputSampleFrames: 9600, droppedSampleFrames: 0,
+          maxCallbackSampleFrames: 480, sampleRate: 48000, unexpectedIdentifier: "private-capture-id" },
         playout: { mixerUnderrunEvents: 2, skippedClockTicks: 1, mixerOverflowSamples: 480,
           mixerClockDiscardedSamples: 960, deviceUnderrunSamples: 240, deviceOverflowSamples: 480,
           nativeReferenceDrops: 3, unexpectedIdentifier: "private-playout-id" },
@@ -119,6 +121,10 @@ describe("voice preferences and local microphone test", () => {
       expect(writeText.mock.calls[0][0]).not.toContain("test-room-a");
       expect(writeText.mock.calls[0][0]).not.toContain("private-device-id");
       expect(writeText.mock.calls[0][0]).not.toContain("private-playout-id");
+      expect(writeText.mock.calls[0][0]).not.toContain("private-capture-id");
+      expect(exported.voiceProcessing.captureFrameAgeMs).toBe(8);
+      expect(exported.voiceProcessing.nativeCapture).toEqual({ callbackCount: 20, inputSampleFrames: 9600,
+        droppedSampleFrames: 0, maxCallbackSampleFrames: 480, sampleRate: 48000 });
       expect(exported.voiceProcessing.rawRms).toBeNull();
       expect(exported.voiceProcessing.playout.nativeReferenceDrops).toBe(3);
       // Click exports a current snapshot, not data retained by a stale render.

@@ -28,7 +28,11 @@ const DSP_DIAGNOSTIC_FIELDS = [
   "captureDropped", "captureQueueFull", "captureStale", "captureInvalidPcm",
   "captureNativeSendFailed", "referenceDropped", "referenceGapMs",
   "processorResets", "estimatedErleDb", "estimatedEchoDelayMs",
-  "estimatedErlDb", "degraded",
+  "estimatedErlDb", "captureFrameAgeMs", "degraded",
+] as const;
+const NATIVE_CAPTURE_DIAGNOSTIC_FIELDS = [
+  "callbackCount", "inputSampleFrames", "droppedSampleFrames",
+  "maxCallbackSampleFrames", "sampleRate",
 ] as const;
 const PLAYOUT_DIAGNOSTIC_FIELDS = [
   "mixerUnderrunEvents", "mixerOverflowSamples", "mixerClockDiscardedSamples",
@@ -79,6 +83,7 @@ function voiceDiagnosticJson(): string {
     captureAgeMs: fresh ? age : null,
     voiceProcessing: dsp ? {
       ...diagnosticScalars(dsp, DSP_DIAGNOSTIC_FIELDS),
+      nativeCapture: dsp.nativeCapture ? diagnosticScalars(dsp.nativeCapture, NATIVE_CAPTURE_DIAGNOSTIC_FIELDS) : null,
       playout: dsp.playout ? diagnosticScalars(dsp.playout, PLAYOUT_DIAGNOSTIC_FIELDS) : null,
     } : null,
     // This is the latest sampled RTP report, separate from the capture clock.
@@ -451,6 +456,9 @@ export function AudioDeviceModal() {
                 <div className="ll-stat-box"><span className="ll-stat-label">削波（当前 10ms 帧）</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.clippedSamples != null ? `${voiceDiagnostics.clippedSamples} / 480` : "--"}</span></div>
                 <div className="ll-stat-box"><span className="ll-stat-label">采集丢帧（累计）</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.captureDropped ?? "--"}</span></div>
                 <div className="ll-stat-box"><span className="ll-stat-label">采集队列满 / 过期</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.captureQueueFull ?? "--"} / {voiceDiagnostics?.captureStale ?? "--"}</span></div>
+                <div className="ll-stat-box"><span className="ll-stat-label">原生采集帧时效（DSP 入口）</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.captureFrameAgeMs != null ? `${voiceDiagnostics.captureFrameAgeMs} ms` : "--"}</span></div>
+                <div className="ll-stat-box"><span className="ll-stat-label">设备回调最大长度 / 采样率</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.nativeCapture ? `${voiceDiagnostics.nativeCapture.maxCallbackSampleFrames} frames / ${voiceDiagnostics.nativeCapture.sampleRate} Hz` : "--"}</span></div>
+                <div className="ll-stat-box"><span className="ll-stat-label">原生采集丢弃 / 输入（设备 sample frames）</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.nativeCapture ? `${voiceDiagnostics.nativeCapture.droppedSampleFrames} / ${voiceDiagnostics.nativeCapture.inputSampleFrames}` : "--"}</span></div>
                 <div className="ll-stat-box"><span className="ll-stat-label">无效 PCM / 发送失败</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.captureInvalidPcm ?? "--"} / {voiceDiagnostics?.captureNativeSendFailed ?? "--"}</span></div>
                 <div className="ll-stat-box"><span className="ll-stat-label">回声参考丢帧 / DSP 重置</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.referenceDropped ?? "--"} / {voiceDiagnostics?.processorResets ?? "--"}</span></div>
                 <div className="ll-stat-box"><span className="ll-stat-label">最近回声参考间隔</span><span className="ll-stat-value tabular-nums mono">{voiceDiagnostics?.referenceGapMs != null ? `${voiceDiagnostics.referenceGapMs} ms` : "--"}</span></div>
