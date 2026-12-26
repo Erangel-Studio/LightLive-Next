@@ -81,7 +81,7 @@ export function SettingsHelpModal() {
     try {
       const next = await ipcClient.settingsUpdate({ advanced: { videoEncoder } });
       setSettings(next);
-      showToast(videoEncoder === "hardware" ? "Ĭ��ʹ��Ӳ������" : "�ѻ���Ϊ�������", "success");
+      showToast(videoEncoder === "hardware" ? "Hardware encoding selected" : "Software encoding selected", "success");
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
     }
@@ -192,7 +192,7 @@ export function SettingsHelpModal() {
 
                 <div className="ll-field">
                   <label className="ll-field-label" htmlFor="ll-video-encoder">
-                    ��Ļ��������
+                    Video encoder
                   </label>
                   <select
                     id="ll-video-encoder"
@@ -200,8 +200,8 @@ export function SettingsHelpModal() {
                     value={settings.advanced.videoEncoder}
                     onChange={(e) => void handleVideoEncoderChange(e.target.value as "hardware" | "software")}
                   >
-                    <option value="hardware">Ӳ�� (����ʧ��ʱ��ʾ����)</option>
-                    <option value="software">���� (OpenH264)</option>
+                    <option value="hardware">Hardware (fail if unavailable)</option>
+                    <option value="software">Software (OpenH264)</option>
                   </select>
                 </div>
 
