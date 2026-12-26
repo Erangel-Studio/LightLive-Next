@@ -23,6 +23,9 @@ pub struct RoomSession {
     pub updater: UpdaterUiState,
     pub chat: ChatStore,
     pub guard: RemoteGuard,
+    /// Native releases that have not yet been acknowledged by the adapter.
+    /// This survives room/guard reset and blocks new input until cleanup succeeds.
+    pub pending_remote_releases: Vec<crate::remote_guard::ReleaseAction>,
     // A snapshot from a previous connection cannot restore the old grant.
     disconnected_control_epoch: Option<ll_proto::ControlEpoch>,
     awaiting_fresh_control_request: bool,
@@ -117,6 +120,18 @@ impl RoomSession {
         }
 
         self.coord = Some(snapshot);
+    }
+
+    /// A fresh local host approval is independent evidence of consent. Only
+    /// call after validating the exact newer authoritative grant and arming
+    /// the local guard. This must not be used by a controller on snapshot alone.
+    pub fn accept_confirmed_local_grant(&mut self, epoch: ll_proto::ControlEpoch) {
+        if self.guard.status == crate::remote_guard::GuardStatus::Active
+            && self.guard.control_epoch == epoch
+            && self.disconnected_control_epoch.is_none_or(|old| epoch > old) {
+            self.awaiting_fresh_control_request = false;
+            self.disconnected_control_epoch = None;
+        }
     }
 
     /// Key reveal is strictly forbidden during screen share or remote control.

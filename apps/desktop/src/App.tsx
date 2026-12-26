@@ -120,7 +120,9 @@ export function App() {
   useEffect(() => {
     if (isMiniPill) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
+        if (e.repeat) { e.preventDefault(); return; }
         const res = useAppStore.getState().handleEscapeKey();
         if (res.handled) {
           e.preventDefault();

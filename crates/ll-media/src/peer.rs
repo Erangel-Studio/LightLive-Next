@@ -30,7 +30,7 @@ use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::MediaType;
 use ll_proto::{
-    CtrlRealtimePacket, CtrlReliableMsg, EncoderImplementationKind, EncoderLimitation, ErrorCode, IceAddressKind,
+    CtrlRealtimePacket, CtrlRealtimePayload, CtrlReliableMsg, EncoderImplementationKind, EncoderLimitation, ErrorCode, IceAddressKind,
     IceCandidateKind, IcePortKind, IceRouteProtocol, LlError, MediaEncoderDetails, MediaEpoch,
     MediaIceRouteDetails, MediaStatsSummary, PeerId, QualityPresetId, VoiceCodecKind,
     VoiceTransportStats,
@@ -58,6 +58,15 @@ pub const DC_LABEL_FILE: &str = "file";
 
 const SCTP_BACKPRESSURE_THRESHOLD_BYTES: u64 = 128 * 1024;
 const SCTP_BACKPRESSURE_MAX_WAIT_ITERS: usize = 400; // up to ~2s per chunk
+const CTRL_RELIABLE_MAX_MESSAGE_BYTES: usize = 4096;
+const CTRL_REALTIME_MAX_MESSAGE_BYTES: usize = ll_proto::CTRL_RT_HEADER_LEN + 13; // gamepad snapshot
+const CTRL_RELIABLE_MAX_BUFFER_BYTES: u64 = 32 * 1024;
+const CTRL_MOTION_MAX_BUFFER_BYTES: u64 = 512;
+const CTRL_REALTIME_MAX_BUFFER_BYTES: u64 = 4096;
+
+fn control_buffer_has_capacity(buffered: u64, message_len: usize, limit: u64) -> bool {
+    buffered.saturating_add(message_len as u64) <= limit
+}
 
 /// Cryptographic room identity used to compute and verify `dtlsProof` on every SDP exchange.
 #[derive(Clone)]
@@ -412,6 +421,7 @@ pub struct PeerSession {
     closed: Arc<AtomicBool>,
     close_tx: tokio::sync::watch::Sender<bool>,
     dc_chat: DataChannel,
+    control_ingress: crate::inbound::PeerIngress,
     dc_ctrl_reliable: DataChannel,
     dc_ctrl_realtime: DataChannel,
     dc_file: DataChannel,
@@ -634,7 +644,7 @@ impl PeerSession {
             inbound_event_tx.clone(),
         );
         Self::wire_ctrl_realtime_dc(&dc_ctrl_realtime, &peer_id, inbound_event_tx.clone());
-        Self::wire_file_dc(&dc_file, &peer_id, inbound_event_tx);
+        Self::wire_file_dc(&dc_file, &peer_id, inbound_event_tx.clone());
 
         Ok(Self {
             peer_id,
@@ -646,6 +656,7 @@ impl PeerSession {
             closed,
             close_tx,
             dc_chat,
+            control_ingress: inbound_event_tx,
             dc_ctrl_reliable,
             dc_ctrl_realtime,
             dc_file,
@@ -791,7 +802,7 @@ impl PeerSession {
         let peer = peer_id.to_owned();
         let last_keyframe_request_ms = AtomicU64::new(0);
         dc.on_message(Some(Box::new(move |buf| {
-            if !tx.is_current() || buf.binary || buf.data.len() > 4096 {
+            if !tx.is_current() || buf.binary || buf.data.len() > CTRL_RELIABLE_MAX_MESSAGE_BYTES {
                 return;
             }
             // Immediate authenticated peer-to-peer keyframe message (works even before the
@@ -873,6 +884,9 @@ impl PeerSession {
         Self::wire_open_event(dc, peer_id, DC_LABEL_CTRL_REALTIME, tx.clone());
         let peer = peer_id.to_owned();
         dc.on_message(Some(Box::new(move |buf| {
+            if !tx.is_current() || !buf.binary || buf.data.len() > CTRL_REALTIME_MAX_MESSAGE_BYTES {
+                return;
+            }
             if let Some(packet) = CtrlRealtimePacket::decode(buf.data) {
                 let _ = tx.send(InboundMediaEvent::CtrlRealtime {
                     peer_id: peer.clone(),
@@ -1394,13 +1408,20 @@ impl PeerSession {
     }
 
     pub fn request_remote_keyframe(&self, epoch: u32) -> Result<(), LlError> {
-        if self.dc_ctrl_reliable.state() != DataChannelState::Open {
+        if !self.control_ingress.is_current() || self.dc_ctrl_reliable.state() != DataChannelState::Open {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "keyframe request channel not ready",
             ));
         }
         let json = serde_json::json!({"t":"videoKeyframeRequest","shareEpoch":epoch}).to_string();
+        if !control_buffer_has_capacity(
+            self.dc_ctrl_reliable.buffered_amount(),
+            json.len(),
+            CTRL_RELIABLE_MAX_BUFFER_BYTES / 2,
+        ) {
+            return Err(LlError::with_detail(ErrorCode::InvalidState, "keyframe request backpressure"));
+        }
         self.dc_ctrl_reliable
             .send(json.as_bytes(), false)
             .map_err(|e| {
@@ -1413,36 +1434,58 @@ impl PeerSession {
     }
 
     pub fn send_ctrl_reliable(&self, msg: &CtrlReliableMsg) -> Result<(), LlError> {
-        if self.dc_ctrl_reliable.state() != DataChannelState::Open {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                format!(
-                    "ctrl-reliable DataChannel not open for peer {}",
-                    self.peer_id
-                ),
-            ));
-        }
-        let json = serde_json::to_string(msg).map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("serialize ctrl-reliable: {e}"))
-        })?;
-        self.dc_ctrl_reliable
-            .send(json.as_bytes(), false)
-            .map_err(|e| {
+        let is_input = !matches!(msg, CtrlReliableMsg::ViewerQualityPref { .. });
+        let result = (|| {
+            if !self.control_ingress.is_current() || self.dc_ctrl_reliable.state() != DataChannelState::Open {
+                return Err(LlError::with_detail(ErrorCode::InvalidState,
+                    "ctrl-reliable DataChannel not open"));
+            }
+            let json = serde_json::to_string(msg).map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("serialize ctrl-reliable: {e}"))
+            })?;
+            if json.len() > CTRL_RELIABLE_MAX_MESSAGE_BYTES {
+                return Err(LlError::with_detail(ErrorCode::InvalidState, "ctrl-reliable message too large"));
+            }
+            let limit = if is_input {
+                CTRL_RELIABLE_MAX_BUFFER_BYTES
+            } else {
+                CTRL_RELIABLE_MAX_BUFFER_BYTES / 2
+            };
+            if !control_buffer_has_capacity(self.dc_ctrl_reliable.buffered_amount(), json.len(), limit) {
+                return Err(LlError::with_detail(ErrorCode::InvalidState, "ctrl-reliable backpressure"));
+            }
+            self.dc_ctrl_reliable.send(json.as_bytes(), false).map_err(|e| {
                 LlError::with_detail(ErrorCode::Internal, format!("send ctrl-reliable: {e}"))
             })
+        })();
+        // Never silently discard a release/focus edge. Fault the exact current
+        // peer independently of the saturated channel so the room watchdog can
+        // revoke input authority and the other end's lease expires on disconnect.
+        if is_input && result.is_err() {
+            self.control_ingress.overload();
+        }
+        result
     }
 
     pub fn send_ctrl_realtime(&self, pkt: &CtrlRealtimePacket) -> Result<(), LlError> {
-        if self.dc_ctrl_realtime.state() != DataChannelState::Open {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                format!(
-                    "ctrl-realtime DataChannel not open for peer {}",
-                    self.peer_id
-                ),
-            ));
+        if !self.control_ingress.is_current() || self.dc_ctrl_realtime.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(ErrorCode::InvalidState,
+                "ctrl-realtime DataChannel not open"));
         }
         let encoded = pkt.encode();
+        let motion = matches!(pkt.payload, CtrlRealtimePayload::AbsMove { .. });
+        let limit = if motion {
+            CTRL_MOTION_MAX_BUFFER_BYTES
+        } else {
+            CTRL_REALTIME_MAX_BUFFER_BYTES
+        };
+        if !control_buffer_has_capacity(self.dc_ctrl_realtime.buffered_amount(), encoded.len(), limit) {
+            // A dropped absolute snapshot is harmless; a later snapshot replaces
+            // it. Keep buffer room for heartbeats and report non-motion failures.
+            return if motion { Ok(()) } else {
+                Err(LlError::with_detail(ErrorCode::InvalidState, "ctrl-realtime backpressure"))
+            };
+        }
         self.dc_ctrl_realtime.send(&encoded, true).map_err(|e| {
             LlError::with_detail(ErrorCode::Internal, format!("send ctrl-realtime: {e}"))
         })
@@ -2432,5 +2475,20 @@ mod stats_tests {
             rate.sample(1, 2, now + Duration::from_secs(20), 9_250_000),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod control_backpressure_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_control_buffers_reserve_non_motion_capacity_and_do_not_wrap() {
+        assert!(control_buffer_has_capacity(0, 14, CTRL_MOTION_MAX_BUFFER_BYTES));
+        assert!(!control_buffer_has_capacity(CTRL_MOTION_MAX_BUFFER_BYTES, 14, CTRL_MOTION_MAX_BUFFER_BYTES));
+        assert!(control_buffer_has_capacity(CTRL_MOTION_MAX_BUFFER_BYTES, 14, CTRL_REALTIME_MAX_BUFFER_BYTES));
+        assert!(control_buffer_has_capacity(CTRL_RELIABLE_MAX_BUFFER_BYTES - 1, 1, CTRL_RELIABLE_MAX_BUFFER_BYTES));
+        assert!(!control_buffer_has_capacity(CTRL_RELIABLE_MAX_BUFFER_BYTES, 1, CTRL_RELIABLE_MAX_BUFFER_BYTES));
+        assert!(!control_buffer_has_capacity(u64::MAX, 1, CTRL_REALTIME_MAX_BUFFER_BYTES));
     }
 }

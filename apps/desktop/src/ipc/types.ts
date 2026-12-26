@@ -263,6 +263,7 @@ export interface LocalShareUi {
 
 export interface LocalControlUi {
   viewMode: ControlViewMode;
+  focusGeneration?: number;
   relativeMouseLocked: boolean;
   smartCrossOsMap: boolean;
   emergencyStillSharingBanner: boolean;
@@ -614,6 +615,7 @@ export const INITIAL_UI_SNAPSHOT: AppUiSnapshot = {
   },
   localControl: {
     viewMode: "none",
+    focusGeneration: 0,
     relativeMouseLocked: false,
     smartCrossOsMap: true,
     emergencyStillSharingBanner: false,

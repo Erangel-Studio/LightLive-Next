@@ -8,6 +8,7 @@
 //!   wake lock) and clean process exit with zero background residue.
 
 pub mod commands;
+mod controller_focus;
 pub mod protocols;
 pub mod remote_pill;
 pub mod remote_safety;

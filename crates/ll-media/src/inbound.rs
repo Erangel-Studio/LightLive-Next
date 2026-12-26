@@ -7,16 +7,95 @@
 
 use crate::chat_dc::{encode_ack_message, ChatDcSession};
 use libwebrtc::data_channel::DataChannel;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use ll_proto::{CtrlRealtimePayload, CtrlReliableMsg};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::peer::InboundMediaEvent;
 
 const CONTROL_SLOTS: usize = 128;
 const REALTIME_SLOTS: usize = 256;
+// Absolute pointer snapshots are disposable, unlike reliable key/button edges.
+// Limit even malicious epoch churn and never replay old queued mouse positions.
+const MOTION_SLOTS: usize = 16;
+const MOTION_MAX_AGE: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct MotionQueue {
+    entries: Mutex<BTreeMap<(u64, u32), (Instant, InboundEnvelope)>>,
+    ready: Notify,
+}
+
+impl MotionQueue {
+    fn push(&self, stamp: &InboundStamp, event: InboundMediaEvent) -> bool {
+        let InboundMediaEvent::CtrlRealtime { packet, .. } = &event else {
+            return false;
+        };
+        let key = (stamp.peer_instance, packet.control_epoch);
+        let seq = packet.seq;
+        let Ok(mut entries) = self.entries.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        entries.retain(|_, (at, entry)| {
+            entry.stamp.is_current() && now.saturating_duration_since(*at) <= MOTION_MAX_AGE
+        });
+        if !stamp.is_current() {
+            return false;
+        }
+        if let Some((_, entry)) = entries.get(&key) {
+            if let InboundMediaEvent::CtrlRealtime { packet: prev, .. } = &entry.event {
+                // Out-of-order packets do not replace newer coordinates.
+                let distance = seq.wrapping_sub(prev.seq);
+                if distance == 0 || distance >= (1 << 31) {
+                    return true;
+                }
+            }
+        } else if entries.len() >= MOTION_SLOTS {
+            // Motion overload is lossy by design; never evict a reliable edge.
+            return true;
+        }
+        entries.insert(
+            key,
+            (
+                now,
+                InboundEnvelope {
+                    stamp: stamp.clone(),
+                    event,
+                    permit: None,
+                    receipt: None,
+                },
+            ),
+        );
+        self.ready.notify_one();
+        true
+    }
+
+    fn discard_peer(&self, stamp: &InboundStamp) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.retain(|(instance, _), _| *instance != stamp.peer_instance);
+        }
+    }
+
+    fn take(&self) -> Option<InboundEnvelope> {
+        let mut entries = self.entries.lock().ok()?;
+        let now = Instant::now();
+        entries.retain(|_, (at, entry)| {
+            entry.stamp.is_current() && now.saturating_duration_since(*at) <= MOTION_MAX_AGE
+        });
+        // Oldest waiting peer first: a fast sender cannot monopolize the queue.
+        let key = entries
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(key, _)| *key)?;
+        entries.remove(&key).map(|(_, entry)| entry)
+    }
+}
 const CHAT_SLOTS: usize = 32;
 const CHAT_BYTES: usize = 20 * 1024 * 1024;
 const FILE_SLOTS: usize = 256;
@@ -130,6 +209,7 @@ pub(crate) struct InboundQueue {
     context: Arc<Generation>,
     reliable: mpsc::Sender<InboundEnvelope>,
     realtime: mpsc::Sender<InboundEnvelope>,
+    motion: Arc<MotionQueue>,
     chat: mpsc::Sender<InboundEnvelope>,
     file: mpsc::Sender<InboundEnvelope>,
     chat_budget: Arc<Semaphore>,
@@ -146,6 +226,7 @@ pub struct InboundMediaReceiver {
 pub struct InboundControlReceiver {
     reliable: mpsc::Receiver<InboundEnvelope>,
     realtime: mpsc::Receiver<InboundEnvelope>,
+    motion: Arc<MotionQueue>,
     faults: watch::Receiver<Vec<Fault>>,
     seen_transport: u64,
     seen_faults: BTreeSet<u64>,
@@ -157,6 +238,7 @@ impl InboundQueue {
     pub(crate) fn new() -> (Self, InboundMediaReceiver) {
         let (reliable, reliable_rx) = mpsc::channel(CONTROL_SLOTS);
         let (realtime, realtime_rx) = mpsc::channel(REALTIME_SLOTS);
+        let motion = Arc::new(MotionQueue::default());
         let (chat, chat_rx) = mpsc::channel(CHAT_SLOTS);
         let (file, file_rx) = mpsc::channel(FILE_SLOTS);
         let (faults, faults_rx) = watch::channel(Vec::new());
@@ -167,6 +249,7 @@ impl InboundQueue {
                 context,
                 reliable,
                 realtime,
+                motion: Arc::clone(&motion),
                 chat,
                 file,
                 chat_budget: Arc::new(Semaphore::new(CHAT_BYTES)),
@@ -177,6 +260,7 @@ impl InboundQueue {
                 control: InboundControlReceiver {
                     reliable: reliable_rx,
                     realtime: realtime_rx,
+                    motion,
                     faults: faults_rx,
                     seen_transport: 0,
                     seen_faults: BTreeSet::new(),
@@ -237,7 +321,7 @@ impl PeerIngress {
         self.stamp.is_current()
     }
 
-    fn overload(&self) {
+    pub(crate) fn overload(&self) {
         if !self.stamp.transport_current() || self.stamp.faulted.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -282,6 +366,19 @@ impl PeerIngress {
     fn send_inner(&self, event: InboundMediaEvent, receipt: Option<ChatReceipt>) -> bool {
         if !self.is_current() {
             return false;
+        }
+        // The same peer's reliable input edge supersedes any mouse snapshots
+        // already waiting locally. Late cross-stream packets still require the
+        // host's focus/sequence validation; SCTP streams have no global ordering.
+        if matches!(&event, InboundMediaEvent::CtrlRealtime { packet, .. }
+            if matches!(packet.payload, CtrlRealtimePayload::AbsMove { .. }))
+        {
+            return self.queue.motion.push(&self.stamp, event);
+        }
+        if matches!(&event, InboundMediaEvent::CtrlReliable { msg, .. }
+            if !matches!(msg, CtrlReliableMsg::ViewerQualityPref { .. }))
+        {
+            self.queue.motion.discard_peer(&self.stamp);
         }
         let (tx, budget, bytes) = match &event {
             InboundMediaEvent::ChatText { body, .. } => (
@@ -398,11 +495,23 @@ impl InboundControlReceiver {
             if let Some(fault) = self.next_fault() {
                 return Some(fault);
             }
-            let item = tokio::select! { biased;
-                changed = self.faults.changed() => { if changed.is_err() { return None; } continue; }
-                item = self.reliable.recv() => item,
-                item = self.realtime.recv() => item,
-            }?;
+            // A notification can cover multiple motion snapshots, so check the
+            // queue every iteration, after prioritizing the reliable and other
+            // realtime lanes (heartbeat, etc.). A Notify permit preserves wakeups.
+            let item = if let Ok(item) = self.reliable.try_recv() {
+                item
+            } else if let Ok(item) = self.realtime.try_recv() {
+                item
+            } else if let Some(item) = self.motion.take() {
+                item
+            } else {
+                tokio::select! { biased;
+                    changed = self.faults.changed() => { if changed.is_err() { return None; } continue; }
+                    item = self.reliable.recv() => item,
+                    item = self.realtime.recv() => item,
+                    _ = self.motion.ready.notified() => { continue; }
+                }?
+            };
             if item.stamp.is_current() {
                 return Some(item);
             }
@@ -528,6 +637,131 @@ mod tests {
             .await
             .is_err());
         assert_eq!(queue.file_budget.available_permits(), FILE_BYTES);
+    }
+
+    fn realtime(
+        peer: &str,
+        epoch: u32,
+        seq: u32,
+        payload: CtrlRealtimePayload,
+    ) -> InboundMediaEvent {
+        InboundMediaEvent::CtrlRealtime {
+            peer_id: peer.into(),
+            packet: CtrlRealtimePacket {
+                flags: 0,
+                control_epoch: epoch,
+                seq,
+                payload,
+            },
+        }
+    }
+
+    fn motion(peer: &str, epoch: u32, seq: u32) -> InboundMediaEvent {
+        realtime(
+            peer,
+            epoch,
+            seq,
+            CtrlRealtimePayload::AbsMove {
+                x_u16: seq as u16,
+                y_u16: 0,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn motion_flood_coalesces_but_heartbeat_and_reliable_release_are_not_dropped() {
+        let (queue, rx) = InboundQueue::new();
+        let (mut control, _, _) = rx.split();
+        let peer = queue.peer("p", queue.generation(), Arc::new(AtomicBool::new(false)));
+        for seq in 1..=10_000 {
+            assert!(peer.send(motion("p", 7, seq)));
+        }
+        // Unordered late arrival must not replace the highest current sequence.
+        assert!(peer.send(motion("p", 7, 9_999)));
+        assert!(peer.is_current());
+        assert_eq!(queue.motion.entries.lock().unwrap().len(), 1);
+        let ping = realtime("p", 7, 10_001, CtrlRealtimePayload::Ping { sent_ts_ms: 10 });
+        assert!(peer.send(ping.clone()));
+        assert_eq!(control.recv().await.unwrap().event, ping);
+        assert_eq!(control.recv().await.unwrap().event, motion("p", 7, 10_000));
+
+        assert!(peer.send(motion("p", 7, 10_002)));
+        let released = InboundMediaEvent::CtrlReliable {
+            peer_id: "p".into(),
+            msg: CtrlReliableMsg::Key {
+                control_epoch: 7,
+                seq: 10_003,
+                down: false,
+                code: "KeyA".into(),
+                repeat: false,
+                smart_cross_os_map: false,
+            },
+        };
+        assert!(peer.send(released.clone()));
+        assert_eq!(control.recv().await.unwrap().event, released);
+        // Release invalidates queued pre-edge mouse coordinates.
+        assert!(queue.motion.entries.lock().unwrap().is_empty());
+        assert!(peer.is_current());
+    }
+
+    #[tokio::test]
+    async fn latest_motion_isolated_by_peer_instance_and_epoch_and_expired() {
+        let (queue, rx) = InboundQueue::new();
+        let (mut control, _, _) = rx.split();
+        let closed = Arc::new(AtomicBool::new(false));
+        let old = queue.peer("same", queue.generation(), Arc::clone(&closed));
+        let new = queue.peer("same", queue.generation(), Arc::new(AtomicBool::new(false)));
+        assert!(old.send(motion("same", 1, 100)));
+        closed.store(true, Ordering::Release);
+        assert!(new.send(motion("same", 1, 1)));
+        assert!(new.send(motion("same", 2, 1)));
+        assert!(new.send(motion("same", 2, 2)));
+        assert_eq!(queue.motion.entries.lock().unwrap().len(), 2);
+        // Age one entry deterministically, no sleeps or real input.
+        {
+            let mut entries = queue.motion.entries.lock().unwrap();
+            entries.get_mut(&(new.stamp.peer_instance, 1)).unwrap().0 =
+                Instant::now() - MOTION_MAX_AGE - Duration::from_millis(1);
+        }
+        assert_eq!(control.recv().await.unwrap().event, motion("same", 2, 2));
+        assert!(queue.motion.entries.lock().unwrap().is_empty());
+
+        for epoch in 1..100 {
+            assert!(new.send(motion("same", epoch, 1)));
+        }
+        assert!(queue.motion.entries.lock().unwrap().len() <= MOTION_SLOTS);
+        assert!(new.is_current());
+        queue.invalidate();
+        assert!(queue.motion.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn reliable_overflow_faults_exact_peer_instead_of_dropping_release() {
+        let (queue, rx) = InboundQueue::new();
+        let (mut control, _, _) = rx.split();
+        let peer = queue.peer("p", queue.generation(), Arc::new(AtomicBool::new(false)));
+        let released = InboundMediaEvent::CtrlReliable {
+            peer_id: "p".into(),
+            msg: CtrlReliableMsg::Key {
+                control_epoch: 7,
+                seq: 5,
+                down: false,
+                code: "KeyA".into(),
+                repeat: false,
+                smart_cross_os_map: false,
+            },
+        };
+        for _ in 0..CONTROL_SLOTS {
+            assert!(peer.send(released.clone()));
+        }
+        assert!(!peer.send(released));
+        assert!(!peer.is_current());
+        assert_eq!(
+            control.recv().await.unwrap().event,
+            InboundMediaEvent::QueueOverload {
+                peer_id: "p".into()
+            }
+        );
     }
 
     #[tokio::test]

@@ -24,7 +24,8 @@ pub use gamepad::{
     UNSUPPORTED_HOST_OS_HINT_ZH, VIGEM_MISSING_HINT_ZH,
 };
 pub use keymap::{
-    map_key_code_cross_os, web_code_to_mac_keycode, web_code_to_win_scancode, WinScanCode,
+    is_supported_key, map_key_code_cross_os, should_smart_map, web_code_to_mac_keycode,
+    web_code_to_win_scancode, WinScanCode,
 };
 pub use ll_proto::InputInjectorPort;
 pub use mock::{execute_guard_action, execute_releases, MockInputInjector, RecordedInputEvent};
@@ -43,6 +44,29 @@ pub use uipi::{ElevatedWindowNotifier, UIPI_THROTTLE_MS};
 pub use mac_inject::{is_accessibility_trusted, MacInputInjector};
 #[cfg(target_os = "windows")]
 pub use win_inject::{query_virtual_desktop_bounds, WinInputInjector};
+
+// Wire wheel deltas have CSS-pixel semantics. Convert to each native axis
+// while carrying only the sub-unit remainder; never synthesize a complete
+// Windows detent from a fractional movement.
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[derive(Clone, Copy, Default)]
+struct WheelAccumulator {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+impl WheelAccumulator {
+    fn accumulate(&mut self, x_units: f64, y_units: f64) -> (i32, i32) {
+        fn axis(remainder: &mut f64, units: f64) -> i32 {
+            let total = (*remainder + units).clamp(i32::MIN as f64, i32::MAX as f64);
+            let whole = total.trunc() as i32;
+            *remainder = total - f64::from(whole);
+            whole
+        }
+        (axis(&mut self.x, x_units), axis(&mut self.y, y_units))
+    }
+}
 
 /// Constructs the platform's native [`InputInjectorPort`] implementation.
 pub fn create_native_injector() -> Box<dyn InputInjectorPort> {
@@ -78,4 +102,36 @@ impl InputInjectorPort for UnsupportedInjector {
     fn mouse_wheel(&self, _: f64, _: f64) -> Result<(), ll_proto::LlError> { Self::unsupported() }
     fn key_event(&self, _: &str, _: bool, _: bool) -> Result<(), ll_proto::LlError> { Self::unsupported() }
     fn ime_commit(&self, _: &str) -> Result<(), ll_proto::LlError> { Self::unsupported() }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::WheelAccumulator;
+
+    #[test]
+    fn fractional_wheel_units_accumulate_without_amplification() {
+        let mut acc = WheelAccumulator::default();
+        for _ in 0..3 {
+            assert_eq!(acc.accumulate(0.25, -0.25), (0, 0));
+        }
+        assert_eq!(acc.accumulate(0.25, -0.25), (1, -1));
+        assert_eq!(acc.accumulate(-0.5, 0.5), (0, 0));
+        assert_eq!(acc.accumulate(0.5, -0.5), (0, 0));
+    }
+
+    #[test]
+    fn axes_and_direction_are_independent() {
+        let mut acc = WheelAccumulator::default();
+        assert_eq!(acc.accumulate(1.75, -0.25), (1, 0));
+        assert_eq!(acc.accumulate(0.25, -0.75), (1, -1));
+        assert_eq!(acc.accumulate(-200.0, 120.0), (-200, 120));
+        assert_eq!(acc.accumulate(0.0, 0.0), (0, 0));
+    }
+
+    #[test]
+    fn extremes_remain_bounded() {
+        let mut acc = WheelAccumulator::default();
+        assert_eq!(acc.accumulate(f64::MAX, -f64::MAX), (i32::MAX, i32::MIN));
+        assert_eq!(acc.accumulate(0.0, 0.0), (0, 0));
+    }
 }

@@ -49,7 +49,6 @@ import {
 } from "../features/updater/CrashConsentModal";
 import { ipcClient, isTauriRuntime } from "../ipc/client";
 import {
-  CONTROL_SCOPE_KM,
   ERROR_MESSAGES_ZH,
   extractErrorMessage,
   getPresetSpec,
@@ -110,6 +109,7 @@ export function RoomWorkbench() {
   const isSelfController =
     isControlActive && control?.controllerPeerId === snapshot.selfPeerId;
   const pendingCtrlReq = control?.pendingRequest ?? null;
+  const requestBusy = useAppStore((s) => s.controlSubmission !== null);
   const isRequestingSharer = Boolean(
     pendingCtrlReq &&
       snapshot.selfPeerId &&
@@ -316,27 +316,14 @@ export function RoomWorkbench() {
     }
   };
 
-  const handleRequestSharerControl = async () => {
-    if (!share?.sharerPeerId || !hostKmEligible || isReconnecting) return;
-    try {
-      await ipcClient.ctrlRequest({
-        targetPeerId: share.sharerPeerId,
-        requestedScope: CONTROL_SCOPE_KM,
-      });
-      showToast(`已向 ${sharerName} 发送远程控制申请`, "info");
-    } catch (err) {
-      showToast(extractErrorMessage(err), "warn");
-    }
+  const handleRequestSharerControl = () => {
+    if (!share?.sharerPeerId || !hostKmEligible || isReconnecting || isControlActive || pendingCtrlReq) return;
+    void useAppStore.getState().submitControlRequest(share.sharerPeerId);
   };
 
-  const handleCancelControlRequest = async () => {
-    if (!pendingCtrlReq) return;
-    try {
-      await ipcClient.ctrlCancel(pendingCtrlReq.requestId);
-      showToast("已取消远程控制申请", "info");
-    } catch (err) {
-      showToast(extractErrorMessage(err), "warn");
-    }
+  const handleCancelControlRequest = () => {
+    if (!pendingCtrlReq || !isRequestingSharer) return;
+    void useAppStore.getState().cancelControlRequest(pendingCtrlReq.requestId);
   };
 
   const presetSpec = getPresetSpec(selectedPreset);
@@ -642,22 +629,23 @@ export function RoomWorkbench() {
                           <button
                             type="button"
                             className="ll-btn sm warn-soft"
+                            disabled={requestBusy || isReconnecting}
                             onClick={() => void handleCancelControlRequest()}
                           >
                             <X size={13} strokeWidth={1.75} aria-hidden="true" />
                             <span className="tabular-nums">
-                              取消请求 ({requestRemainingSec}s)
+                              {requestBusy ? "等待房间确认…" : `取消请求 (${requestRemainingSec}s)`}
                             </span>
                           </button>
                         ) : (
                           <button
                             type="button"
                             className="ll-btn sm control-soft"
-                            disabled={!hostKmEligible || isReconnecting} title="需对方共享整屏并具备键鼠权限"
+                            disabled={!hostKmEligible || isReconnecting || requestBusy || isControlActive || Boolean(pendingCtrlReq)} title="需对方共享整屏并具备键鼠权限"
                             onClick={() => void handleRequestSharerControl()}
                           >
                             <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />
-                            <span>请求远程控制</span>
+                            <span>{requestBusy ? "等待房间确认…" : "请求远程控制"}</span>
                           </button>
                         ))}
                     </>

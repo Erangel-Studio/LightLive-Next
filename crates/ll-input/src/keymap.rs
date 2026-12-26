@@ -17,6 +17,26 @@ impl WinScanCode {
     }
 }
 
+/// Resolve the requested modifier mapping against the authenticated endpoints.
+/// A matching OS or relative mouse mode always uses raw physical scancodes.
+pub fn should_smart_map(
+    controller: Platform,
+    host: Platform,
+    requested: bool,
+    relative: bool,
+) -> bool {
+    requested && !relative && controller != host
+}
+
+/// Can this native platform inject the physical code? The modifier remapping
+/// is a permutation of supported Ctrl/Meta codes and does not change support.
+pub fn is_supported_key(code: &str, host: Platform) -> bool {
+    match host {
+        Platform::Macos => web_code_to_mac_keycode(code).is_some(),
+        Platform::Windows => web_code_to_win_scancode(code).is_some(),
+    }
+}
+
 /// Cross-OS smart modifier mapper (docs/06-Detailed-Design.md § 5.3.2).
 ///
 /// - When `smart_cross_os_map == true` (cross-OS productivity / absolute cursor mode),
@@ -427,6 +447,40 @@ mod tests {
         }
         assert!(web_code_to_win_scancode("UnknownKeyXYZ").is_none());
         assert!(web_code_to_mac_keycode("UnknownKeyXYZ").is_none());
+    }
+
+    #[test]
+    fn smart_mapping_only_applies_to_cross_os_absolute_control() {
+        for controller in [Platform::Macos, Platform::Windows] {
+            for host in [Platform::Macos, Platform::Windows] {
+                for requested in [false, true] {
+                    for relative in [false, true] {
+                        let map = should_smart_map(controller, host, requested, relative);
+                        assert_eq!(map, requested && !relative && controller != host);
+                        assert_eq!(
+                            map_key_code_cross_os("MetaLeft", map, host),
+                            if map { "ControlLeft" } else { "MetaLeft" }
+                        );
+                        assert_eq!(
+                            map_key_code_cross_os("ControlRight", map, host),
+                            if map { "MetaRight" } else { "ControlRight" }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_support_is_native_platform_specific() {
+        for host in [Platform::Macos, Platform::Windows] {
+            for supported in ["ControlLeft", "MetaRight", "KeyC", "Enter", "IntlBackslash"] {
+                assert!(is_supported_key(supported, host));
+            }
+            assert!(!is_supported_key("UnknownKeyXYZ", host));
+        }
+        assert!(is_supported_key("ContextMenu", Platform::Windows));
+        assert!(!is_supported_key("ContextMenu", Platform::Macos));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use ll_proto::{
 };
 
 use crate::keymap::{map_key_code_cross_os, web_code_to_mac_keycode};
+use crate::WheelAccumulator;
 
 type CGEventRef = *mut c_void;
 type CGEventSourceRef = *const c_void;
@@ -91,6 +92,7 @@ extern "C" {
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGPreflightPostEventAccess() -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -106,7 +108,7 @@ extern "C" {
 /// Returns `true` if the current process holds macOS Accessibility permission
 /// required for `CGEventPost`.
 pub fn is_accessibility_trusted() -> bool {
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
 }
 
 #[derive(Default)]
@@ -115,6 +117,7 @@ struct MacInjectorState {
     held_buttons: HashSet<MouseButton>,
     active_key_map: HashMap<String, String>,
     held_effective_keys: HashSet<String>,
+    wheel: WheelAccumulator,
 }
 
 impl MacInjectorState {
@@ -199,6 +202,13 @@ impl MacInputInjector {
         pt
     }
 
+    unsafe fn post_mouse_and_release(event: CGEventRef, flags: u64) -> Result<(), LlError> {
+        if !event.is_null() {
+            CGEventSetFlags(event, flags);
+        }
+        Self::post_and_release(event)
+    }
+
     unsafe fn post_and_release(event: CGEventRef) -> Result<(), LlError> {
         if event.is_null() {
             return Err(LlError::with_detail(
@@ -232,28 +242,29 @@ impl InputInjectorPort for MacInputInjector {
             y: clamped_y as f64,
         };
 
-        let (ev_type, btn) = {
+        let (ev_type, btn, flags) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.last_cursor = Some(pt);
-            st.move_event_type()
+            let (ev_type, btn) = st.move_event_type();
+            (ev_type, btn, st.modifier_flags())
         };
 
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pt, btn);
-            Self::post_and_release(ev)
+            Self::post_mouse_and_release(ev, flags)
         }
     }
 
     fn move_rel(&self, dx: i16, dy: i16) -> Result<(), LlError> {
         Self::ensure_accessibility()?;
-        let (pt, ev_type, btn) = {
+        let (pt, ev_type, btn, flags) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut cur = Self::current_cursor_point(&mut st);
             cur.x += dx as f64;
             cur.y += dy as f64;
             st.last_cursor = Some(cur);
             let (ev_type, btn) = st.move_event_type();
-            (cur, ev_type, btn)
+            (cur, ev_type, btn, st.modifier_flags())
         };
 
         unsafe {
@@ -262,7 +273,7 @@ impl InputInjectorPort for MacInputInjector {
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx as i64);
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy as i64);
             }
-            Self::post_and_release(ev)
+            Self::post_mouse_and_release(ev, flags)
         }
     }
 
@@ -289,7 +300,7 @@ impl InputInjectorPort for MacInputInjector {
 
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pt, cg_btn);
-            Self::post_and_release(ev)?;
+            Self::post_mouse_and_release(ev, st.modifier_flags())?;
         }
         if down { st.held_buttons.insert(button); } else { st.held_buttons.remove(&button); }
         Ok(())
@@ -301,9 +312,11 @@ impl InputInjectorPort for MacInputInjector {
         }
         Self::ensure_accessibility()?;
         // Web WheelEvent deltaY > 0 scrolls down; CoreGraphics wheel1 < 0 scrolls down.
-        let wheel_y = (-dy).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-        let wheel_x = (-dx).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = st.wheel;
+        let (wheel_x, wheel_y) = next.accumulate(-dx, -dy);
         if wheel_x == 0 && wheel_y == 0 {
+            st.wheel = next;
             return Ok(());
         }
         unsafe {
@@ -314,12 +327,13 @@ impl InputInjectorPort for MacInputInjector {
                 wheel_y,
                 wheel_x,
             );
-            Self::post_and_release(ev)
+            Self::post_mouse_and_release(ev, st.modifier_flags())?;
         }
+        st.wheel = next;
+        Ok(())
     }
 
     fn key_event(&self, code: &str, down: bool, smart_cross_os_map: bool) -> Result<(), LlError> {
-        Self::ensure_accessibility()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !down && !st.active_key_map.contains_key(code) {
             return Ok(());
@@ -327,8 +341,9 @@ impl InputInjectorPort for MacInputInjector {
         let effective = st.active_key_map.get(code).cloned().unwrap_or_else(||
             map_key_code_cross_os(code, smart_cross_os_map, Platform::Macos).to_owned());
         let Some(keycode) = web_code_to_mac_keycode(&effective) else {
-            return Err(LlError::new(ErrorCode::InvalidState));
+            return Err(LlError::with_detail(ErrorCode::InvalidState, "unsupported native keyboard code"));
         };
+        Self::ensure_accessibility()?;
 
         unsafe {
             let ev = CGEventCreateKeyboardEvent(ptr::null(), keycode, down);
@@ -377,6 +392,24 @@ impl InputInjectorPort for MacInputInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_remote_modifiers_apply_to_mouse_events() {
+        let mut st = MacInjectorState::default();
+        assert_eq!(st.modifier_flags(), 0);
+        st.held_effective_keys.insert("ControlLeft".to_owned());
+        st.held_effective_keys.insert("MetaRight".to_owned());
+        assert_eq!(st.modifier_flags(), K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_COMMAND);
+        st.held_effective_keys.remove("ControlLeft");
+        assert_eq!(st.modifier_flags(), K_CG_EVENT_FLAG_MASK_COMMAND);
+    }
+
+    #[test]
+    fn unsupported_native_key_is_rejected_without_injection() {
+        let injector = MacInputInjector::new();
+        assert_eq!(injector.key_event("UnknownKeyXYZ", true, false).unwrap_err().code, ErrorCode::InvalidState);
+        assert!(injector.key_event("UnknownKeyXYZ", false, false).is_ok());
+    }
 
     #[test]
     fn mac_injector_rejects_non_mac_global_pt_or_reports_accessibility_denied() {

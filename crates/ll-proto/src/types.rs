@@ -474,6 +474,8 @@ pub struct LocalShareUi {
 #[serde(rename_all = "camelCase")]
 pub struct LocalControlUi {
     pub view_mode: ControlViewMode,
+    #[serde(default)]
+    pub focus_generation: u64,
     pub relative_mouse_locked: bool,
     pub smart_cross_os_map: bool,
     pub emergency_still_sharing_banner: bool,
@@ -484,6 +486,7 @@ impl Default for LocalControlUi {
     fn default() -> Self {
         Self {
             view_mode: ControlViewMode::None,
+            focus_generation: 0,
             relative_mouse_locked: false,
             smart_cross_os_map: true,
             emergency_still_sharing_banner: false,

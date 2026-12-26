@@ -492,12 +492,13 @@ async fn join_room_locked(
                 }
                 SignalingEvent::Disconnected { .. } => {
                     if rt_bg.with_current_room_sync(expected_generation, || {
+                        rt_bg.controller_focus.invalidate(false);
                         crate::v3::reset(&rt_bg);
                         rt_bg.record_event("warn", "signaling.disconnected", None);
                         {
                             if let Ok(mut sess) = rt_bg.session.write() {
                                 let releases = sess.on_network_reconnecting();
-                                let _ = crate::remote_safety::release_locked(rt_bg.input.as_ref(), &releases);
+                                let _ = crate::remote_safety::release_locked(&mut sess, rt_bg.input.as_ref(), &releases);
                             }
                         }
                         rt_bg.cut_local_sender();
@@ -696,9 +697,11 @@ pub async fn room_leave(
 #[cfg(test)]
 pub async fn room_reset_reconnect_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
     let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
-    let releases = runtime.session.write().map(|mut sess| sess.on_network_reconnecting())
-        .map_err(|_| LlError::new(ErrorCode::Internal))?;
-    let _ = ll_input::execute_releases(runtime.input.as_ref(), &releases);
+    {
+        let mut sess=runtime.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
+        let releases=sess.on_network_reconnecting();
+        let _=crate::remote_safety::release_locked(&mut sess,runtime.input.as_ref(),&releases);
+    }
     runtime.stop_local_share().await;
     runtime.audio.set_muted(true).await?;
     runtime.mic_muted.store(true, Ordering::Release);
@@ -2387,35 +2390,14 @@ pub async fn ctrl_set_focus(
     focused: bool,
     relative_mouse: bool,
     smart_cross_os_map: Option<bool>,
+    binding: Option<crate::controller_focus::ControllerFocusStamp>,
 ) -> Result<AppUiSnapshot, LlError> {
     if runtime.real_media.is_some() {
         if focused && relative_mouse {return Err(LlError::with_detail(ErrorCode::InvalidState,"相对锁鼠标尚未通过真实验收"));}
-        let generation=*runtime.room_generation.borrow();
-        let snapshot=runtime.ui_snapshot();
-        let control=snapshot.coord.as_ref().map(|c|&c.control).filter(|c| c.controller_peer_id.is_some() && c.controller_peer_id==snapshot.self_peer_id)
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        let host=control.host_peer_id.as_ref().ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        if focused && (snapshot.phase!=RoomPhase::Active || control.status!=ControlCoordStatus::Active || control.granted_scope!=SCOPE_KM) {
-            return Err(LlError::new(ErrorCode::InvalidState));
-        }
-        let win=app.get_webview_window("main").ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
-        if focused && relative_mouse {
-            win.set_cursor_grab(true).map_err(|e|LlError::with_detail(ErrorCode::InvalidState,format!("cursor grab: {e}")))?;
-            if let Err(e)=win.set_cursor_visible(false) { let _=win.set_cursor_grab(false);return Err(LlError::with_detail(ErrorCode::InvalidState,e.to_string())); }
-        } else {let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);}
-        let result=runtime.media.send_ctrl_reliable(host,&CtrlReliableMsg::FocusState{control_epoch:control.control_epoch,focused,relative_mouse:focused&&relative_mouse}).await;
-        if let Err(err)=result {
-            let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);
-            if let Ok(mut session)=runtime.session.write() {let _=session.set_control_focus(false,false);}
-            runtime.emit_current_snapshot(); return Err(err);
-        }
-        let current=runtime.ui_snapshot();
-        if *runtime.room_generation.borrow()!=generation || !current.coord.as_ref().is_some_and(|c|c.control.control_epoch==control.control_epoch
-            && c.control.status==ControlCoordStatus::Active && c.control.controller_peer_id==current.self_peer_id) {
-            let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);
-            let _=runtime.media.send_ctrl_reliable(host,&CtrlReliableMsg::FocusState{control_epoch:control.control_epoch,focused:false,relative_mouse:false}).await;
-            return Err(LlError::new(ErrorCode::InvalidState));
-        }
+        let binding = binding.ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let (target, token) = runtime.begin_stamped_controller_transition(&binding, focused)?;
+        runtime.emit_current_snapshot();
+        return runtime.controller_focus_request(target, token, focused, smart_cross_os_map).await;
     }
     let snap = {
         let mut sess = runtime
@@ -2423,6 +2405,7 @@ pub async fn ctrl_set_focus(
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
         sess.set_control_focus(focused, relative_mouse)?;
+        sess.local_control.focus_generation = runtime.controller_focus.invalidate(true);
         if relative_mouse && focused {
             // Game relative mouse lock forces raw scancodes without cross-OS modifier rewrite.
             sess.local_control.smart_cross_os_map = false;
@@ -2447,40 +2430,46 @@ pub async fn ctrl_send_input(
     runtime: State<'_, Arc<AppRuntime>>,
     event: serde_json::Value,
 ) -> Result<(), LlError> {
-    let (host_peer_id, control_epoch, smart_cross_os) = {
-        let sess = runtime
-            .session
-            .read()
-            .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        let coord = sess
-            .coord
-            .as_ref()
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        if sess.phase!=RoomPhase::Active || sess.local_control.view_mode!=ControlViewMode::L3bActive ||
-            coord.control.controller_peer_id!=sess.self_peer_id || coord.control.status!=ControlCoordStatus::Active ||
-            coord.control.granted_scope!=SCOPE_KM {
+    let _send = runtime.controller_focus.send_gate.lock().await;
+    let target = runtime.controller_target().ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    let (focus_generation, smart_cross_os) = {
+        let sess = runtime.session.read().map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if sess.local_control.view_mode != ControlViewMode::L3bActive
+            || !runtime.controller_focus.ready()
+            || !runtime.controller_focus.is_current(sess.local_control.focus_generation) {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
-        let host = coord
-            .control
-            .host_peer_id
-            .clone()
-            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        (
-            host,
-            coord.control.control_epoch,
-            sess.local_control.smart_cross_os_map,
-        )
+        (sess.local_control.focus_generation, sess.local_control.smart_cross_os_map)
     };
-
-    let seq = runtime
-        .ctrl_input_seq
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if event.get("roomSessionId").and_then(|v| v.as_str()) != Some(target.session_id.as_str())
+        || event.get("shareEpoch").and_then(|v| v.as_u64()) != Some(u64::from(target.share_epoch))
+        || event.get("controlEpoch").and_then(|v| v.as_u64()) != Some(u64::from(target.control_epoch))
+        || event.get("focusGeneration").and_then(|v| v.as_u64()) != Some(focus_generation) {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    let frontend_seq = event.get("seq").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    if !runtime.controller_focus.accept_frontend_seq(focus_generation,frontend_seq) || !runtime.controller_target_is_current(&target)
+        || !runtime.controller_focus.is_current(focus_generation) || !runtime.controller_focus.ready() {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    let host_peer_id = target.host.clone();
+    let control_epoch = target.control_epoch;
+    let seq = runtime.ctrl_input_seq.fetch_add(1, Ordering::Relaxed);
     let kind = event
         .get("t")
         .or_else(|| event.get("kind"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if kind == "key" {
+        let code = event.get("code").and_then(|v| v.as_str()).filter(|code| !code.is_empty() && code.len() <= 64)
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let mapped = ll_input::map_key_code_cross_os(code, smart_cross_os, target.host_platform);
+        if !ll_input::is_supported_key(mapped,target.host_platform) {
+            return Err(LlError::with_detail(ErrorCode::InvalidState,"此按键在被控系统上尚不支持"));
+        }
+    }
+    let result: Result<(), LlError> = tokio::time::timeout(std::time::Duration::from_millis(600), async {
     match kind {
         "absMove" => {
             let x_norm = event.get("xNorm").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
@@ -2497,6 +2486,7 @@ pub async fn ctrl_send_input(
             runtime.media.send_ctrl_realtime(&host_peer_id, &pkt).await?;
         }
         "relDelta" => {
+            if runtime.real_media.is_some() { return Err(LlError::new(ErrorCode::InvalidState)); }
             let dx = event.get("dx").and_then(|v| v.as_i64()).map(|v|v.clamp(i16::MIN as i64,i16::MAX as i64) as i16).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
             let dy = event.get("dy").and_then(|v| v.as_i64()).map(|v|v.clamp(i16::MIN as i64,i16::MAX as i64) as i16).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
             let pkt = ll_proto::CtrlRealtimePacket {
@@ -2508,23 +2498,18 @@ pub async fn ctrl_send_input(
             runtime.media.send_ctrl_realtime(&host_peer_id, &pkt).await?;
         }
         "key" => {
+            let code = event.get("code").and_then(|v| v.as_str()).filter(|code| !code.is_empty())
+                .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
             let msg = ll_proto::CtrlReliableMsg::Key {
                 control_epoch,
                 seq,
                 down: event.get("down").and_then(|v| v.as_bool()).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?,
-                code: event
-                    .get("code")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
+                code: code.to_owned(),
                 repeat: event
                     .get("repeat")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
-                smart_cross_os_map: event
-                    .get("smartCrossOsMap")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(smart_cross_os),
+                smart_cross_os_map: smart_cross_os,
             };
             runtime.media.send_ctrl_reliable(&host_peer_id, &msg).await?;
         }
@@ -2573,6 +2558,11 @@ pub async fn ctrl_send_input(
         _ => return Err(LlError::new(ErrorCode::InvalidState)),
     }
     Ok(())
+    }).await.unwrap_or_else(|_| Err(LlError::with_detail(ErrorCode::InvalidState, "远程输入发送超时，已停止发送输入")));
+    if result.is_err() {
+        runtime.fail_controller_focus_if_current(&target, focus_generation);
+    }
+    result
 }
 
 #[tauri::command]
@@ -2580,7 +2570,7 @@ pub async fn ctrl_pause(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let (snap, control_epoch) = {
+    let (snap, control_epoch, release_result) = {
         let mut sess = runtime
             .session
             .write()
@@ -2595,19 +2585,21 @@ pub async fn ctrl_pause(
         }
         let prev_epoch = coord.control.control_epoch;
         let (_, releases) = sess.guard.pause(true)?;
-        crate::remote_safety::release_locked(runtime.input.as_ref(), &releases)?;
+        let release_result=crate::remote_safety::release_locked(&mut sess,runtime.input.as_ref(), &releases);
         if !runtime.has_live_signaling() {
             coord.state_epoch = coord.state_epoch.saturating_add(1);
             coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
             coord.control.status = ControlCoordStatus::Paused;
             sess.apply_coord_snapshot(coord);
         }
-        (sess.ui_snapshot(), prev_epoch)
+        (sess.ui_snapshot(), prev_epoch, release_result)
     };
-    if runtime.has_live_signaling() {
-        runtime.send_signaling_checked("ctrl_pause", json!({ "controlEpoch": control_epoch }))?;
-    }
+    let signaling_result = if runtime.has_live_signaling() {
+        runtime.send_signaling_checked("ctrl_pause", json!({ "controlEpoch": control_epoch }))
+    } else { Ok(()) };
     emit_snapshot(&app, &snap);
+    release_result?;
+    signaling_result?;
     Ok(snap)
 }
 
@@ -2650,7 +2642,7 @@ pub async fn ctrl_resume(
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
         let prev_epoch = coord.control.control_epoch;
-        sess.guard.resume(true, AppRuntime::now_ms())?;
+        sess.guard.resume(true, runtime.control_now_ms())?;
         if !runtime.has_live_signaling() {
             coord.state_epoch = coord.state_epoch.saturating_add(1);
             coord.control.control_epoch = coord.control.control_epoch.saturating_add(1);
@@ -2671,7 +2663,7 @@ pub async fn ctrl_revoke_only(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppUiSnapshot, LlError> {
-    let (snap, control_epoch) = {
+    let (snap, control_epoch, release_result) = {
         let mut sess = runtime
             .session
             .write()
@@ -2681,7 +2673,7 @@ pub async fn ctrl_revoke_only(
             .as_ref()
             .map(|c| c.control.control_epoch)
             .unwrap_or(0);
-        crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::UserRevokeOnly)?;
+        let release_result = crate::remote_safety::revoke_locked(&mut sess,runtime.input.as_ref(),RevokeReason::UserRevokeOnly);
         if !runtime.has_live_signaling() {
             if let Some(mut coord) = sess.coord.clone() {
                 coord.state_epoch = coord.state_epoch.saturating_add(1);
@@ -2692,19 +2684,22 @@ pub async fn ctrl_revoke_only(
                 sess.apply_coord_snapshot(coord);
             }
         }
-        (sess.ui_snapshot(), prev_epoch)
+        (sess.ui_snapshot(), prev_epoch, release_result)
     };
-    if runtime.has_live_signaling() {
-        runtime.send_signaling(
+    runtime.controller_focus.invalidate(false);
+    let signaling_result = if runtime.has_live_signaling() {
+        runtime.send_signaling_checked(
             "ctrl_revoke",
             json!({
                 "controlEpoch": control_epoch,
                 "reason": "user_revoke_only",
                 "nextLevel": "L2",
             }),
-        );
-    }
+        )
+    } else { Ok(()) };
     emit_snapshot(&app, &snap);
+    release_result?;
+    signaling_result?;
     Ok(snap)
 }
 
@@ -2773,6 +2768,9 @@ pub async fn ctrl_report_decoder_stall(
     runtime: State<'_, Arc<AppRuntime>>,
     stalled_ms: u64,
 ) -> Result<AppUiSnapshot, LlError> {
+    if stalled_ms >= 2_000 && runtime.real_media.is_some() {
+        runtime.controller_blur();
+    }
     let snap = ctrl_report_decoder_stall_impl(&runtime, stalled_ms)?;
     emit_snapshot(&app, &snap);
     Ok(snap)

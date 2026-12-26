@@ -301,7 +301,7 @@ describe("V2 Remote Control UI, Focus Control & Mini Pill", () => {
 
     // Pressing Escape releases control focus while STAYING in fullscreen
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(focusSpy).toHaveBeenCalledWith({ focused: false, relativeMouse: false });
+    expect(focusSpy).toHaveBeenCalledWith({ focused: false, relativeMouse: false, binding: { roomSessionId: snap.imgBaseUrl, shareEpoch: 1, controlEpoch: 4, focusGeneration: 0 } });
     expect(useAppStore.getState().isFullscreen).toBe(true);
   });
 
@@ -405,6 +405,7 @@ describe("V2 Remote Control UI, Focus Control & Mini Pill", () => {
       focused: true,
       relativeMouse: false,
       smartCrossOsMap: true,
+      binding: { roomSessionId: standbySnap.imgBaseUrl, shareEpoch: 1, controlEpoch: 7, focusGeneration: 0 },
     });
 
     // Transition store to active focus
@@ -446,6 +447,7 @@ describe("V2 Remote Control UI, Focus Control & Mini Pill", () => {
     expect(focusSpy).toHaveBeenLastCalledWith({
       focused: false,
       relativeMouse: false,
+      binding: { roomSessionId: activeSnap.imgBaseUrl, shareEpoch: 1, controlEpoch: 7, focusGeneration: 0 },
     });
 
     // 2s decoder stall notice copy
@@ -457,7 +459,7 @@ describe("V2 Remote Control UI, Focus Control & Mini Pill", () => {
     );
   });
 
-  it("releases a captured mouse button outside the video and forwards IME commit without raw keys", () => {
+  it("releases a captured mouse button outside the video and forwards IME commit without raw keys", async () => {
     const inputSpy = vi.spyOn(ipcClient, "ctrlSendInput").mockResolvedValue(undefined);
     vi.spyOn(ipcClient, "ctrlSetFocus").mockResolvedValue(undefined);
     const snap = makeSnapshot({ localControl: { viewMode: "l3b_active", relativeMouseLocked: false, smartCrossOsMap: true, emergencyStillSharingBanner: false, miniPillVisible: false } });
@@ -475,7 +477,7 @@ describe("V2 Remote Control UI, Focus Control & Mini Pill", () => {
     pointer("pointerdown", 128, 72);
     pointer("pointerup", 300, 180);
     expect(inputSpy).toHaveBeenCalledWith(expect.objectContaining({kind: "mouseBtn", down: true, xNorm: .5, yNorm: .5}));
-    expect(inputSpy).toHaveBeenCalledWith(expect.objectContaining({kind: "mouseBtn", down: false, xNorm: .5, yNorm: .5}));
+    await waitFor(() => expect(inputSpy).toHaveBeenCalledWith(expect.objectContaining({kind: "mouseBtn", down: false, xNorm: .5, yNorm: .5})));
     inputSpy.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "输入文字" }));
     const ime = screen.getByRole("textbox", { name: "远程输入法提交桥接" });
@@ -483,8 +485,77 @@ describe("V2 Remote Control UI, Focus Control & Mini Pill", () => {
     fireEvent.compositionStart(ime);
     fireEvent.keyDown(ime, {key: "Enter", isComposing: true});
     fireEvent.compositionEnd(ime, {data: "中文"});
-    expect(inputSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(inputSpy).toHaveBeenCalledTimes(1));
     expect(inputSpy).toHaveBeenCalledWith(expect.objectContaining({kind: "imeCommit", text: "中文"}));
+  });
+
+  it("blocks queued input immediately on Escape, and never forwards chrome keys or stale rejections", async () => {
+    let rejectInput!: (err: Error) => void;
+    const inputSpy = vi.spyOn(ipcClient, "ctrlSendInput").mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectInput = reject; })).mockResolvedValue(undefined);
+    const focusSpy = vi.spyOn(ipcClient, "ctrlSetFocus").mockResolvedValue(undefined);
+    const snap = makeSnapshot({ localControl: { viewMode: "l3b_active", relativeMouseLocked: false, smartCrossOsMap: true, emergencyStillSharingBanner: false, miniPillVisible: false, focusGeneration: 1 } });
+    snap.coord!.control = { status: "active", controlEpoch: 9, hostPeerId: FRIEND_PEER.peerId, controllerPeerId: SELF_PEER.peerId, grantedScope: CONTROL_SCOPE_KM, gamepadSlots: [], pendingRequest: null };
+    useAppStore.getState().setSnapshot(snap);
+    render(<ControllerFocusOverlay shareEpoch={1} />);
+    const overlay = screen.getByTestId("controller-focus-overlay");
+    fireEvent.keyDown(screen.getByRole("button", { name: "释放聚焦" }), { key: " ", code: "Space" });
+    expect(inputSpy).not.toHaveBeenCalled();
+    fireEvent.keyDown(overlay, { key: "a", code: "KeyA" });
+    fireEvent.keyUp(overlay, { key: "a", code: "KeyA" });
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    expect(inputSpy).toHaveBeenCalledWith(expect.objectContaining({ controlEpoch: 9, shareEpoch: 1, focusGeneration: 1, roomSessionId: snap.imgBaseUrl }));
+    expect(useAppStore.getState().handleEscapeKey().action).toBe("release_control_focus");
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(overlay, { key: "b", code: "KeyB" });
+    await act(async () => { rejectInput(new Error("stale send")); });
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("coalesces adjacent pointer moves without reordering reliable key transitions", async () => {
+    let finish!: () => void;
+    const inputSpy = vi.spyOn(ipcClient, "ctrlSendInput").mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValue(undefined);
+    const snap = makeSnapshot({ localControl: { viewMode: "l3b_active", relativeMouseLocked: false, smartCrossOsMap: true, emergencyStillSharingBanner: false, miniPillVisible: false, focusGeneration: 8 } });
+    snap.coord!.control = { status: "active", controlEpoch: 5, hostPeerId: FRIEND_PEER.peerId, controllerPeerId: SELF_PEER.peerId, grantedScope: CONTROL_SCOPE_KM, gamepadSlots: [], pendingRequest: null };
+    useAppStore.getState().setSnapshot(snap);
+    render(<ControllerFocusOverlay shareEpoch={1} />);
+    const overlay = screen.getByTestId("controller-focus-overlay");
+    vi.spyOn(overlay, "getBoundingClientRect").mockReturnValue({ x: 0, y: 0, left: 0, top: 0, width: 256, height: 144, right: 256, bottom: 144, toJSON: () => ({}) });
+    fireEvent.keyDown(overlay, { key: "a", code: "KeyA" });
+    for (const x of [32, 64, 128]) fireEvent(overlay, new MouseEvent("pointermove", { bubbles: true, clientX: x, clientY: 72 }));
+    fireEvent.keyUp(overlay, { key: "a", code: "KeyA" });
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    await waitFor(() => expect(inputSpy).toHaveBeenCalledTimes(3));
+    expect(inputSpy.mock.calls.map(([e]) => e.kind)).toEqual(["key", "absMove", "key"]);
+    expect(inputSpy.mock.calls[1][0]).toEqual(expect.objectContaining({ xNorm: .5, yNorm: .5 }));
+    expect(inputSpy.mock.calls[2][0]).toEqual(expect.objectContaining({ down: false }));
+  });
+
+  it("does not submit additional requests after IPC completion until the room confirms", async () => {
+    const request = vi.spyOn(ipcClient, "ctrlRequest").mockResolvedValue(undefined);
+    useAppStore.getState().setSnapshot(makeSnapshot());
+    await act(async () => { await useAppStore.getState().submitControlRequest(FRIEND_PEER.peerId); });
+    expect(useAppStore.getState().controlSubmission).not.toBeNull();
+    await useAppStore.getState().submitControlRequest(FRIEND_PEER.peerId);
+    expect(request).toHaveBeenCalledTimes(1);
+    useAppStore.getState().setSnapshot(structuredClone(INITIAL_UI_SNAPSHOT));
+    expect(useAppStore.getState().controlSubmission).toBeNull();
+  });
+
+  it("keeps end control and stop sharing available during a pending host resume", () => {
+    vi.spyOn(ipcClient, "ctrlResume").mockImplementation(() => new Promise(() => {}));
+    const revokeSpy = vi.spyOn(ipcClient, "ctrlRevokeOnly").mockResolvedValue(undefined);
+    const snap = makeSnapshot({ localControl: { viewMode: "host_paused", relativeMouseLocked: false, smartCrossOsMap: false, emergencyStillSharingBanner: false, miniPillVisible: true } });
+    snap.coord!.control = { status: "paused", controlEpoch: 9, hostPeerId: SELF_PEER.peerId, controllerPeerId: FRIEND_PEER.peerId, grantedScope: CONTROL_SCOPE_KM, gamepadSlots: [], pendingRequest: null };
+    useAppStore.getState().setSnapshot(snap);
+    render(<HostControlBanner />);
+    fireEvent.click(screen.getByRole("button", { name: "恢复操作" }));
+    const end = screen.getByRole("button", { name: "结束控制（继续共享）" });
+    expect(end).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "停止共享" })).not.toBeDisabled();
+    fireEvent.click(end);
+    expect(revokeSpy).toHaveBeenCalledOnce();
   });
 
   it("HostControlBanner, HostGrantModal, and PeerCard remote-control request/cancel work end-to-end", async () => {

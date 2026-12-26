@@ -286,6 +286,25 @@ pub enum CtrlReliableMsg {
         #[serde(rename = "relativeMouse")]
         relative_mouse: bool,
     },
+    /// Explicit focused-input lease. Old clients cannot acknowledge this request,
+    /// so the new controller remains safely in standby instead of sending input.
+    FocusRequest {
+        #[serde(rename = "controlEpoch")]
+        control_epoch: ControlEpoch,
+        #[serde(rename = "focusGeneration")]
+        focus_generation: u64,
+        seq: u32,
+        focused: bool,
+        #[serde(rename = "relativeMouse")]
+        relative_mouse: bool,
+    },
+    FocusAck {
+        #[serde(rename = "controlEpoch")]
+        control_epoch: ControlEpoch,
+        #[serde(rename = "focusGeneration")]
+        focus_generation: u64,
+        focused: bool,
+    },
     ViewerQualityPref {
         #[serde(rename = "shareEpoch")]
         share_epoch: ShareEpoch,

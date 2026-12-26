@@ -14,10 +14,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatPanel } from "../components/ChatPanel";
 import { LiveMediaMetrics, formatRate } from "../components/LiveMediaMetrics";
 import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
+import { HostControlBanner } from "../features/remote/HostControlBanner";
 import { EmergencyStillSharingBanner } from "../features/remote/EmergencyStillSharingBanner";
 import { ipcClient, isTauriRuntime } from "../ipc/client";
 import {
-  CONTROL_SCOPE_KM,
   extractErrorMessage,
 } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
@@ -49,6 +49,19 @@ export function FullscreenStage() {
   const isSelfController =
     (control?.status === "active" || control?.status === "paused") &&
     control.controllerPeerId === snapshot.selfPeerId;
+
+  const pendingRequest = control?.pendingRequest;
+  const isRequesting = Boolean(pendingRequest && pendingRequest.requesterPeerId === snapshot.selfPeerId && pendingRequest.targetPeerId === share?.sharerPeerId);
+  const controlActive = control?.status === "active" || control?.status === "paused";
+  const requestBusy = useAppStore((s) => s.controlSubmission !== null);
+  const [nowMs, setNowMs] = useState(Date.now);
+  useEffect(() => {
+    if (!isRequesting) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [isRequesting]);
+  const remainingSec = pendingRequest && isRequesting ? Math.max(0, Math.ceil((pendingRequest.expiresAtMs - nowMs) / 1000)) : 0;
 
   const [hudVisible, setHudVisible] = useState(!isControlFocused);
   const hudHoveredRef = useRef(false);
@@ -107,6 +120,7 @@ export function FullscreenStage() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.repeat) { e.preventDefault(); return; }
       const res = useAppStore.getState().handleEscapeKey();
       if (res.handled) {
         e.preventDefault();
@@ -156,17 +170,14 @@ export function FullscreenStage() {
     }
   };
 
-  const handleRequestControl = async () => {
-    if (!share?.sharerPeerId || !hostKmEligible) return;
-    try {
-      await ipcClient.ctrlRequest({
-        targetPeerId: share.sharerPeerId,
-        requestedScope: CONTROL_SCOPE_KM,
-      });
-      showToast("已发送远程控制申请，等待对方确认", "info");
-    } catch (err) {
-      showToast(extractErrorMessage(err), "warn");
-    }
+  const handleRequestControl = () => {
+    if (!share?.sharerPeerId || !hostKmEligible || controlActive || pendingRequest) return;
+    void useAppStore.getState().submitControlRequest(share.sharerPeerId);
+  };
+
+  const handleCancelRequest = () => {
+    if (!pendingRequest || !isRequesting) return;
+    void useAppStore.getState().cancelControlRequest(pendingRequest.requestId);
   };
 
   return (
@@ -183,6 +194,9 @@ export function FullscreenStage() {
     >
       {/* Persistent red emergency banner at top when active */}
       <EmergencyStillSharingBanner fullscreen />
+      <div style={{position: "absolute", top: 8, left: 8, right: 8, zIndex: "var(--ll-z-hud)"}} data-remote-chrome="true">
+        <HostControlBanner />
+      </div>
 
       {/* Top 6px hotzone always wakes HUD even during active control focus */}
       <div
@@ -327,11 +341,11 @@ export function FullscreenStage() {
           <button
             type="button"
             className="ll-btn sm control-soft"
-            disabled={!hostKmEligible} title="需对方共享整屏并具备键鼠权限"
-            onClick={() => void handleRequestControl()}
+            disabled={requestBusy || (isRequesting ? snapshot.phase !== "active" : !hostKmEligible || controlActive || Boolean(pendingRequest) || snapshot.phase !== "active")} title="需对方共享整屏并具备键鼠权限"
+            onClick={() => void (isRequesting ? handleCancelRequest() : handleRequestControl())}
           >
             <MousePointer2 size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>请求远程控制</span>
+            <span>{requestBusy ? "等待房间确认…" : isRequesting ? `取消请求 (${remainingSec}s)` : "请求远程控制"}</span>
           </button>
         )}
 

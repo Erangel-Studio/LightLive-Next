@@ -133,6 +133,11 @@ impl PressedStateTracker {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
     }
+
+    /// Only a held pointer button makes movement unsafe native dragging.
+    pub fn has_held_mouse_buttons(&self) -> bool {
+        !self.buttons.is_empty()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -180,6 +185,11 @@ pub struct RemoteGuard {
     pub blocked_peers: HashSet<PeerId>,
     seq: SeqTracker,
     controller_blurred: bool,
+    native_focus_generation: Option<u64>,
+    // Reliable input is ordered and has one sequence space with realtime
+    // packets. Focus transitions fence the older unreliable lane as well.
+    focus_seq_floor: Option<u32>,
+    reliable_seq: Option<u32>,
 }
 
 impl RemoteGuard {
@@ -250,7 +260,7 @@ impl RemoteGuard {
         self.activated_at_ms = now_ms;
         self.first_heartbeat_seen = false;
         self.last_heartbeat_ms = now_ms;
-        self.seq.reset();
+        self.reset_input_fences();
 
         Ok((self.control_epoch, releases))
     }
@@ -265,7 +275,7 @@ impl RemoteGuard {
         }
         self.control_epoch = self.control_epoch.wrapping_add(1).max(1);
         self.status = GuardStatus::Paused;
-        self.seq.reset();
+        self.reset_input_fences();
         Ok((self.control_epoch, self.drain_remote_inputs()))
     }
 
@@ -290,8 +300,40 @@ impl RemoteGuard {
         self.activated_at_ms = now_ms;
         self.first_heartbeat_seen = false;
         self.last_heartbeat_ms = now_ms;
-        self.seq.reset();
+        self.reset_input_fences();
         Ok(self.control_epoch)
+    }
+
+    fn reset_input_fences(&mut self) {
+        self.seq.reset();
+        self.native_focus_generation = None;
+        self.focus_seq_floor = None;
+        self.reliable_seq = None;
+    }
+
+    /// Apply a new authenticated focus generation, which always flushes any
+    /// prior input state before the caller acknowledges the new lease. Reject
+    /// replayed/wrapped generations/sequences; the next epoch resets fences.
+    pub fn apply_native_focus_request(&mut self, peer: &PeerId, epoch: ControlEpoch,
+        generation: u64, seq: u32, focused: bool) -> Option<Vec<ReleaseAction>> {
+        if self.status != GuardStatus::Active || !self.host_hotkey_registered
+            || self.controller_peer_id.as_ref() != Some(peer) || epoch != self.control_epoch
+            || generation == 0 || self.native_focus_generation.is_some_and(|prev| generation <= prev)
+            || self.reliable_seq.is_some_and(|prev| seq <= prev) {
+            return None;
+        }
+        self.native_focus_generation = Some(generation);
+        self.focus_seq_floor = Some(seq);
+        self.reliable_seq = Some(seq);
+        self.controller_blurred = !focused;
+        Some(self.drain_remote_inputs())
+    }
+
+    /// Realtime control created before the latest focus or reliable input
+    /// barrier must not execute even when delivered by a different lane.
+    pub fn native_realtime_sequence_is_current(&self, seq: u32) -> bool {
+        self.focus_seq_floor.is_none_or(|floor| seq > floor)
+            && self.reliable_seq.is_none_or(|floor| seq > floor)
     }
 
     fn drain_remote_inputs(&mut self) -> Vec<ReleaseAction> {
@@ -305,13 +347,17 @@ impl RemoteGuard {
     /// Atomically revokes control, bumps epoch, and releases only remote-held inputs.
     pub fn revoke(&mut self, _reason: RevokeReason) -> (ControlEpoch, Vec<ReleaseAction>) {
         let releases = self.drain_remote_inputs();
-        self.control_epoch = self.control_epoch.wrapping_add(1).max(1);
+        // Duplicate teardown/error callbacks must not advance the epoch again.
+        // Otherwise a locally repeated stop can outrun the next server grant.
+        if self.status != GuardStatus::Idle {
+            self.control_epoch = self.control_epoch.wrapping_add(1).max(1);
+        }
         self.status = GuardStatus::Idle;
         self.controller_peer_id = None;
         self.granted_scope = SCOPE_NONE;
         self.locked_display = None;
         self.first_heartbeat_seen = false;
-        self.seq.reset();
+        self.reset_input_fences();
         (self.control_epoch, releases)
     }
 
@@ -356,6 +402,11 @@ impl RemoteGuard {
         if self.status != GuardStatus::Active {
             return None;
         }
+        // An event arriving after the lease deadline must not renew it, even
+        // when the periodic watchdog has not yet been scheduled.
+        if let Some((_, releases)) = self.tick_watchdog(now_ms) {
+            return Some(GuardAction::Release(releases));
+        }
         if !self.host_hotkey_registered || self.controller_peer_id.as_ref() != Some(from_peer) {
             return None;
         }
@@ -366,6 +417,16 @@ impl RemoteGuard {
             return (!focused).then(|| GuardAction::Release(self.drain_remote_inputs()));
         }
         if self.controller_blurred { return None; }
+        if self.native_focus_generation.is_some() {
+            let (epoch, seq) = match msg {
+                CtrlReliableMsg::Key { control_epoch, seq, .. }
+                | CtrlReliableMsg::MouseBtn { control_epoch, seq, .. }
+                | CtrlReliableMsg::Wheel { control_epoch, seq, .. }
+                | CtrlReliableMsg::ImeCommit { control_epoch, seq, .. } => (*control_epoch, *seq),
+                _ => return None,
+            };
+            if epoch != self.control_epoch || !SeqTracker::accept(&mut self.reliable_seq, seq) { return None; }
+        }
 
         match msg {
             CtrlReliableMsg::Key {
@@ -474,7 +535,7 @@ impl RemoteGuard {
                 self.refresh_heartbeat(now_ms);
                 Some(GuardAction::ImeCommit(text.clone()))
             }
-            CtrlReliableMsg::FocusState { .. } | CtrlReliableMsg::ViewerQualityPref { .. } => None,
+            CtrlReliableMsg::FocusState { .. } | CtrlReliableMsg::FocusRequest { .. } | CtrlReliableMsg::FocusAck { .. } | CtrlReliableMsg::ViewerQualityPref { .. } => None,
         }
     }
 
@@ -489,6 +550,11 @@ impl RemoteGuard {
         if self.status != GuardStatus::Active {
             return None;
         }
+        // An event arriving after the lease deadline must not renew it, even
+        // when the periodic watchdog has not yet been scheduled.
+        if let Some((_, releases)) = self.tick_watchdog(now_ms) {
+            return Some(GuardAction::Release(releases));
+        }
         if !self.host_hotkey_registered || self.controller_peer_id.as_ref() != Some(from_peer) {
             return None;
         }
@@ -498,6 +564,19 @@ impl RemoteGuard {
 
         if self.controller_blurred && !matches!(pkt.payload, CtrlRealtimePayload::Ping { .. }) {
             return None;
+        }
+        if self.native_focus_generation.is_some() {
+            match pkt.payload {
+                CtrlRealtimePayload::Ping { .. } => {
+                    // A stale standby heartbeat cannot extend a focused-input lease.
+                    let focused = pkt.flags & 0x02 != 0;
+                    if focused == self.controller_blurred || self.focus_seq_floor.is_some_and(|floor| pkt.seq <= floor) {
+                        return None;
+                    }
+                }
+                _ if !self.native_realtime_sequence_is_current(pkt.seq) => return None,
+                _ => {}
+            }
         }
         match pkt.payload {
             CtrlRealtimePayload::AbsMove { x_u16, y_u16 } => {
@@ -580,6 +659,26 @@ mod tests {
             width: 1728,
             height: 1117,
             coord_space: DisplayCoordSpace::MacGlobalPt,
+        }
+    }
+
+    #[test]
+    fn overdue_messages_revoke_before_renewing_heartbeat() {
+        let peer="peerB".to_owned();
+        for reliable in [true,false] {
+            let mut g=RemoteGuard::new();
+            g.set_hotkey_registered(true);
+            let (ep,_)=g.activate(peer.clone(),SCOPE_KM,SCOPE_KM,Some(display_mac()),100).unwrap();
+            let key=CtrlReliableMsg::Key{control_epoch:ep,seq:1,code:"KeyA".into(),down:true,repeat:false,smart_cross_os_map:false};
+            assert!(matches!(g.handle_reliable(&peer,&key,101),Some(GuardAction::Key{down:true,..})));
+            let now=101+CTRL_WATCHDOG_MS;
+            let action=if reliable {g.handle_reliable(&peer,&key,now)} else {
+                g.handle_realtime(&peer,&CtrlRealtimePacket{flags:0,control_epoch:ep,seq:2,payload:CtrlRealtimePayload::Ping{sent_ts_ms:0}},now)
+            };
+            assert_eq!(action,Some(GuardAction::Release(vec![ReleaseAction::KeyUp("KeyA".into())])));
+            assert_eq!(g.status,GuardStatus::Idle);
+            let revoked_epoch=g.control_epoch;
+            assert_eq!(g.revoke(RevokeReason::EmergencyHotkey).0,revoked_epoch);
         }
     }
 

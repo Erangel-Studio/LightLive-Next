@@ -512,6 +512,7 @@ pub struct AppRuntime {
     pub updater: Arc<dyn UpdaterPort>,
     pub update_op: AsyncMutex<()>,
     pub ctrl_input_seq: AtomicU32,
+    pub(crate) controller_focus: crate::controller_focus::ControllerFocus,
     pub r2_updater: Option<Arc<R2Updater>>,
     pub wake_lock: Arc<WakeLockGuard>,
     pub timeline: RwLock<Vec<DiagTimelineEntry>>,
@@ -732,6 +733,7 @@ impl AppRuntime {
             updater,
             update_op: AsyncMutex::new(()),
             ctrl_input_seq: AtomicU32::new(1),
+            controller_focus: crate::controller_focus::ControllerFocus::default(),
             r2_updater,
             wake_lock: Arc::new(WakeLockGuard::new(enable_os_hooks)),
             timeline: RwLock::new(Vec::new()),
@@ -763,6 +765,11 @@ impl AppRuntime {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    /// Remote-control watchdog time must not depend on wall-clock adjustments.
+    pub(crate) fn control_now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
 
     pub fn rotate_nonce(&self) -> String {
@@ -913,6 +920,7 @@ impl AppRuntime {
     }
 
     pub fn begin_room_operation(&self) -> u64 {
+        self.controller_focus.invalidate(false);
         self.stop_mic_test();
         let _sync = self.room_sync_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
@@ -927,6 +935,7 @@ impl AppRuntime {
     }
 
     pub fn invalidate_room_operation(&self) {
+        self.controller_focus.invalidate(false);
         self.stop_mic_test();
         let _sync = self.room_sync_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
@@ -997,7 +1006,7 @@ impl AppRuntime {
     }
 
     pub fn can_host_control(&self) -> bool {
-        let registered = self.session.read().map(|s| s.guard.host_hotkey_registered).unwrap_or(false);
+        let registered = self.session.read().map(|s| s.guard.host_hotkey_registered && s.pending_remote_releases.is_empty()).unwrap_or(false);
         let monitor = self.power_monitor.lock().map(|m| m.is_some()).unwrap_or(false);
         let screen = self.real_capture.as_ref().is_some_and(|c| c.has_screen_capture_permission());
         #[cfg(target_os = "macos")]
@@ -1121,7 +1130,7 @@ impl AppRuntime {
         if let Ok(mut session) = self.session.write() {
             let local_host = snapshot.control.host_peer_id.is_some() && snapshot.control.host_peer_id == session.self_peer_id;
             if let Some((generation,consent)) = pending {
-                let result = if eligible && self.grant_generation.load(Ordering::Acquire)==generation { crate::remote_safety::activate_confirmed_grant(&mut session,self.input.as_ref(),consent,&snapshot, Self::now_ms()) }
+                let result = if eligible && self.grant_generation.load(Ordering::Acquire)==generation { crate::remote_safety::activate_confirmed_grant(&mut session,self.input.as_ref(),consent,&snapshot, self.control_now_ms()) }
                     else { Err(LlError::new(ErrorCode::CtrlHotkeyConflict)) };
                 if let Err(err) = result { error = Some(err); revoke=local_host; hide=true; }
                 else { self.active_grant_generation.store(generation,Ordering::Release); }
@@ -1130,16 +1139,34 @@ impl AppRuntime {
                     Ok(changed) => hide=changed,
                     Err(err) => { error=Some(err); hide=true; revoke=local_host; }
                 }
+                let pause_ack_pending = session.guard.status == ll_room::GuardStatus::Paused
+                    && snapshot.control.control_epoch.checked_add(1) == Some(session.guard.control_epoch)
+                    && snapshot.control.controller_peer_id == session.guard.controller_peer_id
+                    && !hide;
                 if local_host && snapshot.control.status == ControlCoordStatus::Active
-                    && session.guard.status != ll_room::GuardStatus::Active {
+                    && session.guard.status != ll_room::GuardStatus::Active && !pause_ack_pending {
                     revoke=true; hide=true;
                 }
             }
-            let stale_controller=session.local_control.view_mode==ll_proto::ControlViewMode::L3bActive &&
-                session.coord.as_ref().is_none_or(|old|old.control.control_epoch!=snapshot.control.control_epoch || snapshot.control.status!=ControlCoordStatus::Active
-                    ||snapshot.control.controller_peer_id!=session.self_peer_id);
-            if stale_controller { let _=session.set_control_focus(false,false); reset_controller_cursor=true; }
+            let binding_changed = session.coord.as_ref().is_none_or(|old|
+                old.control.control_epoch != snapshot.control.control_epoch || old.control.status != snapshot.control.status
+                || old.control.controller_peer_id != snapshot.control.controller_peer_id || old.control.host_peer_id != snapshot.control.host_peer_id
+                || old.share.share_epoch != snapshot.share.share_epoch || old.share.sharer_peer_id != snapshot.share.sharer_peer_id);
+            if binding_changed {
+                let next_controller = snapshot.control.status == ControlCoordStatus::Active
+                    && snapshot.control.controller_peer_id.is_some() && snapshot.control.controller_peer_id == session.self_peer_id
+                    && snapshot.share.status == ShareCoordStatus::Active && snapshot.control.host_peer_id == snapshot.share.sharer_peer_id;
+                let new_grant = session.coord.as_ref().is_none_or(|old| old.control.control_epoch != snapshot.control.control_epoch
+                    || old.control.status != ControlCoordStatus::Active || old.control.controller_peer_id != snapshot.control.controller_peer_id);
+                let token = self.controller_focus.invalidate(next_controller && new_grant);
+                let _ = session.set_control_focus(false,false);
+                session.local_control.focus_generation = token;
+                reset_controller_cursor=true;
+            }
             session.apply_coord_snapshot(snapshot);
+            if session.guard.status == ll_room::GuardStatus::Paused {
+                session.local_control.view_mode = ll_proto::ControlViewMode::HostPaused;
+            }
             if revoke { session.local_control.view_mode=ll_proto::ControlViewMode::None; }
         }
         drop(pending_slot);
@@ -1153,23 +1180,18 @@ impl AppRuntime {
     }
 
     pub fn controller_blur(self:&Arc<Self>) {
-        let target=self.session.write().ok().and_then(|mut s| {
-            let c=s.coord.as_ref()?;
-            if c.control.controller_peer_id!=s.self_peer_id || s.local_control.view_mode!=ll_proto::ControlViewMode::L3bActive {return None;}
-            let target=(c.control.host_peer_id.clone()?,c.control.control_epoch);
-            let _=s.set_control_focus(false,false);
-            Some(target)
-        });
-        if let Some((host,epoch))=target {
-            if let Ok(handle)=self.app_handle.read() {if let Some(app)=handle.as_ref() {
-                use tauri::Manager;
-                if let Some(window)=app.get_webview_window("main") {let _=window.set_cursor_grab(false);let _=window.set_cursor_visible(true);}
-            }}
-            self.emit_current_snapshot();
+        if !self.controller_focused() && !self.controller_focus.pending_focus() && self.controller_focus.ready() {return;}
+        let target=self.controller_target();
+        if target.is_none() {return;}
+        let token=self.begin_controller_transition();
+        self.emit_current_snapshot();
+        if let Some(target)=target {
             let rt=Arc::clone(self);
             tauri::async_runtime::spawn(async move {
-                if rt.media.send_ctrl_reliable(&host,&CtrlReliableMsg::FocusState{control_epoch:epoch,focused:false,relative_mouse:false}).await.is_err() {
-                    let _=rt.send_signaling_checked("ctrl_revoke",json!({"controlEpoch":epoch,"reason":"focus_lost","nextLevel":"L2"}));
+                if let Err(err)=rt.controller_focus_request(target,token,false,None).await {
+                    // A newer transition can supersede this blur; don't emit a
+                    // stale error or change the newer lease.
+                    if rt.controller_focus.is_current(token) {rt.emit_custom_event("ll://signaling_error",err);}
                 }
             });
         }
@@ -1235,30 +1257,44 @@ impl AppRuntime {
         let weak = Arc::downgrade(self);
         tauri::async_runtime::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(50));
-            let mut last_ping = 0u64;
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_error_ms: Option<u64> = None;
             loop {
                 tick.tick().await;
                 let Some(rt) = weak.upgrade() else { break; };
-                let now = Self::now_ms();
-                let snapshot = rt.ui_snapshot();
-                let epoch = snapshot.coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
-                if now.saturating_sub(last_ping) >= 300 {
-                    last_ping = now;
-                    if let Some(c) = snapshot.coord.as_ref().filter(|c| snapshot.phase == RoomPhase::Active
-                        && c.control.status == ll_proto::ControlCoordStatus::Active
-                        && c.control.controller_peer_id.is_some() && c.control.controller_peer_id == snapshot.self_peer_id) {
-                        if let Some(host) = &c.control.host_peer_id {
-                            let packet = CtrlRealtimePacket {flags:0,control_epoch:epoch,
-                                seq:rt.ctrl_input_seq.fetch_add(1,Ordering::Relaxed),
-                                payload:ll_proto::CtrlRealtimePayload::Ping{sent_ts_ms:now as u32}};
-                            let _ = rt.media.send_ctrl_realtime(host,&packet).await;
+                let epoch = rt.ui_snapshot().coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
+                match crate::remote_safety::watchdog_tick(&rt.session, rt.input.as_ref(), rt.control_now_ms()) {
+                    Ok(true) => rt.notify_remote_revoked(epoch, "heartbeat_timeout"),
+                    Ok(false) => {},
+                    Err(err) => {
+                        let now = rt.control_now_ms();
+                        if last_error_ms.is_none_or(|last| now.saturating_sub(last) >= 1000) {
+                            last_error_ms = Some(now);
+                            rt.emit_custom_event("ll://signaling_error", err);
+                            rt.emergency_remote_stop();
                         }
                     }
                 }
-                match crate::remote_safety::watchdog_tick(&rt.session, rt.input.as_ref(), Self::now_ms()) {
-                    Ok(true) => rt.notify_remote_revoked(epoch, "heartbeat_timeout"),
-                    Ok(false) => {},
-                    Err(err) => { rt.emit_custom_event("ll://signaling_error", err); rt.emergency_remote_stop(); }
+            }
+        });
+        let weak = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(300));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(rt) = weak.upgrade() else { break; };
+                if !rt.controller_focus.ready() {continue;}
+                let Some(target)=rt.controller_target() else {continue;};
+                let focused=rt.controller_focused();
+                let packet=CtrlRealtimePacket {flags:if focused {0x02}else{0},control_epoch:target.control_epoch,
+                    seq:rt.ctrl_input_seq.fetch_add(1,Ordering::Relaxed),
+                    payload:ll_proto::CtrlRealtimePayload::Ping{sent_ts_ms:rt.control_now_ms() as u32}};
+                // No network wait on the host watchdog. If a blur is pending,
+                // ready is false, and standby pings cannot renew a focused lease.
+                if rt.controller_focus.ready() && rt.controller_target_is_current(&target) {
+                    let sent=tokio::time::timeout(Duration::from_millis(200),rt.media.send_ctrl_realtime(&target.host,&packet)).await.is_ok_and(|r|r.is_ok());
+                    if !sent && focused && rt.controller_focused() && rt.controller_target_is_current(&target) {rt.controller_blur();}
                 }
             }
         });
@@ -1592,12 +1628,26 @@ impl AppRuntime {
                     if stamp.is_current() && *pong_rt.room_generation.borrow()==stamp.host_generation(){let _=pong_rt.media.send_ctrl_realtime(&peer,&packet).await;}
                 }
             });
+            let (ack_tx,mut ack_rx)=mpsc::channel::<(ll_media::inbound::InboundStamp,PeerId,CtrlReliableMsg)>(16);
+            let ack_rt=Arc::clone(&rt);
+            tauri::async_runtime::spawn(async move {
+                while let Some((stamp,peer,msg))=ack_rx.recv().await {
+                    if !stamp.is_current() || *ack_rt.room_generation.borrow()!=stamp.host_generation(){continue;}
+                    let CtrlReliableMsg::FocusAck{control_epoch,..}=&msg else {continue;};
+                    let sent=tokio::time::timeout(Duration::from_millis(600),ack_rt.media.send_ctrl_reliable(&peer,&msg)).await.is_ok_and(|r|r.is_ok());
+                    if !sent && stamp.is_current() && *ack_rt.room_generation.borrow()==stamp.host_generation()
+                        && ack_rt.session.read().is_ok_and(|s|s.guard.control_epoch==*control_epoch && s.guard.controller_peer_id.as_ref()==Some(&peer)) {
+                        ack_rt.emergency_remote_stop();
+                    }
+                }
+            });
             while let Some(envelope)=control.recv().await {
                 let (stamp,event,_permit,_receipt)=envelope.into_parts();
                 let generation=stamp.host_generation();
                 // No async operation under the generation fence. Native input, including
                 // release, must apply while the exact room generation is held.
                 let mut pong=None;
+                let mut ack=None;
                 let mut reset=false;
                 let _=rt.with_current_room_sync(generation,|| {
                     // Faults originate from an authenticated native peer instance, possibly
@@ -1618,15 +1668,23 @@ impl AppRuntime {
                         InboundMediaEvent::CtrlReliable{peer_id,msg}=>{
                             // Viewer quality is applied once at the authenticated native channel.
                             if matches!(msg,CtrlReliableMsg::ViewerQualityPref{..}){return;}
+                            if let CtrlReliableMsg::FocusAck{control_epoch,focus_generation,focused}=&msg {
+                                rt.receive_focus_ack(&peer_id,*control_epoch,*focus_generation,*focused);
+                                return;
+                            }
                             if rt.real_media.is_some() && !rt.can_accept_native_input(){if rt.session.read().is_ok_and(|s|s.guard.status==ll_room::GuardStatus::Active){rt.emergency_remote_stop();}return;}
-                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,Self::now_ms())}
-                                else{crate::remote_safety::handle_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,Self::now_ms())};
-                            if let Err(err)=result{rt.emit_custom_event("ll://signaling_error",err);rt.emergency_remote_stop();}
+                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,rt.control_now_ms())}
+                                else{crate::remote_safety::handle_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,rt.control_now_ms()).map(|_|None)};
+                            match result {
+                                Ok(Some(response))=>{ack=Some((peer_id,response));}
+                                Ok(None)=>{},
+                                Err(err)=>{rt.emit_custom_event("ll://signaling_error",err);rt.emergency_remote_stop();}
+                            }
                         }
                         InboundMediaEvent::CtrlRealtime{peer_id,packet}=>{
                             if rt.real_media.is_some() && !rt.can_accept_native_input(){if rt.session.read().is_ok_and(|s|s.guard.status==ll_room::GuardStatus::Active){rt.emergency_remote_stop();}return;}
-                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,Self::now_ms())}
-                                else{crate::remote_safety::handle_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,Self::now_ms())};
+                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,rt.control_now_ms())}
+                                else{crate::remote_safety::handle_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,rt.control_now_ms())};
                             match result {
                                 Ok(Some(GuardAction::Pong{control_epoch,seq,sent_ts_ms}))=>{pong=Some((peer_id,CtrlRealtimePacket{flags:0,control_epoch,seq,payload:ll_proto::CtrlRealtimePayload::Pong{sent_ts_ms}}));}
                                 Ok(_)=>{},
@@ -1641,6 +1699,9 @@ impl AppRuntime {
                     }
                 });
                 if reset {rt.request_overload_reset(&stamp);}
+                if let Some((peer,msg))=ack {
+                    if ack_tx.try_send((stamp.clone(),peer,msg)).is_err() {rt.emergency_remote_stop();}
+                }
                 if let Some((peer,packet))=pong {
                     // A pong must never hold the release worker across an await.
                     // Probe replies are explicitly unreliable; dropping a pong on
@@ -2004,7 +2065,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
         {
             if let Ok(mut sess) = self.session.write() {
                 let releases = sess.leave_room();
-                let _ = crate::remote_safety::release_locked(self.input.as_ref(),&releases);
+                let _ = crate::remote_safety::release_locked(&mut sess,self.input.as_ref(),&releases);
             }
         }
         if let Ok(mut key) = self.raw_room_key.write() {

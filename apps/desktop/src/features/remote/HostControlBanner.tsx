@@ -48,6 +48,10 @@ export function HostControlBanner() {
     }
   };
 
+  const runEmergency = async (fn: () => Promise<unknown>) => {
+    try { await fn(); } catch (err) { showToast(extractErrorMessage(err), "warn"); }
+  };
+
   return (
     <div
       className={`ll-banner ${isPaused ? "host-paused" : "control"}`}
@@ -106,8 +110,7 @@ export function HostControlBanner() {
         <button
           type="button"
           className="ll-btn sm control"
-          disabled={busy}
-          onClick={() => void runAction(() => ipcClient.ctrlRevokeOnly())}
+          onClick={() => void runEmergency(() => ipcClient.ctrlRevokeOnly())}
         >
           <span>结束控制（继续共享）</span>
         </button>
@@ -115,8 +118,7 @@ export function HostControlBanner() {
         <button
           type="button"
           className="ll-btn sm stop"
-          disabled={busy}
-          onClick={() => void runAction(() => ipcClient.ctrlStopAll())}
+          onClick={() => void runEmergency(() => ipcClient.ctrlStopAll())}
         >
           <MonitorOff size={14} strokeWidth={1.75} aria-hidden="true" />
           <span>停止共享</span>

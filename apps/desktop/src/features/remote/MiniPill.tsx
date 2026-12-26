@@ -40,6 +40,10 @@ export function MiniPill() {
     }
   };
 
+  const runEmergency = async (fn: () => Promise<unknown>) => {
+    try { await fn(); } catch (err) { showToast(extractErrorMessage(err), "warn"); }
+  };
+
   return (
     <div
       className="ll-mini-pill-shell"
@@ -113,10 +117,9 @@ export function MiniPill() {
           <button
             type="button"
             className="ll-btn sm control ll-mini-pill-btn"
-            disabled={busy}
             aria-label="结束远程控制"
             title="结束控制并继续共享屏幕"
-            onClick={() => void runAction(() => ipcClient.ctrlRevokeOnly())}
+            onClick={() => void runEmergency(() => ipcClient.ctrlRevokeOnly())}
           >
             <span>结束控制</span>
           </button>

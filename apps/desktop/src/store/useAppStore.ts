@@ -1,7 +1,9 @@
 import { create } from "zustand";
-import { ipcClient, isTauriRuntime } from "../ipc/client";
+import { controllerFocusStamp, ipcClient, isTauriRuntime } from "../ipc/client";
 import {
   DEFAULT_LOCAL_SETTINGS,
+  CONTROL_SCOPE_KM,
+  extractErrorMessage,
   INITIAL_UI_SNAPSHOT,
   type AppUiSnapshot,
   type AudioLevelsPayload,
@@ -14,6 +16,13 @@ import {
   type QualityPresetId,
   type ThemeMode,
 } from "../ipc/types";
+
+// The mounted controller releases DOM input synchronously before invoking the backend.
+let controllerFocusRelease: (() => boolean) | null = null;
+export function registerControllerFocusRelease(release: () => boolean): () => void {
+  controllerFocusRelease = release;
+  return () => { if (controllerFocusRelease === release) controllerFocusRelease = null; };
+}
 
 export type ActiveModalKind =
   | null
@@ -47,6 +56,13 @@ export interface EscapeResult {
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let toastSeq = 0;
 let fullscreenGeneration = 0;
+let controlSubmissionSeq = 0;
+let controlSubmissionTimer: ReturnType<typeof setTimeout> | null = null;
+type ControlSubmission = { token: number; kind: "request" | "cancel"; requestId: string | null };
+function clearControlSubmissionTimer() {
+  if (controlSubmissionTimer !== null) clearTimeout(controlSubmissionTimer);
+  controlSubmissionTimer = null;
+}
 let revealKeyTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearRevealTimer() {
@@ -113,6 +129,9 @@ export interface AppStoreState {
   // Single non-stacking 3s Toast
   toast: ToastItem | null;
 
+  controlSubmission: ControlSubmission | null;
+  submitControlRequest: (targetPeerId: string) => Promise<void>;
+  cancelControlRequest: (requestId: string) => Promise<void>;
   // Actions
   applyBootstrap: (payload: {
     version: string;
@@ -218,6 +237,49 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   revealedKeyExpiresAtMs: null,
 
   toast: null,
+  controlSubmission: null,
+  submitControlRequest: async (targetPeerId) => {
+    const current = get();
+    const control = current.snapshot.coord?.control;
+    if (current.controlSubmission || current.snapshot.phase !== "active" || control?.pendingRequest || control?.status === "active" || control?.status === "paused") return;
+    const token = ++controlSubmissionSeq;
+    set({ controlSubmission: { token, kind: "request", requestId: null } });
+    clearControlSubmissionTimer();
+    controlSubmissionTimer = setTimeout(() => {
+      if (get().controlSubmission?.token !== token) return;
+      set({ controlSubmission: null });
+      get().showToast("远程控制申请未收到房间确认，请检查连接后重试", "warn");
+    }, 5000);
+    try {
+      await ipcClient.ctrlRequest({ targetPeerId, requestedScope: CONTROL_SCOPE_KM });
+      if (get().controlSubmission?.token === token) get().showToast("已提交远程控制申请，等待房间状态确认", "info");
+    } catch (err) {
+      if (get().controlSubmission?.token !== token) return;
+      clearControlSubmissionTimer(); set({ controlSubmission: null });
+      get().showToast(extractErrorMessage(err), "warn");
+    }
+  },
+  cancelControlRequest: async (requestId) => {
+    const current = get();
+    const pending = current.snapshot.coord?.control.pendingRequest;
+    if (current.controlSubmission || current.snapshot.phase !== "active" || pending?.requestId !== requestId || pending.requesterPeerId !== current.snapshot.selfPeerId) return;
+    const token = ++controlSubmissionSeq;
+    set({ controlSubmission: { token, kind: "cancel", requestId } });
+    clearControlSubmissionTimer();
+    controlSubmissionTimer = setTimeout(() => {
+      if (get().controlSubmission?.token !== token) return;
+      set({ controlSubmission: null });
+      get().showToast("取消申请未收到房间确认，请检查连接后重试", "warn");
+    }, 5000);
+    try {
+      await ipcClient.ctrlCancel(requestId);
+      if (get().controlSubmission?.token === token) get().showToast("已提交取消申请，等待房间状态确认", "info");
+    } catch (err) {
+      if (get().controlSubmission?.token !== token) return;
+      clearControlSubmissionTimer(); set({ controlSubmission: null });
+      get().showToast(extractErrorMessage(err), "warn");
+    }
+  },
 
   applyBootstrap: (payload) => {
     set({
@@ -310,7 +372,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       nextUnread += nextCount - prevCount;
     }
 
+    const submission = prev.controlSubmission;
+    const nextControl = next.coord?.control;
+    const submissionSettled = Boolean(submission && (roomChanged || next.phase !== "active" ||
+      (submission.kind === "request" && (nextControl?.pendingRequest || nextControl?.status === "active" || nextControl?.status === "paused")) ||
+      (submission.kind === "cancel" && nextControl?.pendingRequest?.requestId !== submission.requestId)));
+    if (submissionSettled) clearControlSubmissionTimer();
+
     set({
+      controlSubmission: submissionSettled ? null : submission,
       snapshot: next,
       waitingEntry: next.phase === "connecting" ? prev.waitingEntry : null,
       entryRequests: next.phase === "active" && !roomChanged ? prev.entryRequests : [],
@@ -403,6 +473,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     if (actual === get().isFullscreen) return;
+    controllerFocusRelease?.();
     set({ isFullscreen: actual, fullscreenChatOpen: false, fullscreenStatsOpen: false });
   },
 
@@ -511,6 +582,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
 
     // Level 2: Active control focus escape (stays in fullscreen!)
+    if (controllerFocusRelease?.()) {
+      return { handled: true, level: 2, action: "release_control_focus" };
+    }
     if (state.snapshot.localControl.viewMode === "l3b_active") {
       if (typeof document !== "undefined" && document.pointerLockElement && document.exitPointerLock) {
         try {
@@ -519,7 +593,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           // ignore
         }
       }
-      void ipcClient.ctrlSetFocus({ focused: false, relativeMouse: false }).catch((err) => get().showToast(String(err), "warn"));
+      void ipcClient.ctrlSetFocus({ focused: false, relativeMouse: false, binding: controllerFocusStamp(state.snapshot) }).catch((err) => get().showToast(String(err), "warn"));
       return { handled: true, level: 2, action: "release_control_focus" };
     }
 
@@ -543,6 +617,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   resetForTests: () => {
+    clearControlSubmissionTimer();
+    set({ controlSubmission: null });
     fullscreenGeneration += 1;
     clearRevealTimer();
     clearToastTimer();

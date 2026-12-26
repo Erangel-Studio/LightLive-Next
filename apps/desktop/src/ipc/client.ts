@@ -35,6 +35,29 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export interface ControllerFocusStamp {
+  roomSessionId: string;
+  shareEpoch: number;
+  controlEpoch: number;
+  focusGeneration: number;
+}
+
+/** Capture the grant at the action site, not from a later store during IPC. */
+export function controllerFocusStamp(snapshot: AppUiSnapshot): ControllerFocusStamp | null {
+  if (!snapshot.imgBaseUrl || !snapshot.coord) return null;
+  return {
+    roomSessionId: snapshot.imgBaseUrl,
+    shareEpoch: snapshot.coord.share.shareEpoch,
+    controlEpoch: snapshot.coord.control.controlEpoch,
+    focusGeneration: snapshot.localControl.focusGeneration ?? 0,
+  };
+}
+
+export function sameControllerGrant(a: ControllerFocusStamp | null, b: ControllerFocusStamp | null): boolean {
+  return !!a && !!b && a.roomSessionId === b.roomSessionId
+    && a.shareEpoch === b.shareEpoch && a.controlEpoch === b.controlEpoch;
+}
+
 function makeError(code: ErrorCode): LlError {
   return {
     code,
@@ -1128,6 +1151,7 @@ export const ipcClient = {
     focused: boolean;
     relativeMouse: boolean;
     smartCrossOsMap?: boolean;
+    binding: ControllerFocusStamp | null;
   }): Promise<AppUiSnapshot | void> {
     if (!isTauriRuntime()) {
       return mockBackend.setFocus(

@@ -18,6 +18,7 @@ use ll_proto::{
 
 use crate::keymap::{map_key_code_cross_os, web_code_to_win_scancode};
 use crate::uipi::ElevatedWindowNotifier;
+use crate::WheelAccumulator;
 
 const INPUT_MOUSE: u32 = 0;
 const INPUT_KEYBOARD: u32 = 1;
@@ -123,6 +124,7 @@ pub struct WinInputInjector {
     /// so `ReleaseAction::KeyUp` always releases the exact scancode that was pressed.
     active_key_map: Mutex<HashMap<String, String>>,
     held_buttons: Mutex<HashSet<MouseButton>>,
+    wheel: Mutex<WheelAccumulator>,
 }
 
 impl Default for WinInputInjector {
@@ -137,6 +139,7 @@ impl WinInputInjector {
             uipi: ElevatedWindowNotifier::new(),
             active_key_map: Mutex::new(HashMap::new()),
             held_buttons: Mutex::new(HashSet::new()),
+            wheel: Mutex::new(WheelAccumulator::default()),
         }
     }
 
@@ -259,49 +262,24 @@ impl InputInjectorPort for WinInputInjector {
         if !dx.is_finite() || !dy.is_finite() {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
+        let mut wheel = self.wheel.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = *wheel;
+        // A 100 CSS-pixel movement equals WHEEL_DELTA; Win32 vertical is
+        // positive up and horizontal positive right. Preserve sub-detent units.
+        let (h_delta, v_delta) = next.accumulate(
+            dx / 100.0 * WHEEL_DELTA,
+            -dy / 100.0 * WHEEL_DELTA,
+        );
         let mut inputs = Vec::with_capacity(2);
-        if dy.abs() > f64::EPSILON {
-            // Web WheelEvent deltaY > 0 scrolls down; Win32 WHEEL_DELTA < 0 scrolls down.
-            let v_delta = ((-dy / 100.0) * WHEEL_DELTA)
-                .round()
-                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-            let v_delta = if v_delta == 0 {
-                if dy > 0.0 {
-                    -(WHEEL_DELTA as i32)
-                } else {
-                    WHEEL_DELTA as i32
-                }
-            } else {
-                v_delta
-            };
-            inputs.push(Self::make_mouse_input(
-                0,
-                0,
-                v_delta as u32,
-                MOUSEEVENTF_WHEEL,
-            ));
+        if v_delta != 0 {
+            inputs.push(Self::make_mouse_input(0, 0, v_delta as u32, MOUSEEVENTF_WHEEL));
         }
-        if dx.abs() > f64::EPSILON {
-            let h_delta = ((dx / 100.0) * WHEEL_DELTA)
-                .round()
-                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-            let h_delta = if h_delta == 0 {
-                if dx > 0.0 {
-                    WHEEL_DELTA as i32
-                } else {
-                    -(WHEEL_DELTA as i32)
-                }
-            } else {
-                h_delta
-            };
-            inputs.push(Self::make_mouse_input(
-                0,
-                0,
-                h_delta as u32,
-                MOUSEEVENTF_HWHEEL,
-            ));
+        if h_delta != 0 {
+            inputs.push(Self::make_mouse_input(0, 0, h_delta as u32, MOUSEEVENTF_HWHEEL));
         }
-        self.send_inputs(&inputs)
+        self.send_inputs(&inputs)?;
+        *wheel = next;
+        Ok(())
     }
 
     fn key_event(&self, code: &str, down: bool, smart_cross_os_map: bool) -> Result<(), LlError> {
@@ -314,7 +292,7 @@ impl InputInjectorPort for WinInputInjector {
             map_key_code_cross_os(code, smart_cross_os_map, Platform::Windows).to_owned());
 
         let Some(scan) = web_code_to_win_scancode(&effective_code) else {
-            return Ok(());
+            return Err(LlError::with_detail(ErrorCode::InvalidState, "unsupported native keyboard code"));
         };
 
         let mut flags = KEYEVENTF_SCANCODE;
@@ -351,5 +329,26 @@ impl InputInjectorPort for WinInputInjector {
             ));
         }
         self.send_inputs(&inputs)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_native_key_is_rejected_without_injection() {
+        let injector = WinInputInjector::new();
+        assert_eq!(injector.key_event("UnknownKeyXYZ", true, false).unwrap_err().code, ErrorCode::InvalidState);
+        assert!(injector.key_event("UnknownKeyXYZ", false, false).is_ok());
+    }
+
+    #[test]
+    fn native_wheel_units_have_expected_direction_and_subdetents() {
+        let mut acc = WheelAccumulator::default();
+        assert_eq!(acc.accumulate(0.25 / 100.0 * WHEEL_DELTA, -0.25 / 100.0 * WHEEL_DELTA), (0, 0));
+        assert_eq!(acc.accumulate(1.0 / 100.0 * WHEEL_DELTA, -1.0 / 100.0 * WHEEL_DELTA), (1, -1));
+        assert_eq!(acc.accumulate(100.0 / 100.0 * WHEEL_DELTA, -100.0 / 100.0 * WHEEL_DELTA), (120, -120));
     }
 }

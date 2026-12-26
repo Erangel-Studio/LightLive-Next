@@ -1,9 +1,7 @@
 import { Mic, MicOff, MousePointer2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ipcClient, isTauriRuntime } from "../ipc/client";
+import { isTauriRuntime } from "../ipc/client";
 import {
-  CONTROL_SCOPE_KM,
-  extractErrorMessage,
   type PeerSummary,
 } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
@@ -30,9 +28,8 @@ export function PeerCard({
   compact = false,
 }: PeerCardProps) {
   const snapshot = useAppStore((s) => s.snapshot);
-  const showToast = useAppStore((s) => s.showToast);
 
-  const [busy, setBusy] = useState(false);
+  const busy = useAppStore((s) => s.controlSubmission !== null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const coord = snapshot.coord;
@@ -80,35 +77,16 @@ export function PeerCard({
     (!isShareActive || isTargetSharer);
 
   const canRequestNow =
-    (!isTauriRuntime() || (snapshot.phase === "active" && isTargetSharer && share?.sourceKind === "display" && Boolean(share.sourceDisplayId))) && peer.capabilities.canBeControlledKm && !hasOtherPendingReq && !busy;
+    (!isTauriRuntime() || (snapshot.phase === "active" && isTargetSharer && share?.sourceKind === "display" && Boolean(share.sourceDisplayId))) && peer.capabilities.canBeControlledKm && !hasOtherPendingReq && control?.status !== "active" && control?.status !== "paused" && !busy;
 
-  const handleRequestControl = async () => {
+  const handleRequestControl = () => {
     if (!canRequestNow) return;
-    setBusy(true);
-    try {
-      await ipcClient.ctrlRequest({
-        targetPeerId: peer.peerId,
-        requestedScope: CONTROL_SCOPE_KM,
-      });
-      showToast(`已向 ${peer.nickname} 发送远程控制申请，等待对方确认`, "info");
-    } catch (err) {
-      showToast(extractErrorMessage(err), "warn");
-    } finally {
-      setBusy(false);
-    }
+    void useAppStore.getState().submitControlRequest(peer.peerId);
   };
 
-  const handleCancelRequest = async () => {
-    if (!pendingReq) return;
-    setBusy(true);
-    try {
-      await ipcClient.ctrlCancel(pendingReq.requestId);
-      showToast("已取消远程控制申请", "info");
-    } catch (err) {
-      showToast(extractErrorMessage(err), "warn");
-    } finally {
-      setBusy(false);
-    }
+  const handleCancelRequest = () => {
+    if (!pendingReq || !isRequestingThisPeer) return;
+    void useAppStore.getState().cancelControlRequest(pendingReq.requestId);
   };
 
   const slotIndex = isSelf ? 0 : Math.min(2, Math.max(1, peer.avatarSlot % 3));
@@ -237,7 +215,7 @@ export function PeerCard({
               onClick={() => void handleCancelRequest()}
             >
               <X size={13} strokeWidth={1.75} aria-hidden="true" />
-              <span className="tabular-nums">取消请求 ({remainingSec}s)</span>
+              <span className="tabular-nums">{busy ? "等待房间确认…" : `取消请求 (${remainingSec}s)`}</span>
             </button>
           ) : (
             <button
@@ -252,7 +230,7 @@ export function PeerCard({
               }
             >
               <MousePointer2 size={13} strokeWidth={1.75} aria-hidden="true" />
-              <span>请求远程控制</span>
+              <span>{busy ? "等待房间确认…" : "请求远程控制"}</span>
             </button>
           ))}
       </div>
