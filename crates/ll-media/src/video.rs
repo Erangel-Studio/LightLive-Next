@@ -483,7 +483,9 @@ pub fn needs_turn_refresh(now_ms: u64, expires_at_ms: u64) -> bool {
 /// Maps `ll_proto::DegradationPreference` to `libwebrtc`'s `DegradationPreference`.
 pub fn map_degradation_preference(pref: DegradationPreference) -> RtcDegradationPreference {
     match pref {
-        DegradationPreference::MaintainFramerateAndResolution => RtcDegradationPreference::MaintainFramerateAndResolution,
+        DegradationPreference::MaintainFramerateAndResolution => {
+            RtcDegradationPreference::MaintainFramerateAndResolution
+        }
         DegradationPreference::MaintainResolution => RtcDegradationPreference::MaintainResolution,
         DegradationPreference::MaintainFramerate => RtcDegradationPreference::MaintainFramerate,
         DegradationPreference::Balanced => RtcDegradationPreference::Balanced,

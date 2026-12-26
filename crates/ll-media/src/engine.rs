@@ -1797,28 +1797,64 @@ mod tests {
         let s = share.load(Ordering::Acquire);
         // Inspect real negotiated RTP, not just SDP strings or synthetic
         // stats. Voice and share audio use simultaneous independent tracks.
-        let initial_a = engine_a.collect_stats().await.unwrap().voice_transport.unwrap();
-        let initial_b = engine_b.collect_stats().await.unwrap().voice_transport.unwrap();
+        let initial_a = engine_a
+            .collect_stats()
+            .await
+            .unwrap()
+            .voice_transport
+            .unwrap();
+        let initial_b = engine_b
+            .collect_stats()
+            .await
+            .unwrap()
+            .voice_transport
+            .unwrap();
         assert_eq!(initial_a.tx_codec, Some(ll_proto::VoiceCodecKind::Opus));
         assert_eq!(initial_b.rx_codec, Some(ll_proto::VoiceCodecKind::Opus));
         assert_eq!(initial_a.tx_opus_fec_signaled, Some(true));
         assert_eq!(initial_b.rx_opus_fec_signaled, Some(true));
-        eprintln!("voice Opus signaling: tx FEC={:?} DTX={:?}, rx FEC={:?} DTX={:?}",
-            initial_a.tx_opus_fec_signaled, initial_a.tx_opus_dtx_signaled,
-            initial_b.rx_opus_fec_signaled, initial_b.rx_opus_dtx_signaled);
+        eprintln!(
+            "voice Opus signaling: tx FEC={:?} DTX={:?}, rx FEC={:?} DTX={:?}",
+            initial_a.tx_opus_fec_signaled,
+            initial_a.tx_opus_dtx_signaled,
+            initial_b.rx_opus_fec_signaled,
+            initial_b.rx_opus_dtx_signaled
+        );
         for seq in 0..60 {
-            let frame: Vec<i16> = (0..480).map(|i| {
-                (f64::sin((seq * 480 + i) as f64 * 700.0 * std::f64::consts::TAU / 48000.0) * 10000.0) as i16
-            }).collect();
+            let frame: Vec<i16> = (0..480)
+                .map(|i| {
+                    (f64::sin((seq * 480 + i) as f64 * 700.0 * std::f64::consts::TAU / 48000.0)
+                        * 10000.0) as i16
+                })
+                .collect();
             engine_a.push_mic_audio_frame(&frame).await;
             engine_a.push_share_audio_frame(&frame).await;
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let stats_a = engine_a.collect_stats().await.unwrap().voice_transport.unwrap();
-        let stats_b = engine_b.collect_stats().await.unwrap().voice_transport.unwrap();
-        assert!(stats_a.tx_kbps.is_some_and(|kbps| kbps > 0), "voice send rate unavailable: {stats_a:?}");
-        assert!(stats_b.rx_kbps.is_some_and(|kbps| kbps > 0), "voice receive rate unavailable: {stats_b:?}");
-        eprintln!("voice RTP measured send={:?} kbps receive={:?} kbps", stats_a.tx_kbps, stats_b.rx_kbps);
+        let stats_a = engine_a
+            .collect_stats()
+            .await
+            .unwrap()
+            .voice_transport
+            .unwrap();
+        let stats_b = engine_b
+            .collect_stats()
+            .await
+            .unwrap()
+            .voice_transport
+            .unwrap();
+        assert!(
+            stats_a.tx_kbps.is_some_and(|kbps| kbps > 0),
+            "voice send rate unavailable: {stats_a:?}"
+        );
+        assert!(
+            stats_b.rx_kbps.is_some_and(|kbps| kbps > 0),
+            "voice receive rate unavailable: {stats_b:?}"
+        );
+        eprintln!(
+            "voice RTP measured send={:?} kbps receive={:?} kbps",
+            stats_a.tx_kbps, stats_b.rx_kbps
+        );
         engine_a.shutdown_all().await;
         engine_b.shutdown_all().await;
         h1.abort();
@@ -1881,20 +1917,33 @@ mod tests {
                 a.connect_peer(&pb, false).await.unwrap();
             }
             // Simulate the prior client only on B; A exercises production behavior.
-            b.peers.lock().await.get_mut(&pa).unwrap().emulate_legacy_h264_order();
-            let (h1, h2) = spawn_signal_bridge(a.clone(), b.clone(), a_rx, b_rx, pa.clone(), pb.clone());
+            b.peers
+                .lock()
+                .await
+                .get_mut(&pa)
+                .unwrap()
+                .emulate_legacy_h264_order();
+            let (h1, h2) =
+                spawn_signal_bridge(a.clone(), b.clone(), a_rx, b_rx, pa.clone(), pb.clone());
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
                     if a.is_data_channel_open(&pb, "ctrl-reliable").await
-                        && b.is_data_channel_open(&pa, "ctrl-reliable").await { break; }
+                        && b.is_data_channel_open(&pa, "ctrl-reliable").await
+                    {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
 
             let (w, h) = (640, 360);
             let mut i420 = I420Buffer::new(w, h);
             let (y, u, v) = i420.data_mut();
-            y.fill(140); u.fill(100); v.fill(160);
+            y.fill(140);
+            u.fill(100);
+            v.fill(160);
             let frame_count = Arc::new(AtomicU32::new(0));
             let counter = frame_count.clone();
             a.set_encoded_video_callback(Some(Arc::new(move |_| {
@@ -1913,11 +1962,19 @@ mod tests {
                 };
                 b.push_video_frame(&frame);
                 tokio::time::sleep(Duration::from_millis(33)).await;
-                if frame_count.load(Ordering::Relaxed) > 2 { break; }
+                if frame_count.load(Ordering::Relaxed) > 2 {
+                    break;
+                }
             }
-            assert!(frame_count.load(Ordering::Relaxed) > 2, "legacy first share did not arrive");
+            assert!(
+                frame_count.load(Ordering::Relaxed) > 2,
+                "legacy first share did not arrive"
+            );
             let old_encoder = b.collect_stats().await.unwrap().encoder_details.unwrap();
-            assert_eq!(old_encoder.encoder_implementation, Some(EncoderImplementationKind::OpenH264));
+            assert_eq!(
+                old_encoder.encoder_implementation,
+                Some(EncoderImplementationKind::OpenH264)
+            );
             b.stop_screen_video().await.unwrap();
             a.set_share_owner(2, None);
             b.set_share_owner(2, None);
@@ -1940,17 +1997,27 @@ mod tests {
                 };
                 a.push_video_frame(&frame);
                 tokio::time::sleep(Duration::from_millis(33)).await;
-                if frame_count.load(Ordering::Relaxed) > 2 { break; }
+                if frame_count.load(Ordering::Relaxed) > 2 {
+                    break;
+                }
             }
             let stats = a.collect_stats().await.unwrap();
-            assert!(frame_count.load(Ordering::Relaxed) > 2, "new share did not arrive");
+            assert!(
+                frame_count.load(Ordering::Relaxed) > 2,
+                "new share did not arrive"
+            );
             let encoder = stats.encoder_details.unwrap();
-            assert_eq!(encoder.encoder_implementation, Some(EncoderImplementationKind::VideoToolbox));
+            assert_eq!(
+                encoder.encoder_implementation,
+                Some(EncoderImplementationKind::VideoToolbox)
+            );
             assert_eq!(encoder.power_efficient_encoder, Some(true));
             assert!(a.is_data_channel_open(&pb, "ctrl-reliable").await);
             assert!(b.is_data_channel_open(&pa, "ctrl-reliable").await);
-            h1.abort(); h2.abort();
-            a.shutdown_all().await; b.shutdown_all().await;
+            h1.abort();
+            h2.abort();
+            a.shutdown_all().await;
+            b.shutdown_all().await;
         }
     }
 
@@ -2063,12 +2130,20 @@ mod tests {
         // Verify collect_stats works on active connection
         let mut stats = engine_a.collect_stats().await;
         for _ in 0..10 {
-            if stats.as_ref().is_some_and(|s| s.connection_type != "unknown") { break; }
+            if stats
+                .as_ref()
+                .is_some_and(|s| s.connection_type != "unknown")
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
             stats = engine_a.collect_stats().await;
         }
-        assert_eq!(stats.as_ref().map(|s| s.connection_type.as_str()), Some("direct"),
-            "loopback has no TURN servers and must report its actual selected direct route");
+        assert_eq!(
+            stats.as_ref().map(|s| s.connection_type.as_str()),
+            Some("direct"),
+            "loopback has no TURN servers and must report its actual selected direct route"
+        );
 
         h1.abort();
         h2.abort();
@@ -2107,11 +2182,19 @@ mod tests {
         let a_rx = engine_a.take_outbound_signals().unwrap();
         let b_rx = engine_b.take_outbound_signals().unwrap();
         let (width, height) = (3456u32, 2234u32);
-        engine_a.start_screen_video(width, height, preset).await.unwrap();
+        engine_a
+            .start_screen_video(width, height, preset)
+            .await
+            .unwrap();
         engine_b.connect_peer(&peer_a, true).await.unwrap();
         engine_a.connect_peer(&peer_b, false).await.unwrap();
         let (h1, h2) = spawn_signal_bridge(
-            Arc::clone(&engine_a), Arc::clone(&engine_b), a_rx, b_rx, peer_a, peer_b,
+            Arc::clone(&engine_a),
+            Arc::clone(&engine_b),
+            a_rx,
+            b_rx,
+            peer_a,
+            peer_b,
         );
         // Synthetic static screen; this verifies real encoder + RTP + receiver, not a
         // physical display or capacity of the user's Internet connection.
@@ -2129,18 +2212,26 @@ mod tests {
             };
             engine_a.push_video_frame(&frame);
             tokio::time::sleep(Duration::from_millis(17)).await;
-            if received.lock().unwrap().is_some() { break; }
+            if received.lock().unwrap().is_some() {
+                break;
+            }
         }
         let dimensions = *received.lock().unwrap();
         if let Some(stats) = engine_a.collect_stats().await {
-            eprintln!("native Ultra loopback: dimensions={:?}, encoder={:?}", dimensions, stats.encoder_details);
+            eprintln!(
+                "native Ultra loopback: dimensions={:?}, encoder={:?}",
+                dimensions, stats.encoder_details
+            );
         }
         h1.abort();
         h2.abort();
         engine_a.shutdown_all().await;
         engine_b.shutdown_all().await;
         // A hardware encoder may round down a few pixels for alignment.
-        assert!(dimensions.is_some(), "no near-native 3456x2234 H.264 keyframe received");
+        assert!(
+            dimensions.is_some(),
+            "no near-native 3456x2234 H.264 keyframe received"
+        );
     }
 
     #[tokio::test]

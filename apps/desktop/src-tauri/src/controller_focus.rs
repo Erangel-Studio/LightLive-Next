@@ -81,7 +81,9 @@ impl ControllerFocus {
 
     fn invalidate_if_current(&self, expected: u64) -> Option<u64> {
         let token = expected.checked_add(1)?;
-        self.generation.compare_exchange(expected, token, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        self.generation
+            .compare_exchange(expected, token, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
         self.finish_invalidation(token, false);
         Some(token)
     }
@@ -137,7 +139,10 @@ impl AppRuntime {
         Self::target_for_session(room_generation, &session)
     }
 
-    fn target_for_session(room_generation: u64, session: &ll_room::RoomSession) -> Option<FocusTarget> {
+    fn target_for_session(
+        room_generation: u64,
+        session: &ll_room::RoomSession,
+    ) -> Option<FocusTarget> {
         let coord = session.coord.as_ref()?;
         let controller = session.self_peer_id.as_ref()?;
         let host = coord.control.host_peer_id.as_ref()?;
@@ -173,27 +178,40 @@ impl AppRuntime {
     }
 
     pub(crate) fn begin_stamped_controller_transition(
-        &self, stamp: &ControllerFocusStamp, focused: bool,
+        &self,
+        stamp: &ControllerFocusStamp,
+        focused: bool,
     ) -> Result<(FocusTarget, u64), LlError> {
-        let target = self.controller_target().filter(|target| stamp.matches_target(target))
+        let target = self
+            .controller_target()
+            .filter(|target| stamp.matches_target(target))
             .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        let token = self.with_current_room_sync(target.room_generation, || {
-            let mut session = self.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
-            if Self::target_for_session(target.room_generation, &session).as_ref() != Some(&target) {
-                return Err(LlError::new(ErrorCode::InvalidState));
-            }
-            let current = session.local_control.focus_generation;
-            if !stamp.accepts_generation(current, focused, self.controller_focus.ready()) {
-                return Err(LlError::new(ErrorCode::InvalidState));
-            }
-            // CAS prevents concurrent native blur/room invalidation from
-            // turning a stale frontend command into a new transition.
-            let token = self.controller_focus.invalidate_if_current(current)
-                .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-            session.set_control_focus(false, false)?;
-            session.local_control.focus_generation = token;
-            Ok(token)
-        }).ok_or_else(|| LlError::new(ErrorCode::InvalidState))??;
+        let token = self
+            .with_current_room_sync(target.room_generation, || {
+                let mut session = self
+                    .session
+                    .write()
+                    .map_err(|_| LlError::new(ErrorCode::Internal))?;
+                if Self::target_for_session(target.room_generation, &session).as_ref()
+                    != Some(&target)
+                {
+                    return Err(LlError::new(ErrorCode::InvalidState));
+                }
+                let current = session.local_control.focus_generation;
+                if !stamp.accepts_generation(current, focused, self.controller_focus.ready()) {
+                    return Err(LlError::new(ErrorCode::InvalidState));
+                }
+                // CAS prevents concurrent native blur/room invalidation from
+                // turning a stale frontend command into a new transition.
+                let token = self
+                    .controller_focus
+                    .invalidate_if_current(current)
+                    .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+                session.set_control_focus(false, false)?;
+                session.local_control.focus_generation = token;
+                Ok(token)
+            })
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))??;
         self.restore_controller_cursor();
         Ok((target, token))
     }

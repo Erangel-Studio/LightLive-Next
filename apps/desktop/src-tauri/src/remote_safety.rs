@@ -5,7 +5,9 @@
 use std::sync::RwLock;
 
 use ll_input::{execute_guard_action, execute_releases};
-use ll_proto::{CtrlRealtimePacket, CtrlReliableMsg, ErrorCode, InputInjectorPort, LlError, PeerId};
+use ll_proto::{
+    CtrlRealtimePacket, CtrlReliableMsg, ErrorCode, InputInjectorPort, LlError, PeerId,
+};
 use ll_room::{GuardAction, ReleaseAction, RevokeReason, RoomSession};
 
 fn lock_error() -> LlError {
@@ -14,7 +16,11 @@ fn lock_error() -> LlError {
 
 /// Release all requested inputs, even if a particular one fails. Report any
 /// failure instead of announcing that the safety boundary is intact.
-pub fn release_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, releases: &[ReleaseAction]) -> Result<(), LlError> {
+pub fn release_locked(
+    session: &mut RoomSession,
+    input: &dyn InputInjectorPort,
+    releases: &[ReleaseAction],
+) -> Result<(), LlError> {
     // Keep an independent ledger across revocation, room departure and guard
     // reset. Only remove an entry after the native adapter acknowledges it.
     for action in releases {
@@ -24,17 +30,27 @@ pub fn release_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, 
     }
     let mut first_error = None;
     session.pending_remote_releases.retain(|action| {
-        let error = execute_releases(input, std::slice::from_ref(action)).into_iter().next();
+        let error = execute_releases(input, std::slice::from_ref(action))
+            .into_iter()
+            .next();
         if let Some(error) = error {
-            if first_error.is_none() { first_error = Some(error); }
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
             true
-        } else { false }
+        } else {
+            false
+        }
     });
     first_error.map_or(Ok(()), Err)
 }
 
 /// The same lease deadline is checked on every message, not just periodic ticks.
-fn expire_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, now_ms: u64) -> Result<bool, LlError> {
+fn expire_locked(
+    session: &mut RoomSession,
+    input: &dyn InputInjectorPort,
+    now_ms: u64,
+) -> Result<bool, LlError> {
     if let Some((_, releases)) = session.guard.tick_watchdog(now_ms) {
         let extra = session.on_emergency_hotkey();
         let mut releases = releases;
@@ -45,34 +61,54 @@ fn expire_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, now_m
     Ok(false)
 }
 
-fn enforce_lease_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, now_ms: u64) -> Result<(), LlError> {
+fn enforce_lease_locked(
+    session: &mut RoomSession,
+    input: &dyn InputInjectorPort,
+    now_ms: u64,
+) -> Result<(), LlError> {
     if expire_locked(session, input, now_ms)? {
-        return Err(LlError::with_detail(ErrorCode::InvalidState, "remote input lease expired"));
+        return Err(LlError::with_detail(
+            ErrorCode::InvalidState,
+            "remote input lease expired",
+        ));
     }
     Ok(())
 }
 
-fn deliver_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, action: GuardAction) -> Result<Option<GuardAction>, LlError> {
+fn deliver_locked(
+    session: &mut RoomSession,
+    input: &dyn InputInjectorPort,
+    action: GuardAction,
+) -> Result<Option<GuardAction>, LlError> {
     if matches!(action, GuardAction::Pong { .. }) {
         return Ok(Some(action));
     }
     let result = if let GuardAction::Release(releases) = &action {
         release_locked(session, input, releases)
-    } else { execute_guard_action(input, &action) };
+    } else {
+        execute_guard_action(input, &action)
+    };
     if let Err(error) = result {
         // A failed KeyUp / MouseUp was already removed from the guard's tracker.
         // Include that release explicitly in teardown. Native adapters independently
         // remember actual presses and ignore releases of keys they never held.
         let mut releases = session.on_emergency_hotkey();
-        let release_failure = matches!(&action, GuardAction::Release(_) | GuardAction::Key{down:false,..} | GuardAction::MouseBtn{down:false,..});
+        let release_failure = matches!(
+            &action,
+            GuardAction::Release(_)
+                | GuardAction::Key { down: false, .. }
+                | GuardAction::MouseBtn { down: false, .. }
+        );
         match action {
             GuardAction::Key { code, .. } => releases.push(ReleaseAction::KeyUp(code)),
             GuardAction::MouseBtn { button, .. } => releases.push(ReleaseAction::MouseUp(button)),
             // Failed release actions are already retained in the ledger.
-            GuardAction::Release(_) => {},
+            GuardAction::Release(_) => {}
             _ => {}
         }
-        if !release_failure { session.guard.set_hotkey_registered(false); }
+        if !release_failure {
+            session.guard.set_hotkey_registered(false);
+        }
         release_locked(session, input, &releases)?;
         return Err(error);
     }
@@ -80,8 +116,11 @@ fn deliver_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, acti
 }
 
 pub fn handle_reliable_locked(
-    session: &RwLock<RoomSession>, input: &dyn InputInjectorPort,
-    peer: &PeerId, msg: &CtrlReliableMsg, now_ms: u64,
+    session: &RwLock<RoomSession>,
+    input: &dyn InputInjectorPort,
+    peer: &PeerId,
+    msg: &CtrlReliableMsg,
+    now_ms: u64,
 ) -> Result<(), LlError> {
     let mut session = session.write().map_err(|_| lock_error())?;
     enforce_lease_locked(&mut session, input, now_ms)?;
@@ -92,8 +131,11 @@ pub fn handle_reliable_locked(
 }
 
 pub fn handle_realtime_locked(
-    session: &RwLock<RoomSession>, input: &dyn InputInjectorPort,
-    peer: &PeerId, msg: &CtrlRealtimePacket, now_ms: u64,
+    session: &RwLock<RoomSession>,
+    input: &dyn InputInjectorPort,
+    peer: &PeerId,
+    msg: &CtrlRealtimePacket,
+    now_ms: u64,
 ) -> Result<Option<GuardAction>, LlError> {
     let mut session = session.write().map_err(|_| lock_error())?;
     enforce_lease_locked(&mut session, input, now_ms)?;
@@ -106,16 +148,24 @@ pub fn handle_realtime_locked(
 /// Native gate must be checked under the same room write lock as delivery.
 /// External native permission/window readiness checks are additional gates;
 /// they are not substitutes for this exact session/authority binding.
-fn validate_native_guard_locked(session: &mut RoomSession, input: &dyn InputInjectorPort) -> Result<bool, LlError> {
+fn validate_native_guard_locked(
+    session: &mut RoomSession,
+    input: &dyn InputInjectorPort,
+) -> Result<bool, LlError> {
     use ll_proto::{ControlCoordStatus, RoomPhase, ShareCoordStatus, ShareSourceKind, SCOPE_KM};
-    if session.guard.status != ll_room::GuardStatus::Active { return Ok(false); }
+    if session.guard.status != ll_room::GuardStatus::Active {
+        return Ok(false);
+    }
     let valid = session.pending_remote_releases.is_empty()
         && session.phase == RoomPhase::Active
         && session.self_peer_id.is_some()
         && session.guard.host_hotkey_registered
         && session.local_control.mini_pill_visible
-        && session.guard.locked_display.zip(session.guard.pill_rect)
-            .is_some_and(|(display,pill)| contains_rect(display,pill))
+        && session
+            .guard
+            .locked_display
+            .zip(session.guard.pill_rect)
+            .is_some_and(|(display, pill)| contains_rect(display, pill))
         && session.coord.as_ref().is_some_and(|coord| {
             coord.control.status == ControlCoordStatus::Active
                 && coord.control.control_epoch == session.guard.control_epoch
@@ -128,41 +178,76 @@ fn validate_native_guard_locked(session: &mut RoomSession, input: &dyn InputInje
                 && coord.share.status == ShareCoordStatus::Active
                 && coord.share.source_kind == Some(ShareSourceKind::Display)
         });
-    if valid { return Ok(true); }
+    if valid {
+        return Ok(true);
+    }
     let releases = session.on_emergency_hotkey();
-    release_locked(session,input,&releases)?;
+    release_locked(session, input, &releases)?;
     Err(LlError::new(ErrorCode::InvalidState))
 }
 
 pub fn handle_native_reliable_locked(
-    session: &RwLock<RoomSession>, input: &dyn InputInjectorPort,
-    peer: &PeerId, msg: &CtrlReliableMsg, now_ms: u64,
+    session: &RwLock<RoomSession>,
+    input: &dyn InputInjectorPort,
+    peer: &PeerId,
+    msg: &CtrlReliableMsg,
+    now_ms: u64,
 ) -> Result<Option<CtrlReliableMsg>, LlError> {
     let mut session = session.write().map_err(|_| lock_error())?;
     enforce_lease_locked(&mut session, input, now_ms)?;
-    if !validate_native_guard_locked(&mut session,input)? { return Ok(None); }
-    if session.guard.controller_peer_id.as_ref() != Some(peer) { return Ok(None); }
-    if let CtrlReliableMsg::FocusRequest { control_epoch, focus_generation, seq, focused, relative_mouse } = msg {
-        if *control_epoch != session.guard.control_epoch { return Ok(None); }
-        let Some(mut releases) = session.guard.apply_native_focus_request(peer,*control_epoch,*focus_generation,*seq,*focused) else {
+    if !validate_native_guard_locked(&mut session, input)? {
+        return Ok(None);
+    }
+    if session.guard.controller_peer_id.as_ref() != Some(peer) {
+        return Ok(None);
+    }
+    if let CtrlReliableMsg::FocusRequest {
+        control_epoch,
+        focus_generation,
+        seq,
+        focused,
+        relative_mouse,
+    } = msg
+    {
+        if *control_epoch != session.guard.control_epoch {
+            return Ok(None);
+        }
+        let Some(mut releases) = session.guard.apply_native_focus_request(
+            peer,
+            *control_epoch,
+            *focus_generation,
+            *seq,
+            *focused,
+        ) else {
             return Ok(None);
         };
         if *focused && *relative_mouse {
             releases.extend(session.on_emergency_hotkey());
             release_locked(&mut session, input, &releases)?;
-            return Err(LlError::with_detail(ErrorCode::InvalidState,"native relative input is not verified"));
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "native relative input is not verified",
+            ));
         }
-        if let Err(error) = release_locked(&mut session,input,&releases) {
-            let extra=session.on_emergency_hotkey();
-            let _=release_locked(&mut session,input,&extra);
+        if let Err(error) = release_locked(&mut session, input, &releases) {
+            let extra = session.on_emergency_hotkey();
+            let _ = release_locked(&mut session, input, &extra);
             return Err(error);
         }
-        return Ok(Some(CtrlReliableMsg::FocusAck { control_epoch:*control_epoch, focus_generation:*focus_generation, focused:*focused }));
+        return Ok(Some(CtrlReliableMsg::FocusAck {
+            control_epoch: *control_epoch,
+            focus_generation: *focus_generation,
+            focused: *focused,
+        }));
     }
-    if matches!(msg,CtrlReliableMsg::FocusAck{..}) { return Ok(None); }
+    if matches!(msg, CtrlReliableMsg::FocusAck { .. }) {
+        return Ok(None);
+    }
     // Legacy focus=true cannot arm a native grant: the controller must wait
     // for a generation-bound Ack before sending any input. Legacy blur is safe.
-    if matches!(msg,CtrlReliableMsg::FocusState{focused:true,..}) { return Ok(None); }
+    if matches!(msg, CtrlReliableMsg::FocusState { focused: true, .. }) {
+        return Ok(None);
+    }
     // Relative capture and native dragging have not been verified to remain
     // inside one display and outside the safety UI. Never enable them on the
     // basis of a frontend claim.
@@ -176,65 +261,113 @@ pub fn handle_native_reliable_locked(
     }
     // Authenticate the platform pair before interpreting physical modifier keys.
     let mut validated = msg.clone();
-    if let CtrlReliableMsg::Key { code, smart_cross_os_map, .. } = &mut validated {
-        let Some(coord) = session.coord.as_ref() else { return Ok(None); };
-        let Some(controller) = coord.peers.iter().find(|p| &p.peer_id == peer) else { return Ok(None); };
-        let Some(host) = coord.peers.iter().find(|p| Some(&p.peer_id) == session.self_peer_id.as_ref()) else { return Ok(None); };
-        *smart_cross_os_map = ll_input::should_smart_map(controller.platform,host.platform,*smart_cross_os_map,false);
-        let mapped = ll_input::map_key_code_cross_os(code,*smart_cross_os_map,host.platform);
-        if !ll_input::is_supported_key(mapped,host.platform) {return Ok(None);}
+    if let CtrlReliableMsg::Key {
+        code,
+        smart_cross_os_map,
+        ..
+    } = &mut validated
+    {
+        let Some(coord) = session.coord.as_ref() else {
+            return Ok(None);
+        };
+        let Some(controller) = coord.peers.iter().find(|p| &p.peer_id == peer) else {
+            return Ok(None);
+        };
+        let Some(host) = coord
+            .peers
+            .iter()
+            .find(|p| Some(&p.peer_id) == session.self_peer_id.as_ref())
+        else {
+            return Ok(None);
+        };
+        *smart_cross_os_map = ll_input::should_smart_map(
+            controller.platform,
+            host.platform,
+            *smart_cross_os_map,
+            false,
+        );
+        let mapped = ll_input::map_key_code_cross_os(code, *smart_cross_os_map, host.platform);
+        if !ll_input::is_supported_key(mapped, host.platform) {
+            return Ok(None);
+        }
     }
-    if let Some(action) = session.guard.handle_reliable(peer,&validated,now_ms) {
+    if let Some(action) = session.guard.handle_reliable(peer, &validated, now_ms) {
         // Release at the current position; never move while releasing a held
         // native button (which would itself generate a drag).
         let action = match action {
-            GuardAction::MouseBtn {button, down: false, ..} =>
-                GuardAction::Release(vec![ReleaseAction::MouseUp(button)]),
+            GuardAction::MouseBtn {
+                button,
+                down: false,
+                ..
+            } => GuardAction::Release(vec![ReleaseAction::MouseUp(button)]),
             other => other,
         };
-        deliver_locked(&mut session,input,action)?;
+        deliver_locked(&mut session, input, action)?;
     }
     Ok(None)
 }
 
 pub fn handle_native_realtime_locked(
-    session: &RwLock<RoomSession>, input: &dyn InputInjectorPort,
-    peer: &PeerId, msg: &CtrlRealtimePacket, now_ms: u64,
+    session: &RwLock<RoomSession>,
+    input: &dyn InputInjectorPort,
+    peer: &PeerId,
+    msg: &CtrlRealtimePacket,
+    now_ms: u64,
 ) -> Result<Option<GuardAction>, LlError> {
     use ll_proto::CtrlRealtimePayload;
     let mut session = session.write().map_err(|_| lock_error())?;
     enforce_lease_locked(&mut session, input, now_ms)?;
-    if !validate_native_guard_locked(&mut session,input)? { return Ok(None); }
-    if session.guard.controller_peer_id.as_ref() != Some(peer) || msg.control_epoch != session.guard.control_epoch {
+    if !validate_native_guard_locked(&mut session, input)? {
         return Ok(None);
     }
-    if !matches!(msg.payload, CtrlRealtimePayload::Ping { .. }) && !session.guard.native_realtime_sequence_is_current(msg.seq) { return Ok(None); }
+    if session.guard.controller_peer_id.as_ref() != Some(peer)
+        || msg.control_epoch != session.guard.control_epoch
+    {
+        return Ok(None);
+    }
+    if !matches!(msg.payload, CtrlRealtimePayload::Ping { .. })
+        && !session.guard.native_realtime_sequence_is_current(msg.seq)
+    {
+        return Ok(None);
+    }
     if matches!(msg.payload, CtrlRealtimePayload::RelDelta { .. }) {
         let releases = session.on_emergency_hotkey();
-        release_locked(&mut session,input,&releases)?;
-        return Err(LlError::with_detail(ErrorCode::InvalidState,"native relative movement is not verified"));
+        release_locked(&mut session, input, &releases)?;
+        return Err(LlError::with_detail(
+            ErrorCode::InvalidState,
+            "native relative movement is not verified",
+        ));
     }
     // Reliable button-down and unreliable pointer movement are separate lanes.
     // An older queued move can arrive during an ordinary click. Drop the move
     // rather than revoke control or accidentally generate a native drag.
-    if matches!(msg.payload, CtrlRealtimePayload::AbsMove { .. }) && session.guard.pressed.has_held_mouse_buttons() {
+    if matches!(msg.payload, CtrlRealtimePayload::AbsMove { .. })
+        && session.guard.pressed.has_held_mouse_buttons()
+    {
         return Ok(None);
     }
-    match session.guard.handle_realtime(peer,msg,now_ms) {
-        Some(action) => deliver_locked(&mut session,input,action),
+    match session.guard.handle_realtime(peer, msg, now_ms) {
+        Some(action) => deliver_locked(&mut session, input, action),
         None => Ok(None),
     }
 }
 
 /// Call before emitting snapshots or hiding UI. Emergency revocation is purely
 /// local and does not rely on the signaling channel being connected.
-pub fn emergency_stop(session: &RwLock<RoomSession>, input: &dyn InputInjectorPort) -> Result<(), LlError> {
+pub fn emergency_stop(
+    session: &RwLock<RoomSession>,
+    input: &dyn InputInjectorPort,
+) -> Result<(), LlError> {
     let mut session = session.write().map_err(|_| lock_error())?;
     let releases = session.on_emergency_hotkey();
     release_locked(&mut session, input, &releases)
 }
 
-pub fn watchdog_tick(session: &RwLock<RoomSession>, input: &dyn InputInjectorPort, now_ms: u64) -> Result<bool, LlError> {
+pub fn watchdog_tick(
+    session: &RwLock<RoomSession>,
+    input: &dyn InputInjectorPort,
+    now_ms: u64,
+) -> Result<bool, LlError> {
     let mut session = session.write().map_err(|_| lock_error())?;
     // Retry an incomplete native release even after the grant is idle. No
     // new input may be granted while this ledger remains non-empty.
@@ -245,7 +378,11 @@ pub fn watchdog_tick(session: &RwLock<RoomSession>, input: &dyn InputInjectorPor
 }
 
 /// Use in every control teardown path while holding the same session lock.
-pub fn revoke_locked(session: &mut RoomSession, input: &dyn InputInjectorPort, reason: RevokeReason) -> Result<(), LlError> {
+pub fn revoke_locked(
+    session: &mut RoomSession,
+    input: &dyn InputInjectorPort,
+    reason: RevokeReason,
+) -> Result<(), LlError> {
     let (_, releases) = session.guard.revoke(reason);
     release_locked(session, input, &releases)
 }
@@ -266,10 +403,15 @@ pub struct LocalGrantConsent {
 }
 
 fn contains_rect(outer: ll_proto::DisplayBounds, inner: ll_proto::DisplayBounds) -> bool {
-    inner.coord_space == outer.coord_space &&
-        outer.width > 0 && outer.height > 0 &&
-        inner.width > 0 && inner.height > 0 &&
-        inner.x.checked_add(inner.width - 1).zip(inner.y.checked_add(inner.height - 1))
+    inner.coord_space == outer.coord_space
+        && outer.width > 0
+        && outer.height > 0
+        && inner.width > 0
+        && inner.height > 0
+        && inner
+            .x
+            .checked_add(inner.width - 1)
+            .zip(inner.y.checked_add(inner.height - 1))
             .is_some_and(|(x, y)| outer.contains(inner.x, inner.y) && outer.contains(x, y))
 }
 
@@ -288,8 +430,14 @@ pub fn activate_confirmed_grant(
     let exact = session.phase == RoomPhase::Active
         && session.self_peer_id.as_ref() == Some(&consent.host_peer_id)
         && consent.host_peer_id != consent.controller_peer_id
-        && coord.peers.iter().any(|peer| peer.peer_id == consent.host_peer_id)
-        && coord.peers.iter().any(|peer| peer.peer_id == consent.controller_peer_id)
+        && coord
+            .peers
+            .iter()
+            .any(|peer| peer.peer_id == consent.host_peer_id)
+        && coord
+            .peers
+            .iter()
+            .any(|peer| peer.peer_id == consent.controller_peer_id)
         && coord.share.status == ShareCoordStatus::Active
         && coord.share.sharer_peer_id.as_ref() == Some(&consent.host_peer_id)
         && coord.share.share_epoch == consent.share_epoch
@@ -306,7 +454,10 @@ pub fn activate_confirmed_grant(
         && consent.expected_epoch > session.guard.control_epoch
         && session.guard.host_hotkey_registered
         && session.local_control.mini_pill_visible
-        && session.guard.pill_rect.is_some_and(|rect| contains_rect(consent.locked_display, rect));
+        && session
+            .guard
+            .pill_rect
+            .is_some_and(|rect| contains_rect(consent.locked_display, rect));
     if !exact {
         return Err(LlError::new(ErrorCode::InvalidState));
     }
@@ -319,8 +470,11 @@ pub fn activate_confirmed_grant(
         return Err(error);
     }
     let (_, releases) = session.guard.activate(
-        consent.controller_peer_id, consent.granted_scope, consent.granted_scope,
-        Some(consent.locked_display), now_ms,
+        consent.controller_peer_id,
+        consent.granted_scope,
+        consent.granted_scope,
+        Some(consent.locked_display),
+        now_ms,
     )?;
     if let Err(error) = release_locked(session, input, &releases) {
         let extra = session.on_emergency_hotkey();
@@ -335,9 +489,15 @@ pub fn activate_confirmed_grant(
     // Native grants always begin in standby, not focused. Only a fresh
     // authenticated focus acknowledgement in this epoch can resume delivery.
     if let Some(peer) = session.guard.controller_peer_id.clone() {
-        let _ = session.guard.handle_reliable(&peer, &CtrlReliableMsg::FocusState {
-            control_epoch: consent.expected_epoch, focused: false, relative_mouse: false,
-        }, now_ms);
+        let _ = session.guard.handle_reliable(
+            &peer,
+            &CtrlReliableMsg::FocusState {
+                control_epoch: consent.expected_epoch,
+                focused: false,
+                relative_mouse: false,
+            },
+            now_ms,
+        );
     }
     Ok(())
 }
@@ -346,20 +506,27 @@ pub fn activate_confirmed_grant(
 /// Revoke on any identity/source/scope change or when the pill is lost. For
 /// pause/resume, require a fresh local confirmation before input is restored.
 pub fn reconcile_authoritative_control(
-    session: &mut RoomSession, input: &dyn InputInjectorPort,
+    session: &mut RoomSession,
+    input: &dyn InputInjectorPort,
     coord: &ll_proto::RoomCoordSnapshot,
 ) -> Result<bool, LlError> {
     use ll_proto::{ControlCoordStatus, ShareCoordStatus, ShareSourceKind, SCOPE_KM};
-    if session.guard.status == ll_room::GuardStatus::Idle { return Ok(false); }
+    if session.guard.status == ll_room::GuardStatus::Idle {
+        return Ok(false);
+    }
     let status_matches = match session.guard.status {
-        ll_room::GuardStatus::Active => coord.control.status == ControlCoordStatus::Active
-            && coord.control.control_epoch == session.guard.control_epoch,
-        ll_room::GuardStatus::Paused => (coord.control.status == ControlCoordStatus::Paused
+        ll_room::GuardStatus::Active => {
+            coord.control.status == ControlCoordStatus::Active
+                && coord.control.control_epoch == session.guard.control_epoch
+        }
+        ll_room::GuardStatus::Paused => {
+            (coord.control.status == ControlCoordStatus::Paused
             && coord.control.control_epoch == session.guard.control_epoch)
             // During a local pause, an unrelated sync may still carry the
             // previous Active epoch. This does not re-arm our paused guard.
             || (coord.control.status == ControlCoordStatus::Active
-                && coord.control.control_epoch.checked_add(1) == Some(session.guard.control_epoch)),
+                && coord.control.control_epoch.checked_add(1) == Some(session.guard.control_epoch))
+        }
         ll_room::GuardStatus::Idle => false,
     };
     let matches_current = status_matches
@@ -372,13 +539,20 @@ pub fn reconcile_authoritative_control(
         && session.guard.granted_scope == SCOPE_KM
         && coord.share.status == ShareCoordStatus::Active
         && coord.share.source_kind == Some(ShareSourceKind::Display)
-        && session.coord.as_ref().is_some_and(|old| old.share.share_epoch == coord.share.share_epoch
-            && old.share.source_display_id == coord.share.source_display_id)
+        && session.coord.as_ref().is_some_and(|old| {
+            old.share.share_epoch == coord.share.share_epoch
+                && old.share.source_display_id == coord.share.source_display_id
+        })
         && session.guard.host_hotkey_registered
         && session.local_control.mini_pill_visible
-        && session.guard.locked_display.zip(session.guard.pill_rect)
+        && session
+            .guard
+            .locked_display
+            .zip(session.guard.pill_rect)
             .is_some_and(|(display, pill)| contains_rect(display, pill));
-    if matches_current { return Ok(false); }
+    if matches_current {
+        return Ok(false);
+    }
     let result = revoke_locked(session, input, RevokeReason::SourceChanged);
     session.local_control.mini_pill_visible = false;
     session.local_control.relative_mouse_locked = false;
@@ -391,54 +565,103 @@ pub fn reconcile_authoritative_control(
 /// independently succeeded. Do not grant the WebView shortcut permissions.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn register_emergency_shortcut<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>, callback: impl Fn() + Send + Sync + 'static,
+    app: &tauri::AppHandle<R>,
+    callback: impl Fn() + Send + Sync + 'static,
 ) -> Result<(), LlError> {
-    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-    let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::F10);
-    app.global_shortcut().on_shortcut(shortcut, move |_, _, event| {
-        if event.state == ShortcutState::Pressed {
-            callback();
-        }
-    }).map_err(|e| LlError::with_detail(ErrorCode::CtrlHotkeyConflict, e.to_string()))
+    use tauri_plugin_global_shortcut::{
+        Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+    };
+    let shortcut = Shortcut::new(
+        Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
+        Code::F10,
+    );
+    app.global_shortcut()
+        .on_shortcut(shortcut, move |_, _, event| {
+            if event.state == ShortcutState::Pressed {
+                callback();
+            }
+        })
+        .map_err(|e| LlError::with_detail(ErrorCode::CtrlHotkeyConflict, e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ll_proto::{DisplayBounds, DisplayCoordSpace, SCOPE_KM};
     use ll_input::MockInputInjector;
+    use ll_proto::{DisplayBounds, DisplayCoordSpace, SCOPE_KM};
 
     fn grant_fixture() -> (RoomSession, ll_proto::RoomCoordSnapshot, LocalGrantConsent) {
-        use ll_proto::{ControlCoordState, ControlCoordStatus, PeerCapabilities, PeerSummary, Platform,
-            RoomCoordSnapshot, RoomPhase, ShareCoordState, ShareCoordStatus, ShareSourceKind};
-        let display = DisplayBounds {x: 0, y: 0, width: 1920, height: 1080,
-            coord_space: DisplayCoordSpace::WinVirtualPx};
+        use ll_proto::{
+            ControlCoordState, ControlCoordStatus, PeerCapabilities, PeerSummary, Platform,
+            RoomCoordSnapshot, RoomPhase, ShareCoordState, ShareCoordStatus, ShareSourceKind,
+        };
+        let display = DisplayBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            coord_space: DisplayCoordSpace::WinVirtualPx,
+        };
         let mut session = RoomSession::new();
         session.phase = RoomPhase::Active;
         session.self_peer_id = Some("host".into());
         session.guard.set_hotkey_registered(true);
-        session.guard.update_pill_rect(Some(DisplayBounds { x: 780, y: 0, width: 360, height: 34, ..display }));
+        session.guard.update_pill_rect(Some(DisplayBounds {
+            x: 780,
+            y: 0,
+            width: 360,
+            height: 34,
+            ..display
+        }));
         session.local_control.mini_pill_visible = true;
         let peer = |peer_id: &str, avatar_slot| PeerSummary {
-            peer_id: peer_id.into(), avatar_slot, nickname: peer_id.into(), platform: Platform::Windows,
-            capabilities: PeerCapabilities { can_share_audio: true, can_be_controlled_km: true,
-                can_be_controlled_gamepad: false, can_decode_hevc: false, app_version: "test".into() },
-            voice_muted: true, joined_at_ms: 0,
+            peer_id: peer_id.into(),
+            avatar_slot,
+            nickname: peer_id.into(),
+            platform: Platform::Windows,
+            capabilities: PeerCapabilities {
+                can_share_audio: true,
+                can_be_controlled_km: true,
+                can_be_controlled_gamepad: false,
+                can_decode_hevc: false,
+                app_version: "test".into(),
+            },
+            voice_muted: true,
+            joined_at_ms: 0,
         };
         let coord = RoomCoordSnapshot {
-            proto_version: 1, state_epoch: 2, coordinator_peer_id: "host".into(),
+            proto_version: 1,
+            state_epoch: 2,
+            coordinator_peer_id: "host".into(),
             peers: vec![peer("host", 0), peer("controller", 1)],
-            share: ShareCoordState { status: ShareCoordStatus::Active, share_epoch: 4,
-                sharer_peer_id: Some("host".into()), source_kind: Some(ShareSourceKind::Display),
-                source_display_id: Some("D1".into()), display_width: 1920, display_height: 1080,
-                ..Default::default() },
-            control: ControlCoordState { status: ControlCoordStatus::Active,
-                host_peer_id: Some("host".into()), controller_peer_id: Some("controller".into()),
-                control_epoch: 9, granted_scope: SCOPE_KM, ..Default::default() },
+            share: ShareCoordState {
+                status: ShareCoordStatus::Active,
+                share_epoch: 4,
+                sharer_peer_id: Some("host".into()),
+                source_kind: Some(ShareSourceKind::Display),
+                source_display_id: Some("D1".into()),
+                display_width: 1920,
+                display_height: 1080,
+                ..Default::default()
+            },
+            control: ControlCoordState {
+                status: ControlCoordStatus::Active,
+                host_peer_id: Some("host".into()),
+                controller_peer_id: Some("controller".into()),
+                control_epoch: 9,
+                granted_scope: SCOPE_KM,
+                ..Default::default()
+            },
         };
-        let consent = LocalGrantConsent { host_peer_id: "host".into(), controller_peer_id: "controller".into(),
-            granted_scope: SCOPE_KM, locked_display: display, source_display_id: "D1".into(),
-            share_epoch: 4, expected_epoch: 9 };
+        let consent = LocalGrantConsent {
+            host_peer_id: "host".into(),
+            controller_peer_id: "controller".into(),
+            granted_scope: SCOPE_KM,
+            locked_display: display,
+            source_display_id: "D1".into(),
+            share_epoch: 4,
+            expected_epoch: 9,
+        };
         (session, coord, consent)
     }
 
@@ -474,83 +697,149 @@ mod tests {
 
     #[test]
     fn fresh_confirmed_host_grant_after_emergency_is_not_filtered_as_stale() {
-        let (mut session, mut coord, consent)=grant_fixture();
-        let input=MockInputInjector::default();
-        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
+        let (mut session, mut coord, consent) = grant_fixture();
+        let input = MockInputInjector::default();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
         session.apply_coord_snapshot(coord.clone());
-        let releases=session.on_emergency_hotkey();
-        release_locked(&mut session,&input,&releases).unwrap();
+        let releases = session.on_emergency_hotkey();
+        release_locked(&mut session, &input, &releases).unwrap();
         session.apply_coord_snapshot(coord.clone());
-        assert_eq!(session.coord.as_ref().unwrap().control.status,ll_proto::ControlCoordStatus::None);
-        let (fresh,_,mut new_consent)=grant_fixture();
-        new_consent.expected_epoch=11;
-        coord.control.control_epoch=11;
-        session.local_control.mini_pill_visible=true;
+        assert_eq!(
+            session.coord.as_ref().unwrap().control.status,
+            ll_proto::ControlCoordStatus::None
+        );
+        let (fresh, _, mut new_consent) = grant_fixture();
+        new_consent.expected_epoch = 11;
+        coord.control.control_epoch = 11;
+        session.local_control.mini_pill_visible = true;
         session.guard.update_pill_rect(fresh.guard.pill_rect);
-        activate_confirmed_grant(&mut session,&input,new_consent,&coord,101).unwrap();
+        activate_confirmed_grant(&mut session, &input, new_consent, &coord, 101).unwrap();
         session.apply_coord_snapshot(coord);
-        assert_eq!(session.guard.control_epoch,11);
-        assert_eq!(session.coord.as_ref().unwrap().control.status,ll_proto::ControlCoordStatus::Active);
+        assert_eq!(session.guard.control_epoch, 11);
+        assert_eq!(
+            session.coord.as_ref().unwrap().control.status,
+            ll_proto::ControlCoordStatus::Active
+        );
     }
 
     #[test]
     fn native_gate_requires_explicit_focus_and_revokes_when_pill_is_lost() {
         let (mut session, coord, consent) = grant_fixture();
         let input = MockInputInjector::default();
-        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
         session.coord = Some(coord);
         let session = RwLock::new(session);
         let peer = "controller".to_owned();
         let down = CtrlReliableMsg::Key {
-            control_epoch:9,seq:2,code:"KeyA".into(),down:true,repeat:false,smart_cross_os_map:false,
+            control_epoch: 9,
+            seq: 2,
+            code: "KeyA".into(),
+            down: true,
+            repeat: false,
+            smart_cross_os_map: false,
         };
-        handle_native_reliable_locked(&session,&input,&peer,&down,101).unwrap();
+        handle_native_reliable_locked(&session, &input, &peer, &down, 101).unwrap();
         assert!(!input.has_any_held_input());
-        handle_native_reliable_locked(&session,&input,&peer,&CtrlReliableMsg::FocusRequest{
-            control_epoch:9, focus_generation:1, seq:1, focused:true, relative_mouse:false
-        },102).unwrap();
-        handle_native_reliable_locked(&session,&input,&peer,&down,103).unwrap();
+        handle_native_reliable_locked(
+            &session,
+            &input,
+            &peer,
+            &CtrlReliableMsg::FocusRequest {
+                control_epoch: 9,
+                focus_generation: 1,
+                seq: 1,
+                focused: true,
+                relative_mouse: false,
+            },
+            102,
+        )
+        .unwrap();
+        handle_native_reliable_locked(&session, &input, &peer, &down, 103).unwrap();
         assert!(input.has_any_held_input());
         session.write().unwrap().guard.update_pill_rect(None);
-        assert!(handle_native_reliable_locked(&session,&input,&peer,&down,104).is_err());
+        assert!(handle_native_reliable_locked(&session, &input, &peer, &down, 104).is_err());
         assert!(!input.has_any_held_input());
-        assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Idle);
+        assert_eq!(
+            session.read().unwrap().guard.status,
+            ll_room::GuardStatus::Idle
+        );
     }
 
     #[test]
     fn native_gate_rejects_relative_mode_but_drops_late_pointer_movement_without_revocation() {
-        for relative in [true,false] {
+        for relative in [true, false] {
             let (mut session, coord, consent) = grant_fixture();
             let input = MockInputInjector::default();
-            activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
-            session.coord=Some(coord);
-            let session=RwLock::new(session);
-            let peer="controller".to_owned();
-            let focus=CtrlReliableMsg::FocusRequest{control_epoch:9,focus_generation:1,seq:1,focused:true,relative_mouse:false};
-            handle_native_reliable_locked(&session,&input,&peer,&focus,101).unwrap();
-            let click=CtrlReliableMsg::MouseBtn{control_epoch:9,seq:2,down:true,
-                button:ll_proto::MouseButton::Left,x_norm:0.5,y_norm:0.5};
-            handle_native_reliable_locked(&session,&input,&peer,&click,102).unwrap();
-            assert!(input.has_any_held_input());
-            let payload=if relative {ll_proto::CtrlRealtimePayload::RelDelta{dx:1,dy:1}} else {
-                ll_proto::CtrlRealtimePayload::AbsMove{x_u16:20000,y_u16:20000}
+            activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+            session.coord = Some(coord);
+            let session = RwLock::new(session);
+            let peer = "controller".to_owned();
+            let focus = CtrlReliableMsg::FocusRequest {
+                control_epoch: 9,
+                focus_generation: 1,
+                seq: 1,
+                focused: true,
+                relative_mouse: false,
             };
-            let result=handle_native_realtime_locked(&session,&input,&peer,&CtrlRealtimePacket{
-                flags:0,control_epoch:9,seq:3,payload
-            },103);
+            handle_native_reliable_locked(&session, &input, &peer, &focus, 101).unwrap();
+            let click = CtrlReliableMsg::MouseBtn {
+                control_epoch: 9,
+                seq: 2,
+                down: true,
+                button: ll_proto::MouseButton::Left,
+                x_norm: 0.5,
+                y_norm: 0.5,
+            };
+            handle_native_reliable_locked(&session, &input, &peer, &click, 102).unwrap();
+            assert!(input.has_any_held_input());
+            let payload = if relative {
+                ll_proto::CtrlRealtimePayload::RelDelta { dx: 1, dy: 1 }
+            } else {
+                ll_proto::CtrlRealtimePayload::AbsMove {
+                    x_u16: 20000,
+                    y_u16: 20000,
+                }
+            };
+            let result = handle_native_realtime_locked(
+                &session,
+                &input,
+                &peer,
+                &CtrlRealtimePacket {
+                    flags: 0,
+                    control_epoch: 9,
+                    seq: 3,
+                    payload,
+                },
+                103,
+            );
             if relative {
                 assert!(result.is_err());
                 assert!(!input.has_any_held_input());
-                assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Idle);
+                assert_eq!(
+                    session.read().unwrap().guard.status,
+                    ll_room::GuardStatus::Idle
+                );
             } else {
                 assert!(result.unwrap().is_none());
                 assert!(input.has_any_held_input());
-                assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Active);
-                let up=CtrlReliableMsg::MouseBtn{control_epoch:9,seq:4,down:false,
-                    button:ll_proto::MouseButton::Left,x_norm:0.6,y_norm:0.6};
-                handle_native_reliable_locked(&session,&input,&peer,&up,104).unwrap();
+                assert_eq!(
+                    session.read().unwrap().guard.status,
+                    ll_room::GuardStatus::Active
+                );
+                let up = CtrlReliableMsg::MouseBtn {
+                    control_epoch: 9,
+                    seq: 4,
+                    down: false,
+                    button: ll_proto::MouseButton::Left,
+                    x_norm: 0.6,
+                    y_norm: 0.6,
+                };
+                handle_native_reliable_locked(&session, &input, &peer, &up, 104).unwrap();
                 assert!(!input.has_any_held_input());
-                assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Active);
+                assert_eq!(
+                    session.read().unwrap().guard.status,
+                    ll_room::GuardStatus::Active
+                );
             }
         }
     }
@@ -559,32 +848,52 @@ mod tests {
     fn native_authoritative_pause_and_resume_use_exact_epochs() {
         let (mut session, mut coord, consent) = grant_fixture();
         let input = MockInputInjector::default();
-        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
-        session.coord=Some(coord.clone());
-        let (paused_epoch, releases)=session.guard.pause(true).unwrap();
-        release_locked(&mut session,&input,&releases).unwrap();
-        assert_eq!(paused_epoch,10);
-        assert!(!reconcile_authoritative_control(&mut session,&input,&coord).unwrap());
-        assert_eq!(session.guard.status,ll_room::GuardStatus::Paused);
-        coord.control.status=ll_proto::ControlCoordStatus::Paused;
-        coord.control.control_epoch=10;
-        assert!(!reconcile_authoritative_control(&mut session,&input,&coord).unwrap());
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+        session.coord = Some(coord.clone());
+        let (paused_epoch, releases) = session.guard.pause(true).unwrap();
+        release_locked(&mut session, &input, &releases).unwrap();
+        assert_eq!(paused_epoch, 10);
+        assert!(!reconcile_authoritative_control(&mut session, &input, &coord).unwrap());
+        assert_eq!(session.guard.status, ll_room::GuardStatus::Paused);
+        coord.control.status = ll_proto::ControlCoordStatus::Paused;
+        coord.control.control_epoch = 10;
+        assert!(!reconcile_authoritative_control(&mut session, &input, &coord).unwrap());
         session.apply_coord_snapshot(coord.clone());
-        assert_eq!(session.guard.control_epoch,10);
+        assert_eq!(session.guard.control_epoch, 10);
         assert!(session.local_control.mini_pill_visible);
-        let (_, _, mut consent)=grant_fixture();
-        consent.expected_epoch=11;
-        coord.control.status=ll_proto::ControlCoordStatus::Active;
-        coord.control.control_epoch=11;
-        activate_confirmed_grant(&mut session,&input,consent,&coord,10000).unwrap();
+        let (_, _, mut consent) = grant_fixture();
+        consent.expected_epoch = 11;
+        coord.control.status = ll_proto::ControlCoordStatus::Active;
+        coord.control.control_epoch = 11;
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 10000).unwrap();
         session.apply_coord_snapshot(coord);
-        let session=RwLock::new(session);
-        let peer="controller".into();
-        let key=CtrlReliableMsg::Key{control_epoch:11,seq:2,code:"KeyA".into(),down:true,repeat:false,smart_cross_os_map:false};
-        handle_native_reliable_locked(&session,&input,&peer,&key,10001).unwrap();
+        let session = RwLock::new(session);
+        let peer = "controller".into();
+        let key = CtrlReliableMsg::Key {
+            control_epoch: 11,
+            seq: 2,
+            code: "KeyA".into(),
+            down: true,
+            repeat: false,
+            smart_cross_os_map: false,
+        };
+        handle_native_reliable_locked(&session, &input, &peer, &key, 10001).unwrap();
         assert!(!input.has_any_held_input());
-        handle_native_reliable_locked(&session,&input,&peer,&CtrlReliableMsg::FocusRequest{control_epoch:11,focus_generation:1,seq:1,focused:true,relative_mouse:false},10002).unwrap();
-        handle_native_reliable_locked(&session,&input,&peer,&key,10003).unwrap();
+        handle_native_reliable_locked(
+            &session,
+            &input,
+            &peer,
+            &CtrlReliableMsg::FocusRequest {
+                control_epoch: 11,
+                focus_generation: 1,
+                seq: 1,
+                focused: true,
+                relative_mouse: false,
+            },
+            10002,
+        )
+        .unwrap();
+        handle_native_reliable_locked(&session, &input, &peer, &key, 10003).unwrap();
         assert!(input.has_any_held_input());
     }
 
@@ -592,143 +901,333 @@ mod tests {
     fn failed_native_release_survives_revocation_and_guard_reset_until_ack() {
         let (mut session, mut coord, consent) = grant_fixture();
         let input = MockInputInjector::default();
-        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
-        session.coord=Some(coord.clone());
-        let session=RwLock::new(session);
-        let peer="controller".into();
-        handle_native_reliable_locked(&session,&input,&peer,&CtrlReliableMsg::FocusRequest{control_epoch:9,focus_generation:1,seq:1,focused:true,relative_mouse:false},101).unwrap();
-        let key=CtrlReliableMsg::Key{control_epoch:9,seq:2,code:"KeyA".into(),down:true,repeat:false,smart_cross_os_map:false};
-        handle_native_reliable_locked(&session,&input,&peer,&key,102).unwrap();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+        session.coord = Some(coord.clone());
+        let session = RwLock::new(session);
+        let peer = "controller".into();
+        handle_native_reliable_locked(
+            &session,
+            &input,
+            &peer,
+            &CtrlReliableMsg::FocusRequest {
+                control_epoch: 9,
+                focus_generation: 1,
+                seq: 1,
+                focused: true,
+                relative_mouse: false,
+            },
+            101,
+        )
+        .unwrap();
+        let key = CtrlReliableMsg::Key {
+            control_epoch: 9,
+            seq: 2,
+            code: "KeyA".into(),
+            down: true,
+            repeat: false,
+            smart_cross_os_map: false,
+        };
+        handle_native_reliable_locked(&session, &input, &peer, &key, 102).unwrap();
         input.set_simulate_accessibility_denied(true);
-        assert!(emergency_stop(&session,&input).is_err());
+        assert!(emergency_stop(&session, &input).is_err());
         assert!(input.has_any_held_input());
         {
-            let mut s=session.write().unwrap();
-            assert_eq!(s.guard.status,ll_room::GuardStatus::Idle);
-            assert_eq!(s.pending_remote_releases,vec![ReleaseAction::KeyUp("KeyA".into())]);
+            let mut s = session.write().unwrap();
+            assert_eq!(s.guard.status, ll_room::GuardStatus::Idle);
+            assert_eq!(
+                s.pending_remote_releases,
+                vec![ReleaseAction::KeyUp("KeyA".into())]
+            );
             // The room join path replaces the guard; failed native releases
             // belong to the adapter lifetime, not the room lifetime.
-            let _=s.leave_room();
-            s.guard=ll_room::RemoteGuard::default();
-            assert_eq!(s.pending_remote_releases.len(),1);
-            let (fresh,_,mut new_consent)=grant_fixture();
-            s.phase=fresh.phase;
-            s.self_peer_id=fresh.self_peer_id;
-            s.guard=fresh.guard;
-            s.local_control=fresh.local_control;
-            new_consent.expected_epoch=12;
-            coord.control.control_epoch=12;
-            assert!(activate_confirmed_grant(&mut s,&input,new_consent,&coord,110).is_err());
-            assert_eq!(s.guard.status,ll_room::GuardStatus::Idle);
-            assert_eq!(s.pending_remote_releases.len(),1);
+            let _ = s.leave_room();
+            s.guard = ll_room::RemoteGuard::default();
+            assert_eq!(s.pending_remote_releases.len(), 1);
+            let (fresh, _, mut new_consent) = grant_fixture();
+            s.phase = fresh.phase;
+            s.self_peer_id = fresh.self_peer_id;
+            s.guard = fresh.guard;
+            s.local_control = fresh.local_control;
+            new_consent.expected_epoch = 12;
+            coord.control.control_epoch = 12;
+            assert!(activate_confirmed_grant(&mut s, &input, new_consent, &coord, 110).is_err());
+            assert_eq!(s.guard.status, ll_room::GuardStatus::Idle);
+            assert_eq!(s.pending_remote_releases.len(), 1);
         }
         input.set_simulate_accessibility_denied(false);
-        assert!(!watchdog_tick(&session,&input,120).unwrap());
+        assert!(!watchdog_tick(&session, &input, 120).unwrap());
         assert!(!input.has_any_held_input());
-        let s=session.read().unwrap();
+        let s = session.read().unwrap();
         assert!(s.pending_remote_releases.is_empty());
     }
 
     #[test]
     fn native_keyboard_modifier_allows_pointer_and_click() {
         let (mut session, coord, consent) = grant_fixture();
-        let input=MockInputInjector::default();
-        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
-        session.coord=Some(coord);
-        let session=RwLock::new(session);
-        let peer="controller".into();
-        handle_native_reliable_locked(&session,&input,&peer,&CtrlReliableMsg::FocusRequest{control_epoch:9,focus_generation:1,seq:1,focused:true,relative_mouse:false},101).unwrap();
-        let key=CtrlReliableMsg::Key{control_epoch:9,seq:2,code:"ControlLeft".into(),down:true,repeat:false,smart_cross_os_map:false};
-        handle_native_reliable_locked(&session,&input,&peer,&key,102).unwrap();
-        let move_packet=CtrlRealtimePacket{flags:0,control_epoch:9,seq:3,payload:ll_proto::CtrlRealtimePayload::AbsMove{x_u16:20000,y_u16:20000}};
-        handle_native_realtime_locked(&session,&input,&peer,&move_packet,103).unwrap();
-        for (down,seq) in [(true,4),(false,5)] {
-            let click=CtrlReliableMsg::MouseBtn{control_epoch:9,seq,down,button:ll_proto::MouseButton::Left,x_norm:0.5,y_norm:0.5};
-            handle_native_reliable_locked(&session,&input,&peer,&click,104).unwrap();
+        let input = MockInputInjector::default();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+        session.coord = Some(coord);
+        let session = RwLock::new(session);
+        let peer = "controller".into();
+        handle_native_reliable_locked(
+            &session,
+            &input,
+            &peer,
+            &CtrlReliableMsg::FocusRequest {
+                control_epoch: 9,
+                focus_generation: 1,
+                seq: 1,
+                focused: true,
+                relative_mouse: false,
+            },
+            101,
+        )
+        .unwrap();
+        let key = CtrlReliableMsg::Key {
+            control_epoch: 9,
+            seq: 2,
+            code: "ControlLeft".into(),
+            down: true,
+            repeat: false,
+            smart_cross_os_map: false,
+        };
+        handle_native_reliable_locked(&session, &input, &peer, &key, 102).unwrap();
+        let move_packet = CtrlRealtimePacket {
+            flags: 0,
+            control_epoch: 9,
+            seq: 3,
+            payload: ll_proto::CtrlRealtimePayload::AbsMove {
+                x_u16: 20000,
+                y_u16: 20000,
+            },
+        };
+        handle_native_realtime_locked(&session, &input, &peer, &move_packet, 103).unwrap();
+        for (down, seq) in [(true, 4), (false, 5)] {
+            let click = CtrlReliableMsg::MouseBtn {
+                control_epoch: 9,
+                seq,
+                down,
+                button: ll_proto::MouseButton::Left,
+                x_norm: 0.5,
+                y_norm: 0.5,
+            };
+            handle_native_reliable_locked(&session, &input, &peer, &click, 104).unwrap();
         }
         assert!(input.has_any_held_input());
-        assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Active);
-        emergency_stop(&session,&input).unwrap();
+        assert_eq!(
+            session.read().unwrap().guard.status,
+            ll_room::GuardStatus::Active
+        );
+        emergency_stop(&session, &input).unwrap();
         assert!(!input.has_any_held_input());
     }
 
     #[test]
     fn native_late_packet_cannot_extend_remote_lease_before_watchdog_tick() {
         let (mut session, coord, consent) = grant_fixture();
-        let input=MockInputInjector::default();
-        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
-        session.coord=Some(coord);
-        let session=RwLock::new(session);
-        let peer="controller".into();
-        handle_native_reliable_locked(&session,&input,&peer,&CtrlReliableMsg::FocusRequest{control_epoch:9,focus_generation:1,seq:1,focused:true,relative_mouse:false},101).unwrap();
-        let key=CtrlReliableMsg::Key{control_epoch:9,seq:2,code:"KeyA".into(),down:true,repeat:false,smart_cross_os_map:false};
-        handle_native_reliable_locked(&session,&input,&peer,&key,102).unwrap();
-        let ping=CtrlRealtimePacket{flags:2,control_epoch:9,seq:3,payload:ll_proto::CtrlRealtimePayload::Ping{sent_ts_ms:2102}};
-        assert!(handle_native_realtime_locked(&session,&input,&peer,&ping,2102).is_err());
+        let input = MockInputInjector::default();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+        session.coord = Some(coord);
+        let session = RwLock::new(session);
+        let peer = "controller".into();
+        handle_native_reliable_locked(
+            &session,
+            &input,
+            &peer,
+            &CtrlReliableMsg::FocusRequest {
+                control_epoch: 9,
+                focus_generation: 1,
+                seq: 1,
+                focused: true,
+                relative_mouse: false,
+            },
+            101,
+        )
+        .unwrap();
+        let key = CtrlReliableMsg::Key {
+            control_epoch: 9,
+            seq: 2,
+            code: "KeyA".into(),
+            down: true,
+            repeat: false,
+            smart_cross_os_map: false,
+        };
+        handle_native_reliable_locked(&session, &input, &peer, &key, 102).unwrap();
+        let ping = CtrlRealtimePacket {
+            flags: 2,
+            control_epoch: 9,
+            seq: 3,
+            payload: ll_proto::CtrlRealtimePayload::Ping { sent_ts_ms: 2102 },
+        };
+        assert!(handle_native_realtime_locked(&session, &input, &peer, &ping, 2102).is_err());
         assert!(!input.has_any_held_input());
-        assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Idle);
+        assert_eq!(
+            session.read().unwrap().guard.status,
+            ll_room::GuardStatus::Idle
+        );
     }
 
     #[test]
     fn native_focus_ack_and_generation_fence_reject_delayed_input() {
-        let (mut session, coord, consent)=grant_fixture();
-        let input=MockInputInjector::default();
-        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
-        session.coord=Some(coord);
-        let session=RwLock::new(session);
-        let peer="controller".into();
-        let request=|focus_generation,seq,focused|CtrlReliableMsg::FocusRequest{control_epoch:9,focus_generation,seq,focused,relative_mouse:false};
-        let key=|seq|CtrlReliableMsg::Key{control_epoch:9,seq,code:"KeyA".into(),down:true,repeat:false,smart_cross_os_map:false};
-        let legacy=CtrlReliableMsg::FocusState{control_epoch:9,focused:true,relative_mouse:false};
-        assert!(handle_native_reliable_locked(&session,&input,&peer,&legacy,101).unwrap().is_none());
-        handle_native_reliable_locked(&session,&input,&peer,&key(11),101).unwrap();
+        let (mut session, coord, consent) = grant_fixture();
+        let input = MockInputInjector::default();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+        session.coord = Some(coord);
+        let session = RwLock::new(session);
+        let peer = "controller".into();
+        let request = |focus_generation, seq, focused| CtrlReliableMsg::FocusRequest {
+            control_epoch: 9,
+            focus_generation,
+            seq,
+            focused,
+            relative_mouse: false,
+        };
+        let key = |seq| CtrlReliableMsg::Key {
+            control_epoch: 9,
+            seq,
+            code: "KeyA".into(),
+            down: true,
+            repeat: false,
+            smart_cross_os_map: false,
+        };
+        let legacy = CtrlReliableMsg::FocusState {
+            control_epoch: 9,
+            focused: true,
+            relative_mouse: false,
+        };
+        assert!(
+            handle_native_reliable_locked(&session, &input, &peer, &legacy, 101)
+                .unwrap()
+                .is_none()
+        );
+        handle_native_reliable_locked(&session, &input, &peer, &key(11), 101).unwrap();
         assert!(!input.has_any_held_input());
-        assert_eq!(handle_native_reliable_locked(&session,&input,&peer,&request(1,10,true),102).unwrap(),
-            Some(CtrlReliableMsg::FocusAck{control_epoch:9,focus_generation:1,focused:true}));
-        handle_native_reliable_locked(&session,&input,&peer,&key(11),103).unwrap();
+        assert_eq!(
+            handle_native_reliable_locked(&session, &input, &peer, &request(1, 10, true), 102)
+                .unwrap(),
+            Some(CtrlReliableMsg::FocusAck {
+                control_epoch: 9,
+                focus_generation: 1,
+                focused: true
+            })
+        );
+        handle_native_reliable_locked(&session, &input, &peer, &key(11), 103).unwrap();
         assert!(input.has_any_held_input());
-        assert_eq!(handle_native_reliable_locked(&session,&input,&peer,&request(2,20,false),104).unwrap(),
-            Some(CtrlReliableMsg::FocusAck{control_epoch:9,focus_generation:2,focused:false}));
+        assert_eq!(
+            handle_native_reliable_locked(&session, &input, &peer, &request(2, 20, false), 104)
+                .unwrap(),
+            Some(CtrlReliableMsg::FocusAck {
+                control_epoch: 9,
+                focus_generation: 2,
+                focused: false
+            })
+        );
         assert!(!input.has_any_held_input());
-        assert!(handle_native_reliable_locked(&session,&input,&peer,&request(1,10,true),105).unwrap().is_none());
-        assert_eq!(handle_native_reliable_locked(&session,&input,&peer,&request(3,30,true),106).unwrap(),
-            Some(CtrlReliableMsg::FocusAck{control_epoch:9,focus_generation:3,focused:true}));
-        handle_native_reliable_locked(&session,&input,&peer,&key(11),107).unwrap();
+        assert!(
+            handle_native_reliable_locked(&session, &input, &peer, &request(1, 10, true), 105)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            handle_native_reliable_locked(&session, &input, &peer, &request(3, 30, true), 106)
+                .unwrap(),
+            Some(CtrlReliableMsg::FocusAck {
+                control_epoch: 9,
+                focus_generation: 3,
+                focused: true
+            })
+        );
+        handle_native_reliable_locked(&session, &input, &peer, &key(11), 107).unwrap();
         assert!(!input.has_any_held_input());
-        let stale_move=CtrlRealtimePacket{flags:0,control_epoch:9,seq:29,payload:ll_proto::CtrlRealtimePayload::AbsMove{x_u16:20000,y_u16:20000}};
-        let before=input.events().len();
-        handle_native_realtime_locked(&session,&input,&peer,&stale_move,108).unwrap();
-        assert_eq!(input.events().len(),before);
-        let ping=|flags,seq|CtrlRealtimePacket{flags,control_epoch:9,seq,payload:ll_proto::CtrlRealtimePayload::Ping{sent_ts_ms:0}};
-        assert!(handle_native_realtime_locked(&session,&input,&peer,&ping(0,31),109).unwrap().is_none());
-        assert!(matches!(handle_native_realtime_locked(&session,&input,&peer,&ping(2,32),110).unwrap(),Some(GuardAction::Pong{..})));
-        handle_native_reliable_locked(&session,&input,&peer,&key(33),111).unwrap();
+        let stale_move = CtrlRealtimePacket {
+            flags: 0,
+            control_epoch: 9,
+            seq: 29,
+            payload: ll_proto::CtrlRealtimePayload::AbsMove {
+                x_u16: 20000,
+                y_u16: 20000,
+            },
+        };
+        let before = input.events().len();
+        handle_native_realtime_locked(&session, &input, &peer, &stale_move, 108).unwrap();
+        assert_eq!(input.events().len(), before);
+        let ping = |flags, seq| CtrlRealtimePacket {
+            flags,
+            control_epoch: 9,
+            seq,
+            payload: ll_proto::CtrlRealtimePayload::Ping { sent_ts_ms: 0 },
+        };
+        assert!(
+            handle_native_realtime_locked(&session, &input, &peer, &ping(0, 31), 109)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            handle_native_realtime_locked(&session, &input, &peer, &ping(2, 32), 110).unwrap(),
+            Some(GuardAction::Pong { .. })
+        ));
+        handle_native_reliable_locked(&session, &input, &peer, &key(33), 111).unwrap();
         assert!(input.has_any_held_input());
         input.set_simulate_accessibility_denied(true);
-        assert!(handle_native_reliable_locked(&session,&input,&peer,&request(4,40,false),112).is_err());
-        assert_eq!(session.read().unwrap().guard.status,ll_room::GuardStatus::Idle);
-        assert_eq!(session.read().unwrap().pending_remote_releases.len(),1);
+        assert!(handle_native_reliable_locked(
+            &session,
+            &input,
+            &peer,
+            &request(4, 40, false),
+            112
+        )
+        .is_err());
+        assert_eq!(
+            session.read().unwrap().guard.status,
+            ll_room::GuardStatus::Idle
+        );
+        assert_eq!(session.read().unwrap().pending_remote_releases.len(), 1);
         input.set_simulate_accessibility_denied(false);
-        watchdog_tick(&session,&input,120).unwrap();
+        watchdog_tick(&session, &input, 120).unwrap();
         assert!(!input.has_any_held_input());
     }
 
     #[test]
     fn native_host_validates_platform_mapping_and_unknown_keys_before_ledger() {
-        let (mut session, coord, consent)=grant_fixture();
-        let input=MockInputInjector::default();
-        activate_confirmed_grant(&mut session,&input,consent,&coord,100).unwrap();
-        session.coord=Some(coord);
-        let session=RwLock::new(session);
-        let peer="controller".into();
-        handle_native_reliable_locked(&session,&input,&peer,&CtrlReliableMsg::FocusRequest{control_epoch:9,focus_generation:1,seq:1,focused:true,relative_mouse:false},101).unwrap();
-        let key=|code: &str,seq,down| CtrlReliableMsg::Key{ control_epoch:9,seq,code:code.into(),down,repeat:false,smart_cross_os_map:true };
-        let before=input.events().len();
-        handle_native_reliable_locked(&session,&input,&peer,&key("NotARealKey",2,true),102).unwrap();
-        assert_eq!(input.events().len(),before);
-        handle_native_reliable_locked(&session,&input,&peer,&key("MetaLeft",3,true),103).unwrap();
-        assert!(matches!(input.events().last(), Some(ll_input::RecordedInputEvent::KeyEvent{mapped_code,smart_cross_os_map:false,..}) if mapped_code=="MetaLeft"));
-        handle_native_reliable_locked(&session,&input,&peer,&key("MetaLeft",4,false),104).unwrap();
+        let (mut session, coord, consent) = grant_fixture();
+        let input = MockInputInjector::default();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+        session.coord = Some(coord);
+        let session = RwLock::new(session);
+        let peer = "controller".into();
+        handle_native_reliable_locked(
+            &session,
+            &input,
+            &peer,
+            &CtrlReliableMsg::FocusRequest {
+                control_epoch: 9,
+                focus_generation: 1,
+                seq: 1,
+                focused: true,
+                relative_mouse: false,
+            },
+            101,
+        )
+        .unwrap();
+        let key = |code: &str, seq, down| CtrlReliableMsg::Key {
+            control_epoch: 9,
+            seq,
+            code: code.into(),
+            down,
+            repeat: false,
+            smart_cross_os_map: true,
+        };
+        let before = input.events().len();
+        handle_native_reliable_locked(&session, &input, &peer, &key("NotARealKey", 2, true), 102)
+            .unwrap();
+        assert_eq!(input.events().len(), before);
+        handle_native_reliable_locked(&session, &input, &peer, &key("MetaLeft", 3, true), 103)
+            .unwrap();
+        assert!(
+            matches!(input.events().last(), Some(ll_input::RecordedInputEvent::KeyEvent{mapped_code,smart_cross_os_map:false,..}) if mapped_code=="MetaLeft")
+        );
+        handle_native_reliable_locked(&session, &input, &peer, &key("MetaLeft", 4, false), 104)
+            .unwrap();
         assert!(!input.has_any_held_input());
     }
 
@@ -740,14 +1239,30 @@ mod tests {
         let epoch = {
             let mut s = session.write().unwrap();
             s.guard.set_hotkey_registered(true);
-            s.guard.activate(peer.clone(), SCOPE_KM, SCOPE_KM, Some(DisplayBounds {
-                x: 0, y: 0, width: 1920, height: 1080,
-                coord_space: DisplayCoordSpace::WinVirtualPx
-            }), 10).unwrap().0
+            s.guard
+                .activate(
+                    peer.clone(),
+                    SCOPE_KM,
+                    SCOPE_KM,
+                    Some(DisplayBounds {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        coord_space: DisplayCoordSpace::WinVirtualPx,
+                    }),
+                    10,
+                )
+                .unwrap()
+                .0
         };
         let key = CtrlReliableMsg::Key {
-            control_epoch: epoch, seq: 1, code: "KeyA".to_owned(), down: true,
-            repeat: false, smart_cross_os_map: false,
+            control_epoch: epoch,
+            seq: 1,
+            code: "KeyA".to_owned(),
+            down: true,
+            repeat: false,
+            smart_cross_os_map: false,
         };
         handle_reliable_locked(&session, &injector, &peer, &key, 11).unwrap();
         assert!(injector.has_any_held_input());
@@ -766,14 +1281,30 @@ mod tests {
             let epoch = {
                 let mut s = session.write().unwrap();
                 s.guard.set_hotkey_registered(true);
-                s.guard.activate(peer.clone(), SCOPE_KM, SCOPE_KM, Some(DisplayBounds {
-                    x: 0, y: 0, width: 1920, height: 1080,
-                    coord_space: DisplayCoordSpace::WinVirtualPx
-                }), 10).unwrap().0
+                s.guard
+                    .activate(
+                        peer.clone(),
+                        SCOPE_KM,
+                        SCOPE_KM,
+                        Some(DisplayBounds {
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                            coord_space: DisplayCoordSpace::WinVirtualPx,
+                        }),
+                        10,
+                    )
+                    .unwrap()
+                    .0
             };
             let key = CtrlReliableMsg::Key {
-                control_epoch: epoch, seq: 1, code: "KeyA".to_owned(), down: true,
-                repeat: false, smart_cross_os_map: false,
+                control_epoch: epoch,
+                seq: 1,
+                code: "KeyA".to_owned(),
+                down: true,
+                repeat: false,
+                smart_cross_os_map: false,
             };
             let barrier = std::sync::Barrier::new(2);
             std::thread::scope(|scope| {
@@ -796,16 +1327,39 @@ mod tests {
         let epoch = {
             let mut s = session.write().unwrap();
             s.guard.set_hotkey_registered(true);
-            s.guard.activate(peer.clone(), SCOPE_KM, SCOPE_KM, Some(DisplayBounds {
-                x: 0, y: 0, width: 1920, height: 1080,
-                coord_space: DisplayCoordSpace::WinVirtualPx
-            }), 10).unwrap().0
+            s.guard
+                .activate(
+                    peer.clone(),
+                    SCOPE_KM,
+                    SCOPE_KM,
+                    Some(DisplayBounds {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        coord_space: DisplayCoordSpace::WinVirtualPx,
+                    }),
+                    10,
+                )
+                .unwrap()
+                .0
         };
         injector.set_simulate_accessibility_denied(true);
-        assert!(handle_reliable_locked(&session, &injector, &peer, &CtrlReliableMsg::Key {
-            control_epoch: epoch, seq: 1, code: "KeyA".to_owned(), down: true,
-            repeat: false, smart_cross_os_map: false,
-        }, 12).is_err());
+        assert!(handle_reliable_locked(
+            &session,
+            &injector,
+            &peer,
+            &CtrlReliableMsg::Key {
+                control_epoch: epoch,
+                seq: 1,
+                code: "KeyA".to_owned(),
+                down: true,
+                repeat: false,
+                smart_cross_os_map: false,
+            },
+            12
+        )
+        .is_err());
         let s = session.read().unwrap();
         assert_eq!(s.guard.status, ll_room::GuardStatus::Idle);
         assert!(!s.guard.host_hotkey_registered);

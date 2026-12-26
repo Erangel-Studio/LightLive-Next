@@ -7,7 +7,9 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use ll_proto::ports::CaptureSourceInfo;
-use ll_proto::{DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, QualityPresetId, ShareSourceKind};
+use ll_proto::{
+    DisplayBounds, DisplayCoordSpace, ErrorCode, LlError, QualityPresetId, ShareSourceKind,
+};
 
 use crate::backend::{
     fit_source_dimensions_to_preset, CaptureEvent, CaptureEventCallback, CaptureOsBackend,
@@ -318,10 +320,9 @@ impl CaptureOsBackend for MockCaptureBackend {
         }
 
         let found = {
-            let sources = self
-                .sources
-                .read()
-                .map_err(|_| LlError::with_detail(ErrorCode::Internal, "mock sources lock poisoned"))?;
+            let sources = self.sources.read().map_err(|_| {
+                LlError::with_detail(ErrorCode::Internal, "mock sources lock poisoned")
+            })?;
             sources
                 .iter()
                 .find(|s| s.kind == source_kind && s.id == source_id)
@@ -336,10 +337,9 @@ impl CaptureOsBackend for MockCaptureBackend {
         };
 
         {
-            let mut active = self
-                .active
-                .write()
-                .map_err(|_| LlError::with_detail(ErrorCode::Internal, "mock active lock poisoned"))?;
+            let mut active = self.active.write().map_err(|_| {
+                LlError::with_detail(ErrorCode::Internal, "mock active lock poisoned")
+            })?;
             *active = Some(ActiveMockSession {
                 source: source.clone(),
                 preset,

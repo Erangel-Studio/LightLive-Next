@@ -142,7 +142,10 @@ impl RoomSession {
     pub fn accept_confirmed_local_grant(&mut self, epoch: ll_proto::ControlEpoch) {
         if self.guard.status == crate::remote_guard::GuardStatus::Active
             && self.guard.control_epoch == epoch
-            && self.disconnected_control_epoch.is_none_or(|old| epoch > old) {
+            && self
+                .disconnected_control_epoch
+                .is_none_or(|old| epoch > old)
+        {
             self.awaiting_fresh_control_request = false;
             self.disconnected_control_epoch = None;
         }

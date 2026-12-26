@@ -103,7 +103,13 @@ impl<B: CaptureOsBackend> CaptureManager<B> {
     /// Enable preview only for the currently authorized native source.
     pub fn enable_local_preview(&self, epoch: u32, kind: ShareSourceKind, source_id: &str) {
         if let Ok(mut guard) = self.state.write() {
-            if epoch != 0 && guard.generation != 0 && guard.active_source.as_ref().is_some_and(|s| s.kind == kind && s.id == source_id) {
+            if epoch != 0
+                && guard.generation != 0
+                && guard
+                    .active_source
+                    .as_ref()
+                    .is_some_and(|s| s.kind == kind && s.id == source_id)
+            {
                 guard.local_preview.enable(epoch);
             }
         }
@@ -164,7 +170,9 @@ impl<B: CaptureOsBackend> CaptureManager<B> {
 
 #[async_trait]
 impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
-    fn active_capture_source(&self) -> Option<CaptureSourceInfo> { self.active_source() }
+    fn active_capture_source(&self) -> Option<CaptureSourceInfo> {
+        self.active_source()
+    }
 
     async fn list_sources(&self) -> Result<Vec<CaptureSourceInfo>, LlError> {
         let sources = self.backend.list_sources().await?;
@@ -511,8 +519,16 @@ mod tests {
 
     #[tokio::test]
     async fn local_preview_requires_active_source_and_clears_at_switch_stop_and_close() {
-        let manager = CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
-        manager.start_capture(ShareSourceKind::Display, "display:win-primary", QualityPresetId::Saver720p30).await.unwrap();
+        let manager =
+            CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        manager
+            .start_capture(
+                ShareSourceKind::Display,
+                "display:win-primary",
+                QualityPresetId::Saver720p30,
+            )
+            .await
+            .unwrap();
         manager.backend().emit_synthetic_frame();
         assert!(manager.local_preview_packet(7).is_none());
         manager.enable_local_preview(7, ShareSourceKind::Display, "wrong-id");
@@ -522,7 +538,14 @@ mod tests {
         assert!(manager.local_preview_packet(7).is_some()); // static initial frame suffices.
         assert!(manager.local_preview_packet(8).is_none());
 
-        manager.start_capture(ShareSourceKind::Window, "window:game-1001", QualityPresetId::Saver720p30).await.unwrap();
+        manager
+            .start_capture(
+                ShareSourceKind::Window,
+                "window:game-1001",
+                QualityPresetId::Saver720p30,
+            )
+            .await
+            .unwrap();
         assert!(manager.local_preview_packet(7).is_none());
         manager.enable_local_preview(8, ShareSourceKind::Window, "window:game-1001");
         manager.backend().emit_synthetic_frame();
@@ -530,7 +553,14 @@ mod tests {
         manager.backend().simulate_source_closed("window:game-1001");
         assert!(manager.local_preview_packet(8).is_none());
 
-        manager.start_capture(ShareSourceKind::Display, "display:win-primary", QualityPresetId::Saver720p30).await.unwrap();
+        manager
+            .start_capture(
+                ShareSourceKind::Display,
+                "display:win-primary",
+                QualityPresetId::Saver720p30,
+            )
+            .await
+            .unwrap();
         manager.enable_local_preview(9, ShareSourceKind::Display, "display:win-primary");
         manager.backend().emit_synthetic_frame();
         assert!(manager.local_preview_packet(9).is_some());

@@ -11,7 +11,7 @@ use crate::types::{
     DisplayBounds, MediaStatsSummary, MicPermState, PeerId, QualityPresetId, ShareSourceKind,
     UpdateChannel, UpdateManifest,
 };
-use crate::wire::{CtrlReliableMsg, CtrlRealtimePacket, MouseButton, VideoFramePacket};
+use crate::wire::{CtrlRealtimePacket, CtrlReliableMsg, MouseButton, VideoFramePacket};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,7 +70,9 @@ pub trait AudioPipelinePort: Send + Sync {
 #[async_trait]
 pub trait VideoCapturePort: Send + Sync {
     /// Exact currently captured source; never infer a window from the display list.
-    fn active_capture_source(&self) -> Option<CaptureSourceInfo> { None }
+    fn active_capture_source(&self) -> Option<CaptureSourceInfo> {
+        None
+    }
     async fn list_sources(&self) -> Result<Vec<CaptureSourceInfo>, LlError>;
     async fn start_capture(
         &self,
@@ -107,8 +109,11 @@ pub trait MediaEnginePort: Send + Sync {
         mime: &str,
         bytes: &[u8],
     ) -> Result<(), LlError>;
-    async fn send_ctrl_reliable(&self, peer_id: &PeerId, msg: &CtrlReliableMsg)
-        -> Result<(), LlError>;
+    async fn send_ctrl_reliable(
+        &self,
+        peer_id: &PeerId,
+        msg: &CtrlReliableMsg,
+    ) -> Result<(), LlError>;
     async fn send_ctrl_realtime(
         &self,
         peer_id: &PeerId,

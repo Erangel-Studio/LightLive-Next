@@ -37,8 +37,15 @@ pub enum ReleaseAction {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GuardAction {
     Release(Vec<ReleaseAction>),
-    MoveAbs { px: i32, py: i32, bounds: DisplayBounds },
-    MoveRel { dx: i16, dy: i16 },
+    MoveAbs {
+        px: i32,
+        py: i32,
+        bounds: DisplayBounds,
+    },
+    MoveRel {
+        dx: i16,
+        dy: i16,
+    },
     MouseBtn {
         px: i32,
         py: i32,
@@ -59,7 +66,11 @@ pub enum GuardAction {
         smart_cross_os_map: bool,
     },
     ImeCommit(String),
-    Pong { control_epoch: ControlEpoch, seq: u32, sent_ts_ms: u32 },
+    Pong {
+        control_epoch: ControlEpoch,
+        seq: u32,
+        sent_ts_ms: u32,
+    },
     Gamepad {
         slot: u8,
         buttons: u16,
@@ -240,12 +251,21 @@ impl RemoteGuard {
             return Err(LlError::new(ErrorCode::CtrlHotkeyConflict));
         }
         // Invariant 2: No privilege escalation
-        if requested_scope & !(SCOPE_KM | ll_proto::SCOPE_GAMEPAD) != 0 || granted_scope == SCOPE_NONE || (granted_scope & !requested_scope) != 0 {
+        if requested_scope & !(SCOPE_KM | ll_proto::SCOPE_GAMEPAD) != 0
+            || granted_scope == SCOPE_NONE
+            || (granted_scope & !requested_scope) != 0
+        {
             return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation));
         }
         // Keyboard+Mouse requires a locked single full display
-        if (granted_scope & SCOPE_KM) != 0 && !locked_display.is_some_and(|r| r.width > 0 && r.height > 0
-            && r.x.checked_add(r.width - 1).is_some() && r.y.checked_add(r.height - 1).is_some()) {
+        if (granted_scope & SCOPE_KM) != 0
+            && !locked_display.is_some_and(|r| {
+                r.width > 0
+                    && r.height > 0
+                    && r.x.checked_add(r.width - 1).is_some()
+                    && r.y.checked_add(r.height - 1).is_some()
+            })
+        {
             return Err(LlError::new(ErrorCode::CtrlWindowOnlyDeny));
         }
 
@@ -266,7 +286,10 @@ impl RemoteGuard {
     }
 
     /// Host-only pause: increments epoch, drains pressed keys/buttons, drops further inputs.
-    pub fn pause(&mut self, is_local_host: bool) -> Result<(ControlEpoch, Vec<ReleaseAction>), LlError> {
+    pub fn pause(
+        &mut self,
+        is_local_host: bool,
+    ) -> Result<(ControlEpoch, Vec<ReleaseAction>), LlError> {
         if !is_local_host {
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
@@ -281,11 +304,7 @@ impl RemoteGuard {
 
     /// Host-only resume: increments epoch and RESETS two-phase watchdog timers so resuming
     /// after a long pause never immediately triggers HeartbeatTimeout.
-    pub fn resume(
-        &mut self,
-        is_local_host: bool,
-        now_ms: u64,
-    ) -> Result<ControlEpoch, LlError> {
+    pub fn resume(&mut self, is_local_host: bool, now_ms: u64) -> Result<ControlEpoch, LlError> {
         if !is_local_host {
             return Err(LlError::new(ErrorCode::CtrlHostOnly));
         }
@@ -314,12 +333,24 @@ impl RemoteGuard {
     /// Apply a new authenticated focus generation, which always flushes any
     /// prior input state before the caller acknowledges the new lease. Reject
     /// replayed/wrapped generations/sequences; the next epoch resets fences.
-    pub fn apply_native_focus_request(&mut self, peer: &PeerId, epoch: ControlEpoch,
-        generation: u64, seq: u32, focused: bool) -> Option<Vec<ReleaseAction>> {
-        if self.status != GuardStatus::Active || !self.host_hotkey_registered
-            || self.controller_peer_id.as_ref() != Some(peer) || epoch != self.control_epoch
-            || generation == 0 || self.native_focus_generation.is_some_and(|prev| generation <= prev)
-            || self.reliable_seq.is_some_and(|prev| seq <= prev) {
+    pub fn apply_native_focus_request(
+        &mut self,
+        peer: &PeerId,
+        epoch: ControlEpoch,
+        generation: u64,
+        seq: u32,
+        focused: bool,
+    ) -> Option<Vec<ReleaseAction>> {
+        if self.status != GuardStatus::Active
+            || !self.host_hotkey_registered
+            || self.controller_peer_id.as_ref() != Some(peer)
+            || epoch != self.control_epoch
+            || generation == 0
+            || self
+                .native_focus_generation
+                .is_some_and(|prev| generation <= prev)
+            || self.reliable_seq.is_some_and(|prev| seq <= prev)
+        {
             return None;
         }
         self.native_focus_generation = Some(generation);
@@ -411,21 +442,40 @@ impl RemoteGuard {
             return None;
         }
 
-        if let CtrlReliableMsg::FocusState { control_epoch, focused, .. } = msg {
-            if *control_epoch != self.control_epoch { return None; }
+        if let CtrlReliableMsg::FocusState {
+            control_epoch,
+            focused,
+            ..
+        } = msg
+        {
+            if *control_epoch != self.control_epoch {
+                return None;
+            }
             self.controller_blurred = !focused;
             return (!focused).then(|| GuardAction::Release(self.drain_remote_inputs()));
         }
-        if self.controller_blurred { return None; }
+        if self.controller_blurred {
+            return None;
+        }
         if self.native_focus_generation.is_some() {
             let (epoch, seq) = match msg {
-                CtrlReliableMsg::Key { control_epoch, seq, .. }
-                | CtrlReliableMsg::MouseBtn { control_epoch, seq, .. }
-                | CtrlReliableMsg::Wheel { control_epoch, seq, .. }
-                | CtrlReliableMsg::ImeCommit { control_epoch, seq, .. } => (*control_epoch, *seq),
+                CtrlReliableMsg::Key {
+                    control_epoch, seq, ..
+                }
+                | CtrlReliableMsg::MouseBtn {
+                    control_epoch, seq, ..
+                }
+                | CtrlReliableMsg::Wheel {
+                    control_epoch, seq, ..
+                }
+                | CtrlReliableMsg::ImeCommit {
+                    control_epoch, seq, ..
+                } => (*control_epoch, *seq),
                 _ => return None,
             };
-            if epoch != self.control_epoch || !SeqTracker::accept(&mut self.reliable_seq, seq) { return None; }
+            if epoch != self.control_epoch || !SeqTracker::accept(&mut self.reliable_seq, seq) {
+                return None;
+            }
         }
 
         match msg {
@@ -440,8 +490,13 @@ impl RemoteGuard {
                     return None;
                 }
                 // Web physical key names are bounded ASCII identifiers.
-                if code.is_empty() || code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric())
-                    || (*down && self.pressed.keys.len() >= 128 && !self.pressed.keys.contains(code)) {
+                if code.is_empty()
+                    || code.len() > 64
+                    || !code.bytes().all(|b| b.is_ascii_alphanumeric())
+                    || (*down
+                        && self.pressed.keys.len() >= 128
+                        && !self.pressed.keys.contains(code))
+                {
                     return None;
                 }
                 if *down {
@@ -468,7 +523,9 @@ impl RemoteGuard {
                 if *control_epoch != self.control_epoch || (self.granted_scope & SCOPE_KM) == 0 {
                     return None;
                 }
-                if !x_norm.is_finite() || !y_norm.is_finite() { return None; }
+                if !x_norm.is_finite() || !y_norm.is_finite() {
+                    return None;
+                }
                 let bounds = self.locked_display?;
                 let (px, py) = bounds.map_normalized(*x_norm, *y_norm);
                 // Invariant 5: Reject all clicks hitting expanded 34px pill area (+4px)
@@ -504,13 +561,17 @@ impl RemoteGuard {
                 if *control_epoch != self.control_epoch || (self.granted_scope & SCOPE_KM) == 0 {
                     return None;
                 }
-                if !x_norm.is_finite() || !y_norm.is_finite() { return None; }
+                if !x_norm.is_finite() || !y_norm.is_finite() {
+                    return None;
+                }
                 let bounds = self.locked_display?;
                 let (px, py) = bounds.map_normalized(*x_norm, *y_norm);
                 if self.hits_pill(px, py) {
                     return None;
                 }
-                if !dx.is_finite() || !dy.is_finite() { return None; }
+                if !dx.is_finite() || !dy.is_finite() {
+                    return None;
+                }
                 self.refresh_heartbeat(now_ms);
                 Some(GuardAction::Wheel {
                     px,
@@ -535,7 +596,10 @@ impl RemoteGuard {
                 self.refresh_heartbeat(now_ms);
                 Some(GuardAction::ImeCommit(text.clone()))
             }
-            CtrlReliableMsg::FocusState { .. } | CtrlReliableMsg::FocusRequest { .. } | CtrlReliableMsg::FocusAck { .. } | CtrlReliableMsg::ViewerQualityPref { .. } => None,
+            CtrlReliableMsg::FocusState { .. }
+            | CtrlReliableMsg::FocusRequest { .. }
+            | CtrlReliableMsg::FocusAck { .. }
+            | CtrlReliableMsg::ViewerQualityPref { .. } => None,
         }
     }
 
@@ -570,7 +634,9 @@ impl RemoteGuard {
                 CtrlRealtimePayload::Ping { .. } => {
                     // A stale standby heartbeat cannot extend a focused-input lease.
                     let focused = pkt.flags & 0x02 != 0;
-                    if focused == self.controller_blurred || self.focus_seq_floor.is_some_and(|floor| pkt.seq <= floor) {
+                    if focused == self.controller_blurred
+                        || self.focus_seq_floor.is_some_and(|floor| pkt.seq <= floor)
+                    {
                         return None;
                     }
                 }
@@ -664,21 +730,49 @@ mod tests {
 
     #[test]
     fn overdue_messages_revoke_before_renewing_heartbeat() {
-        let peer="peerB".to_owned();
-        for reliable in [true,false] {
-            let mut g=RemoteGuard::new();
+        let peer = "peerB".to_owned();
+        for reliable in [true, false] {
+            let mut g = RemoteGuard::new();
             g.set_hotkey_registered(true);
-            let (ep,_)=g.activate(peer.clone(),SCOPE_KM,SCOPE_KM,Some(display_mac()),100).unwrap();
-            let key=CtrlReliableMsg::Key{control_epoch:ep,seq:1,code:"KeyA".into(),down:true,repeat:false,smart_cross_os_map:false};
-            assert!(matches!(g.handle_reliable(&peer,&key,101),Some(GuardAction::Key{down:true,..})));
-            let now=101+CTRL_WATCHDOG_MS;
-            let action=if reliable {g.handle_reliable(&peer,&key,now)} else {
-                g.handle_realtime(&peer,&CtrlRealtimePacket{flags:0,control_epoch:ep,seq:2,payload:CtrlRealtimePayload::Ping{sent_ts_ms:0}},now)
+            let (ep, _) = g
+                .activate(peer.clone(), SCOPE_KM, SCOPE_KM, Some(display_mac()), 100)
+                .unwrap();
+            let key = CtrlReliableMsg::Key {
+                control_epoch: ep,
+                seq: 1,
+                code: "KeyA".into(),
+                down: true,
+                repeat: false,
+                smart_cross_os_map: false,
             };
-            assert_eq!(action,Some(GuardAction::Release(vec![ReleaseAction::KeyUp("KeyA".into())])));
-            assert_eq!(g.status,GuardStatus::Idle);
-            let revoked_epoch=g.control_epoch;
-            assert_eq!(g.revoke(RevokeReason::EmergencyHotkey).0,revoked_epoch);
+            assert!(matches!(
+                g.handle_reliable(&peer, &key, 101),
+                Some(GuardAction::Key { down: true, .. })
+            ));
+            let now = 101 + CTRL_WATCHDOG_MS;
+            let action = if reliable {
+                g.handle_reliable(&peer, &key, now)
+            } else {
+                g.handle_realtime(
+                    &peer,
+                    &CtrlRealtimePacket {
+                        flags: 0,
+                        control_epoch: ep,
+                        seq: 2,
+                        payload: CtrlRealtimePayload::Ping { sent_ts_ms: 0 },
+                    },
+                    now,
+                )
+            };
+            assert_eq!(
+                action,
+                Some(GuardAction::Release(vec![ReleaseAction::KeyUp(
+                    "KeyA".into()
+                )]))
+            );
+            assert_eq!(g.status, GuardStatus::Idle);
+            let revoked_epoch = g.control_epoch;
+            assert_eq!(g.revoke(RevokeReason::EmergencyHotkey).0, revoked_epoch);
         }
     }
 
@@ -686,7 +780,13 @@ mod tests {
     fn invariant_1_fail_closed_without_hotkey() {
         let mut g = RemoteGuard::new();
         let err = g
-            .activate("peerB".into(), SCOPE_KM, SCOPE_KM, Some(display_mac()), 1000)
+            .activate(
+                "peerB".into(),
+                SCOPE_KM,
+                SCOPE_KM,
+                Some(display_mac()),
+                1000,
+            )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::CtrlHotkeyConflict);
         assert_eq!(g.status, GuardStatus::Idle);
@@ -723,7 +823,13 @@ mod tests {
         let mut g = RemoteGuard::new();
         g.set_hotkey_registered(true);
         let (ep1, _) = g
-            .activate("peerB".into(), SCOPE_KM, SCOPE_KM, Some(display_mac()), 1000)
+            .activate(
+                "peerB".into(),
+                SCOPE_KM,
+                SCOPE_KM,
+                Some(display_mac()),
+                1000,
+            )
             .unwrap();
 
         let down_w = CtrlReliableMsg::Key {
@@ -795,7 +901,13 @@ mod tests {
         let mut g = RemoteGuard::new();
         g.set_hotkey_registered(true);
         let (ep1, _) = g
-            .activate("peerB".into(), SCOPE_KM, SCOPE_KM, Some(display_mac()), 10_000)
+            .activate(
+                "peerB".into(),
+                SCOPE_KM,
+                SCOPE_KM,
+                Some(display_mac()),
+                10_000,
+            )
             .unwrap();
 
         // Before first heartbeat, 3s does NOT time out (5s grace)
@@ -806,7 +918,10 @@ mod tests {
             flags: 0,
             control_epoch: ep1,
             seq: 500,
-            payload: CtrlRealtimePayload::AbsMove { x_u16: 1000, y_u16: 1000 },
+            payload: CtrlRealtimePayload::AbsMove {
+                x_u16: 1000,
+                y_u16: 1000,
+            },
         };
         let ping = CtrlRealtimePacket {
             flags: 0,
@@ -838,8 +953,18 @@ mod tests {
         let peer = "pad".to_owned();
         let (epoch, _) = g.activate(peer.clone(), scope, scope, None, 1).unwrap();
         let packet = |slot, seq, control_epoch| CtrlRealtimePacket {
-            flags: 0, control_epoch, seq, payload: CtrlRealtimePayload::Gamepad {
-                slot, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0,
+            flags: 0,
+            control_epoch,
+            seq,
+            payload: CtrlRealtimePayload::Gamepad {
+                slot,
+                buttons: 0,
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                lt: 0,
+                rt: 0,
             },
         };
         assert!(g.handle_realtime(&peer, &packet(0, 0, epoch), 2).is_some());
@@ -847,10 +972,15 @@ mod tests {
         assert_eq!(g.last_heartbeat_ms, 2);
         assert!(g.handle_realtime(&peer, &packet(1, 0, epoch), 4).is_some());
         assert!(g.handle_realtime(&peer, &packet(4, 0, epoch), 5).is_none());
-        assert_eq!(g.pause(true).unwrap().1, vec![ReleaseAction::GamepadResetAll]);
+        assert_eq!(
+            g.pause(true).unwrap().1,
+            vec![ReleaseAction::GamepadResetAll]
+        );
         let resumed = g.resume(true, 10).unwrap();
         assert!(g.handle_realtime(&peer, &packet(0, 1, epoch), 11).is_none());
-        assert!(g.handle_realtime(&peer, &packet(0, 0, resumed), 12).is_some());
+        assert!(g
+            .handle_realtime(&peer, &packet(0, 0, resumed), 12)
+            .is_some());
     }
 
     #[test]
@@ -858,21 +988,48 @@ mod tests {
         let mut g = RemoteGuard::new();
         g.set_hotkey_registered(true);
         let peer = "peer".to_owned();
-        let (ep, _) = g.activate(peer.clone(), SCOPE_KM, SCOPE_KM, Some(display_mac()), 0).unwrap();
-        let click = |x_norm| CtrlReliableMsg::MouseBtn { control_epoch: ep, seq: 0,
-            down: true, button: MouseButton::Left, x_norm, y_norm: 0.5 };
-        let wheel = CtrlReliableMsg::Wheel {control_epoch: ep, seq: 1, dx: 0.0, dy: f64::INFINITY, x_norm: 0.5, y_norm: 0.5};
+        let (ep, _) = g
+            .activate(peer.clone(), SCOPE_KM, SCOPE_KM, Some(display_mac()), 0)
+            .unwrap();
+        let click = |x_norm| CtrlReliableMsg::MouseBtn {
+            control_epoch: ep,
+            seq: 0,
+            down: true,
+            button: MouseButton::Left,
+            x_norm,
+            y_norm: 0.5,
+        };
+        let wheel = CtrlReliableMsg::Wheel {
+            control_epoch: ep,
+            seq: 1,
+            dx: 0.0,
+            dy: f64::INFINITY,
+            x_norm: 0.5,
+            y_norm: 0.5,
+        };
         assert!(g.handle_reliable(&peer, &click(f64::NAN), 1).is_none());
         assert!(g.handle_reliable(&peer, &wheel, 1).is_none());
         assert!(!g.first_heartbeat_seen && g.pressed.is_empty());
         assert!(g.handle_reliable(&peer, &click(0.5), 2).is_some());
-        let blur = |control_epoch| CtrlReliableMsg::FocusState { control_epoch, focused: false, relative_mouse: false };
+        let blur = |control_epoch| CtrlReliableMsg::FocusState {
+            control_epoch,
+            focused: false,
+            relative_mouse: false,
+        };
         assert!(g.handle_reliable(&peer, &blur(ep - 1), 3).is_none());
-        assert_eq!(g.handle_reliable(&peer, &blur(ep), 4),
-            Some(GuardAction::Release(vec![ReleaseAction::MouseUp(MouseButton::Left)])));
+        assert_eq!(
+            g.handle_reliable(&peer, &blur(ep), 4),
+            Some(GuardAction::Release(vec![ReleaseAction::MouseUp(
+                MouseButton::Left
+            )]))
+        );
         assert!(g.pressed.is_empty());
         assert!(g.handle_reliable(&peer, &click(0.5), 5).is_none());
-        let focus = CtrlReliableMsg::FocusState {control_epoch: ep, focused: true, relative_mouse: false};
+        let focus = CtrlReliableMsg::FocusState {
+            control_epoch: ep,
+            focused: true,
+            relative_mouse: false,
+        };
         g.handle_reliable(&peer, &focus, 6);
         assert!(g.handle_reliable(&peer, &click(0.5), 7).is_some());
     }

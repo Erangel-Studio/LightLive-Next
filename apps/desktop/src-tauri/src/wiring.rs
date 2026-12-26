@@ -7,10 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::task::{Context,Poll,Waker};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
@@ -21,13 +21,23 @@ enum PcmGateKind {
 
 /// Native WebRTC sources use zero-sized queues. A pending future is dropped;
 /// never retain an old PCM operation beyond its authorization critical section.
-fn poll_native_once<F: Future>(future:F) -> Option<F::Output> {
-    let mut future=std::pin::pin!(future);
-    let mut cx=Context::from_waker(Waker::noop());
-    match future.as_mut().poll(&mut cx) { Poll::Ready(value)=>Some(value),Poll::Pending=>None }
+fn poll_native_once<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
+    }
 }
 
 use async_trait::async_trait;
+use ll_audio::{AudioFrame10ms, AudioPipeline, ChannelLayout};
+use ll_capture::{CaptureManager, NativeCaptureBackend, RawFrameFormat};
+use ll_input::{create_native_injector, GamepadSlotManager, GamepadWatchdog, MockInputInjector};
+use ll_media::{
+    InboundMediaEvent, MediaEngine, MediaEngineConfig, OutboundSignal, SignalingHandle,
+    DEFAULT_SIGNALING_BASE_URL,
+};
 use ll_proto::ports::{
     AudioDeviceInfo, AudioDeviceList, CaptureSourceInfo, EncodedVideoCallback, MacAppAudioSource,
 };
@@ -37,16 +47,6 @@ use ll_proto::{
     LocalSettings, MediaEnginePort, MediaStatsSummary, MicPermState, PeerId, Platform,
     QualityPresetId, RoomPhase, ShareCoordStatus, ShareSourceKind, UpdateManifest, UpdaterPort,
     VideoCapturePort,
-};
-use ll_audio::{AudioFrame10ms, AudioPipeline, ChannelLayout};
-use ll_capture::{CaptureManager, NativeCaptureBackend, RawFrameFormat};
-use ll_input::{
-    create_native_injector, GamepadSlotManager, GamepadWatchdog,
-    MockInputInjector,
-};
-use ll_media::{
-    InboundMediaEvent, MediaEngine, MediaEngineConfig, OutboundSignal,
-    SignalingHandle, DEFAULT_SIGNALING_BASE_URL,
 };
 use ll_room::{export_sanitized_json, GuardAction, RoomSession, SensitiveSecrets};
 use ll_updater::{CrashReportStore, R2Updater, R2UpdaterConfig, DEFAULT_R2_PUBLIC_BASE_URL};
@@ -91,7 +91,12 @@ impl WakeLockGuard {
     }
 
     fn with_backend(backend: Box<dyn WakeBackend>) -> Self {
-        Self { state: Mutex::new(WakeState { active: false, backend }) }
+        Self {
+            state: Mutex::new(WakeState {
+                active: false,
+                backend,
+            }),
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -100,7 +105,9 @@ impl WakeLockGuard {
 
     pub fn set_needed(&self, needed: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active == needed { return; }
+        if state.active == needed {
+            return;
+        }
         if needed {
             state.active = state.backend.acquire();
             if !state.active {
@@ -125,7 +132,9 @@ impl Drop for WakeLockGuard {
 
 struct SimulatedWakeBackend;
 impl WakeBackend for SimulatedWakeBackend {
-    fn acquire(&mut self) -> bool { true }
+    fn acquire(&mut self) -> bool {
+        true
+    }
     fn release(&mut self) {}
 }
 
@@ -142,7 +151,9 @@ impl WakeBackend for NativeWakeBackend {
     fn acquire(&mut self) -> bool {
         let pid = std::process::id().to_string();
         match std::process::Command::new("/usr/bin/caffeinate")
-            .args(["-d", "-i", "-w", &pid]).spawn() {
+            .args(["-d", "-i", "-w", &pid])
+            .spawn()
+        {
             Ok(child) => {
                 self.release();
                 self.child = Some(child);
@@ -174,18 +185,26 @@ impl ThreadWakeAssertion {
     fn start(set_state: impl Fn(bool) -> bool + Send + 'static) -> Option<Self> {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let (stop, stop_rx) = std::sync::mpsc::channel();
-        let thread = std::thread::Builder::new().name("ll-wake-assertion".into()).spawn(move || {
-            let acquired = set_state(true);
-            let caller_alive = ready_tx.send(acquired).is_ok();
-            if acquired {
-                if caller_alive { let _ = stop_rx.recv(); }
-                // Restore state on the same thread that acquired it, even
-                // if the caller disappeared during startup.
-                let _ = set_state(false);
-            }
-        }).ok()?;
+        let thread = std::thread::Builder::new()
+            .name("ll-wake-assertion".into())
+            .spawn(move || {
+                let acquired = set_state(true);
+                let caller_alive = ready_tx.send(acquired).is_ok();
+                if acquired {
+                    if caller_alive {
+                        let _ = stop_rx.recv();
+                    }
+                    // Restore state on the same thread that acquired it, even
+                    // if the caller disappeared during startup.
+                    let _ = set_state(false);
+                }
+            })
+            .ok()?;
         if ready_rx.recv().ok() == Some(true) {
-            Some(Self { stop, thread: Some(thread) })
+            Some(Self {
+                stop,
+                thread: Some(thread),
+            })
         } else {
             let _ = thread.join();
             None
@@ -197,7 +216,9 @@ impl ThreadWakeAssertion {
 impl Drop for ThreadWakeAssertion {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -212,18 +233,27 @@ impl WakeBackend for NativeWakeBackend {
             fn SetThreadExecutionState(es_flags: u32) -> u32;
         }
         self.assertion = ThreadWakeAssertion::start(|needed| unsafe {
-            let flags = ES_CONTINUOUS | if needed { ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { 0 };
+            let flags = ES_CONTINUOUS
+                | if needed {
+                    ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                } else {
+                    0
+                };
             SetThreadExecutionState(flags) != 0
         });
         self.assertion.is_some()
     }
 
-    fn release(&mut self) { drop(self.assertion.take()); }
+    fn release(&mut self) {
+        drop(self.assertion.take());
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl WakeBackend for NativeWakeBackend {
-    fn acquire(&mut self) -> bool { false }
+    fn acquire(&mut self) -> bool {
+        false
+    }
     fn release(&mut self) {}
 }
 
@@ -335,7 +365,9 @@ impl MockVideoCapture {
 
 #[async_trait]
 impl VideoCapturePort for MockVideoCapture {
-    fn active_capture_source(&self) -> Option<CaptureSourceInfo> { self.active_source.lock().ok().and_then(|s| s.clone()) }
+    fn active_capture_source(&self) -> Option<CaptureSourceInfo> {
+        self.active_source.lock().ok().and_then(|s| s.clone())
+    }
 
     async fn list_sources(&self) -> Result<Vec<CaptureSourceInfo>, LlError> {
         Ok(vec![Self::default_primary_display()])
@@ -351,13 +383,17 @@ impl VideoCapturePort for MockVideoCapture {
         let mut src = Self::default_primary_display();
         src.kind = source_kind;
         src.id = source_id.to_owned();
-        if let Ok(mut active) = self.active_source.lock() { *active = Some(src.clone()); }
+        if let Ok(mut active) = self.active_source.lock() {
+            *active = Some(src.clone());
+        }
         Ok(src)
     }
 
     async fn stop_capture(&self) -> Result<(), LlError> {
         self.capturing.store(false, Ordering::SeqCst);
-        if let Ok(mut active) = self.active_source.lock() { *active = None; }
+        if let Ok(mut active) = self.active_source.lock() {
+            *active = None;
+        }
         Ok(())
     }
 
@@ -476,7 +512,6 @@ pub struct AppRuntime {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     voice_runtime: crate::voice_runtime::VoiceRuntime,
 
-
     pub media: Arc<dyn MediaEnginePort>,
     pub real_media: Option<Arc<MediaEngine>>,
     pub outbound_signal_rx: Option<SharedOutboundSignalRx>,
@@ -504,7 +539,7 @@ pub struct AppRuntime {
     pub native_speaker: Arc<Mutex<Option<ll_audio::NativeSpeakerPlayback>>>,
     pub input: Arc<dyn InputInjectorPort>,
     pub power_monitor: Mutex<Option<ll_input::SessionPowerMonitor>>,
-    pub pending_local_grant: Mutex<Option<(u64,crate::remote_safety::LocalGrantConsent)>>,
+    pub pending_local_grant: Mutex<Option<(u64, crate::remote_safety::LocalGrantConsent)>>,
     pub grant_generation: AtomicU64,
     pub active_grant_generation: AtomicU64,
     pub pill_ready: AtomicBool,
@@ -543,8 +578,14 @@ impl UserShareStop<'_> {
 }
 impl Drop for UserShareStop<'_> {
     fn drop(&mut self) {
-        let mut gate=self.runtime.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
-        if self.is_current() { gate.2=gate.2.saturating_sub(1); }
+        let mut gate = self
+            .runtime
+            .local_sender_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_current() {
+            gate.2 = gate.2.saturating_sub(1);
+        }
     }
 }
 
@@ -565,21 +606,18 @@ impl AppRuntime {
                     None
                 }
             });
-        let mut upd_cfg = R2UpdaterConfig::new(
-            update_base,
-            env!("CARGO_PKG_VERSION"),
-            download_dir,
-        );
+        let mut upd_cfg =
+            R2UpdaterConfig::new(update_base, env!("CARGO_PKG_VERSION"), download_dir);
         upd_cfg.skipped_version = settings.updater.skipped_version.clone();
         upd_cfg.snooze_until_ms = settings.updater.snooze_until_ms;
 
-        let r2 = Arc::new(
-            R2Updater::new(upd_cfg).expect("R2Updater rustls client initialization"),
-        );
+        let r2 = Arc::new(R2Updater::new(upd_cfg).expect("R2Updater rustls client initialization"));
         let updater_port: Arc<dyn UpdaterPort> = r2.clone();
 
         let native_audio = enable_os_hooks.then(|| Arc::new(AudioPipeline::new_native()));
-        let audio: Arc<dyn AudioPipelinePort> = native_audio.as_ref().map(|p| p.clone() as Arc<dyn AudioPipelinePort>)
+        let audio: Arc<dyn AudioPipelinePort> = native_audio
+            .as_ref()
+            .map(|p| p.clone() as Arc<dyn AudioPipelinePort>)
             .unwrap_or_else(|| Arc::new(MockAudioPipeline::default()));
 
         let (capture, real_capture): (
@@ -769,7 +807,10 @@ impl AppRuntime {
 
     /// Remote-control watchdog time must not depend on wall-clock adjustments.
     pub(crate) fn control_now_ms(&self) -> u64 {
-        self.started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        self.started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
     }
 
     pub fn rotate_nonce(&self) -> String {
@@ -811,7 +852,10 @@ impl AppRuntime {
             // a delayed active snapshot cannot reacquire after room teardown.
             let in_room = matches!(session.phase, RoomPhase::Active | RoomPhase::Reconnecting);
             let mic_open = !session.local_voice.muted;
-            let sharing = session.coord.as_ref().is_some_and(|c| c.share.status == ShareCoordStatus::Active);
+            let sharing = session
+                .coord
+                .as_ref()
+                .is_some_and(|c| c.share.status == ShareCoordStatus::Active);
             self.wake_lock.set_needed(in_room && (mic_open || sharing));
         } else {
             self.wake_lock.set_needed(false);
@@ -825,11 +869,23 @@ impl AppRuntime {
             .unwrap_or_default()
     }
 
-    pub fn validate_video_epoch(&self, share_epoch:ll_proto::ShareEpoch) -> Result<(),LlError> {
-        let session=self.session.read().map_err(|_|LlError::new(ErrorCode::Internal))?;
-        if share_epoch==0 || session.phase!=RoomPhase::Active || !session.coord.as_ref().is_some_and(|c|
-            c.share.status==ShareCoordStatus::Active && c.share.share_epoch==share_epoch && c.share.sharer_peer_id.is_some()) {
-            return Err(LlError::with_detail(ErrorCode::InvalidState,"video share epoch is not active"));
+    pub fn validate_video_epoch(&self, share_epoch: ll_proto::ShareEpoch) -> Result<(), LlError> {
+        let session = self
+            .session
+            .read()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if share_epoch == 0
+            || session.phase != RoomPhase::Active
+            || !session.coord.as_ref().is_some_and(|c| {
+                c.share.status == ShareCoordStatus::Active
+                    && c.share.share_epoch == share_epoch
+                    && c.share.sharer_peer_id.is_some()
+            })
+        {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "video share epoch is not active",
+            ));
         }
         Ok(())
     }
@@ -837,21 +893,32 @@ impl AppRuntime {
     /// Return only local pixels while the exact share authority is still live.
     pub fn local_preview_packet(&self, epoch: u32) -> Option<Vec<u8>> {
         let gate = self.local_sender_gate.lock().ok()?;
-        if gate.1 || gate.2 != 0 || epoch == 0 { return None; }
+        if gate.1 || gate.2 != 0 || epoch == 0 {
+            return None;
+        }
         let session = self.session.read().ok()?;
-        if session.phase != RoomPhase::Active || !session.coord.as_ref().is_some_and(|c|
-            c.share.status == ShareCoordStatus::Active && c.share.share_epoch == epoch
-            && session.self_peer_id.is_some() && c.share.sharer_peer_id == session.self_peer_id) {
+        if session.phase != RoomPhase::Active
+            || !session.coord.as_ref().is_some_and(|c| {
+                c.share.status == ShareCoordStatus::Active
+                    && c.share.share_epoch == epoch
+                    && session.self_peer_id.is_some()
+                    && c.share.sharer_peer_id == session.self_peer_id
+            })
+        {
             return None;
         }
         self.real_capture.as_ref()?.local_preview_packet(epoch)
     }
 
-    pub fn detach_video_channel(&self, expected:Option<u32>) {
-        let Ok(_lock)=self.video_channel_op.lock() else{return;};
-        let generation=self.video_channel_generation.load(Ordering::Acquire);
-        if expected.is_some_and(|id| id!=generation) {return;}
-        self.video_channel_generation.fetch_add(1,Ordering::AcqRel);
+    pub fn detach_video_channel(&self, expected: Option<u32>) {
+        let Ok(_lock) = self.video_channel_op.lock() else {
+            return;
+        };
+        let generation = self.video_channel_generation.load(Ordering::Acquire);
+        if expected.is_some_and(|id| id != generation) {
+            return;
+        }
+        self.video_channel_generation.fetch_add(1, Ordering::AcqRel);
         self.media.set_encoded_video_callback(None);
     }
 
@@ -876,11 +943,14 @@ impl AppRuntime {
                 if event == EVENT_MEDIA_STATS || event == EVENT_AUDIO_LEVELS {
                     if let Ok(mut value) = serde_json::to_value(payload) {
                         if let Some(obj) = value.as_object_mut() {
-                            obj.entry("roomSessionId".to_owned()).or_insert_with(|| json!(self.ui_snapshot().img_base_url));
+                            obj.entry("roomSessionId".to_owned())
+                                .or_insert_with(|| json!(self.ui_snapshot().img_base_url));
                         }
                         let _ = app.emit(event, value);
                     }
-                } else { let _ = app.emit(event, payload); }
+                } else {
+                    let _ = app.emit(event, payload);
+                }
             }
         }
     }
@@ -897,61 +967,89 @@ impl AppRuntime {
     }
 
     pub fn has_live_signaling(&self) -> bool {
-        self.signaling
-            .read()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
+        self.signaling.read().map(|g| g.is_some()).unwrap_or(false)
     }
 
     pub fn send_signaling(&self, msg_type: &str, payload: Value) -> bool {
-        let handle = self
-            .signaling
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
+        let handle = self.signaling.read().ok().and_then(|g| g.clone());
         match handle {
             Some(h) => h.send_envelope(msg_type, payload).is_ok(),
             None => false,
         }
     }
 
-    pub fn send_signaling_checked(&self, msg_type: &str, payload: serde_json::Value) -> Result<(), LlError> {
-        if self.send_signaling(msg_type, payload) { Ok(()) } else { Err(LlError::new(ErrorCode::SignalingTimeout)) }
+    pub fn send_signaling_checked(
+        &self,
+        msg_type: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), LlError> {
+        if self.send_signaling(msg_type, payload) {
+            Ok(())
+        } else {
+            Err(LlError::new(ErrorCode::SignalingTimeout))
+        }
     }
 
     pub fn begin_room_operation(&self) -> u64 {
         self.controller_focus.invalidate(false);
         self.stop_mic_test();
-        let _sync = self.room_sync_gate.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
+        let _sync = self
+            .room_sync_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut gate = self
+            .local_sender_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         gate.1 = false;
         gate.2 = 0;
         gate.0 = gate.0.wrapping_add(1);
-        if let Some(capture)=&self.real_capture {capture.clear_local_preview();}
+        if let Some(capture) = &self.real_capture {
+            capture.clear_local_preview();
+        }
         let mut generation = 0;
-        self.room_generation.send_modify(|g| { *g = g.wrapping_add(1); generation = *g; });
-        if let Some(media)=&self.real_media {media.set_inbound_host_generation(generation);}
+        self.room_generation.send_modify(|g| {
+            *g = g.wrapping_add(1);
+            generation = *g;
+        });
+        if let Some(media) = &self.real_media {
+            media.set_inbound_host_generation(generation);
+        }
         generation
     }
 
     pub fn invalidate_room_operation(&self) {
         self.controller_focus.invalidate(false);
         self.stop_mic_test();
-        let _sync = self.room_sync_gate.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
-        gate.1=true;
-        gate.0=gate.0.wrapping_add(1);
+        let _sync = self
+            .room_sync_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut gate = self
+            .local_sender_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gate.1 = true;
+        gate.0 = gate.0.wrapping_add(1);
         self.room_generation.send_modify(|g| *g = g.wrapping_add(1));
-        if let Some(media)=&self.real_media {media.set_inbound_host_generation(*self.room_generation.borrow());}
+        if let Some(media) = &self.real_media {
+            media.set_inbound_host_generation(*self.room_generation.borrow());
+        }
         self.close_local_sender_locked();
-        self.mic_generation.fetch_add(1,Ordering::SeqCst);
-        self.mic_muted.store(true,Ordering::Release);
+        self.mic_generation.fetch_add(1, Ordering::SeqCst);
+        self.mic_muted.store(true, Ordering::Release);
     }
 
     /// Synchronously fence old signaling events against cancellation/new join.
-    pub fn with_current_room_sync<T>(&self, generation: u64, apply: impl FnOnce() -> T) -> Option<T> {
+    pub fn with_current_room_sync<T>(
+        &self,
+        generation: u64,
+        apply: impl FnOnce() -> T,
+    ) -> Option<T> {
         let _sync = self.room_sync_gate.lock().ok()?;
-        if *self.room_generation.borrow() != generation { return None; }
+        if *self.room_generation.borrow() != generation {
+            return None;
+        }
         Some(apply())
     }
 
@@ -961,30 +1059,57 @@ impl AppRuntime {
         self.request_room_reset_impl(generation, 0, false, || true)
     }
 
-    fn request_room_reset_impl(&self, generation:u64, transport:u64, allow_pending:bool, still_current:impl FnOnce()->bool) -> bool {
-        self.with_current_room_sync(generation,|| {
-            let phase=self.ui_snapshot().phase;
-            if !still_current() || !(phase==RoomPhase::Active || (allow_pending && matches!(phase,RoomPhase::Connecting|RoomPhase::Reconnecting))) {return false;}
-            self.room_reset_generation.store(generation,Ordering::Release);
-            self.room_reset_transport.store(transport,Ordering::Release);
+    fn request_room_reset_impl(
+        &self,
+        generation: u64,
+        transport: u64,
+        allow_pending: bool,
+        still_current: impl FnOnce() -> bool,
+    ) -> bool {
+        self.with_current_room_sync(generation, || {
+            let phase = self.ui_snapshot().phase;
+            if !still_current()
+                || !(phase == RoomPhase::Active
+                    || (allow_pending
+                        && matches!(phase, RoomPhase::Connecting | RoomPhase::Reconnecting)))
+            {
+                return false;
+            }
+            self.room_reset_generation
+                .store(generation, Ordering::Release);
+            self.room_reset_transport
+                .store(transport, Ordering::Release);
             // Notify retains a permit even if the signaling driver has not been installed.
             self.room_reset.notify_one();
             true
-        }).unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
-    fn request_overload_reset(&self,stamp:&ll_media::inbound::InboundStamp) -> bool {
-        self.request_room_reset_impl(stamp.host_generation(),stamp.transport_generation(),true,||stamp.is_current())
+    fn request_overload_reset(&self, stamp: &ll_media::inbound::InboundStamp) -> bool {
+        self.request_room_reset_impl(
+            stamp.host_generation(),
+            stamp.transport_generation(),
+            true,
+            || stamp.is_current(),
+        )
     }
 
     /// Driver consumes only a reset for its exact room and (for ingress overloads)
     /// its current transport. A normal/manual reset is not transport-specific.
-    pub fn room_reset_matches(&self,generation:u64)->bool {
-        self.with_current_room_sync(generation,|| {
-            if self.room_reset_generation.load(Ordering::Acquire)!=generation{return false;}
-            let transport=self.room_reset_transport.load(Ordering::Acquire);
-            transport==0 || self.real_media.as_ref().is_some_and(|media|media.inbound_transport_generation()==transport)
-        }).unwrap_or(false)
+    pub fn room_reset_matches(&self, generation: u64) -> bool {
+        self.with_current_room_sync(generation, || {
+            if self.room_reset_generation.load(Ordering::Acquire) != generation {
+                return false;
+            }
+            let transport = self.room_reset_transport.load(Ordering::Acquire);
+            transport == 0
+                || self
+                    .real_media
+                    .as_ref()
+                    .is_some_and(|media| media.inbound_transport_generation() == transport)
+        })
+        .unwrap_or(false)
     }
 
     pub fn close_signaling(&self) {
@@ -998,40 +1123,77 @@ impl AppRuntime {
     /// Deliberate user leave/window close is distinct from a reconnectable
     /// transport shutdown. The server may immediately remove this member.
     pub fn leave_signaling(&self) {
-        if let Ok(mut guard)=self.signaling.write() {
-            if let Some(handle)=guard.take() {
+        if let Ok(mut guard) = self.signaling.write() {
+            if let Some(handle) = guard.take() {
                 handle.leave();
             }
         }
     }
 
     pub fn can_host_control(&self) -> bool {
-        let registered = self.session.read().map(|s| s.guard.host_hotkey_registered && s.pending_remote_releases.is_empty()).unwrap_or(false);
-        let monitor = self.power_monitor.lock().map(|m| m.is_some()).unwrap_or(false);
-        let screen = self.real_capture.as_ref().is_some_and(|c| c.has_screen_capture_permission());
+        let registered = self
+            .session
+            .read()
+            .map(|s| s.guard.host_hotkey_registered && s.pending_remote_releases.is_empty())
+            .unwrap_or(false);
+        let monitor = self
+            .power_monitor
+            .lock()
+            .map(|m| m.is_some())
+            .unwrap_or(false);
+        let screen = self
+            .real_capture
+            .as_ref()
+            .is_some_and(|c| c.has_screen_capture_permission());
         #[cfg(target_os = "macos")]
         let accessibility = ll_input::mac_inject::is_accessibility_trusted();
         #[cfg(target_os = "windows")]
         let accessibility = true;
-        #[cfg(not(any(target_os = "windows",target_os = "macos")))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let accessibility = false;
-        self.real_media.is_some() && registered && monitor && screen && accessibility
+        self.real_media.is_some()
+            && registered
+            && monitor
+            && screen
+            && accessibility
             && self.pill_ready.load(Ordering::Acquire)
     }
 
     pub fn can_accept_native_input(&self) -> bool {
-        if !self.can_host_control() || self.active_grant_generation.load(Ordering::Acquire)!=self.grant_generation.load(Ordering::Acquire) { return false; }
-        let active=self.session.read().map(|s|s.guard.status==ll_room::GuardStatus::Active && s.local_control.mini_pill_visible && s.guard.pill_rect.is_some()).unwrap_or(false);
-        if !active {return false;}
-        self.app_handle.read().ok().and_then(|g|g.clone()).and_then(|app| {
-            use tauri::Manager;
-            app.get_webview_window(crate::remote_pill::MINI_PILL_LABEL)
-        }).is_some_and(|w|w.is_visible().unwrap_or(false))
+        if !self.can_host_control()
+            || self.active_grant_generation.load(Ordering::Acquire)
+                != self.grant_generation.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let active = self
+            .session
+            .read()
+            .map(|s| {
+                s.guard.status == ll_room::GuardStatus::Active
+                    && s.local_control.mini_pill_visible
+                    && s.guard.pill_rect.is_some()
+            })
+            .unwrap_or(false);
+        if !active {
+            return false;
+        }
+        self.app_handle
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|app| {
+                use tauri::Manager;
+                app.get_webview_window(crate::remote_pill::MINI_PILL_LABEL)
+            })
+            .is_some_and(|w| w.is_visible().unwrap_or(false))
     }
 
     pub fn hide_control_pill(&self) {
         if let Ok(handle) = self.app_handle.read() {
-            if let Some(app) = handle.as_ref() { crate::remote_pill::hide_mini_pill(app); }
+            if let Some(app) = handle.as_ref() {
+                crate::remote_pill::hide_mini_pill(app);
+            }
         }
         if let Ok(mut session) = self.session.write() {
             session.guard.update_pill_rect(None);
@@ -1040,77 +1202,147 @@ impl AppRuntime {
     }
 
     pub fn clear_local_grant(&self) {
-        self.grant_generation.fetch_add(1,Ordering::SeqCst);
-        if let Ok(mut pending) = self.pending_local_grant.lock() { *pending = None; }
+        self.grant_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut pending) = self.pending_local_grant.lock() {
+            *pending = None;
+        }
         self.hide_control_pill();
     }
 
-    pub async fn prepare_control_grant(&self, controller: PeerId, scope: ll_proto::ControlScopeMask, display_id:&str, share_epoch:u32, expected_epoch: u32) -> Result<(),LlError> {
+    pub async fn prepare_control_grant(
+        &self,
+        controller: PeerId,
+        scope: ll_proto::ControlScopeMask,
+        display_id: &str,
+        share_epoch: u32,
+        expected_epoch: u32,
+    ) -> Result<(), LlError> {
         let generation = self.grant_generation.load(Ordering::Acquire);
-        if scope != ll_proto::SCOPE_KM { return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation)); }
-        if !self.can_host_control() { return Err(LlError::new(ErrorCode::CtrlHotkeyConflict)); }
-        let source = self.capture.list_sources().await?.into_iter().find(|source| source.id==display_id && source.kind==ShareSourceKind::Display)
+        if scope != ll_proto::SCOPE_KM {
+            return Err(LlError::new(ErrorCode::CtrlPrivilegeEscalation));
+        }
+        if !self.can_host_control() {
+            return Err(LlError::new(ErrorCode::CtrlHotkeyConflict));
+        }
+        let source = self
+            .capture
+            .list_sources()
+            .await?
+            .into_iter()
+            .find(|source| source.id == display_id && source.kind == ShareSourceKind::Display)
             .ok_or_else(|| LlError::new(ErrorCode::CtrlWindowOnlyDeny))?;
-        let handle = self.app_handle.read().map_err(|_| LlError::new(ErrorCode::Internal))?.clone()
+        let handle = self
+            .app_handle
+            .read()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?
+            .clone()
             .ok_or_else(|| LlError::new(ErrorCode::Internal))?;
         let rect = crate::remote_pill::show_mini_pill_on_display(&handle, source.bounds)
-            .map_err(|e| LlError::with_detail(ErrorCode::CtrlHotkeyConflict,e.to_string()))?
+            .map_err(|e| LlError::with_detail(ErrorCode::CtrlHotkeyConflict, e.to_string()))?
             .ok_or_else(|| LlError::new(ErrorCode::CtrlHotkeyConflict))?;
         {
-            let mut pending = self.pending_local_grant.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
-            if self.grant_generation.load(Ordering::Acquire)!=generation {
+            let mut pending = self
+                .pending_local_grant
+                .lock()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?;
+            if self.grant_generation.load(Ordering::Acquire) != generation {
                 drop(pending);
                 self.hide_control_pill();
                 return Err(LlError::new(ErrorCode::InvalidState));
             }
-            let mut session = self.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
-            let host=session.self_peer_id.clone().ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
+            let mut session = self
+                .session
+                .write()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?;
+            let host = session
+                .self_peer_id
+                .clone()
+                .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
             session.guard.update_pill_rect(Some(rect));
             session.local_control.mini_pill_visible = true;
-            *pending = Some((generation,crate::remote_safety::LocalGrantConsent {
-                host_peer_id:host,controller_peer_id:controller,granted_scope:scope,locked_display:source.bounds,
-                source_display_id:display_id.to_owned(),share_epoch,expected_epoch,
-            }));
+            *pending = Some((
+                generation,
+                crate::remote_safety::LocalGrantConsent {
+                    host_peer_id: host,
+                    controller_peer_id: controller,
+                    granted_scope: scope,
+                    locked_display: source.bounds,
+                    source_display_id: display_id.to_owned(),
+                    share_epoch,
+                    expected_epoch,
+                },
+            ));
         }
 
         Ok(())
     }
 
-    pub fn has_pending_local_grant(&self, expected_epoch:u32) -> bool {
-        self.pending_local_grant.lock().map(|p|p.as_ref().is_some_and(|(generation,p)|*generation==self.grant_generation.load(Ordering::Acquire)&&p.expected_epoch==expected_epoch)).unwrap_or(false)
+    pub fn has_pending_local_grant(&self, expected_epoch: u32) -> bool {
+        self.pending_local_grant
+            .lock()
+            .map(|p| {
+                p.as_ref().is_some_and(|(generation, p)| {
+                    *generation == self.grant_generation.load(Ordering::Acquire)
+                        && p.expected_epoch == expected_epoch
+                })
+            })
+            .unwrap_or(false)
     }
 
     pub fn on_control_pill_rect(&self, rect: Option<DisplayBounds>) {
-        let pending_display=self.pending_local_grant.lock().ok().and_then(|p|p.as_ref().map(|(_,p)|p.locked_display));
-        let mut revoked=false;
-        let mut invalid_pending=false;
-        let mut epoch=0;
+        let pending_display = self
+            .pending_local_grant
+            .lock()
+            .ok()
+            .and_then(|p| p.as_ref().map(|(_, p)| p.locked_display));
+        let mut revoked = false;
+        let mut invalid_pending = false;
+        let mut epoch = 0;
         {
-            if let Ok(mut session)=self.session.write() {
-                let display=session.guard.locked_display.or(pending_display);
-                let valid=display.zip(rect).is_some_and(|(outer,inner)| {
-                    inner.coord_space==outer.coord_space && inner.width>0 && inner.height>0
-                    && inner.x.checked_add(inner.width-1).zip(inner.y.checked_add(inner.height-1))
-                        .is_some_and(|(x,y)|outer.contains(inner.x,inner.y)&&outer.contains(x,y))
+            if let Ok(mut session) = self.session.write() {
+                let display = session.guard.locked_display.or(pending_display);
+                let valid = display.zip(rect).is_some_and(|(outer, inner)| {
+                    inner.coord_space == outer.coord_space
+                        && inner.width > 0
+                        && inner.height > 0
+                        && inner
+                            .x
+                            .checked_add(inner.width - 1)
+                            .zip(inner.y.checked_add(inner.height - 1))
+                            .is_some_and(|(x, y)| {
+                                outer.contains(inner.x, inner.y) && outer.contains(x, y)
+                            })
                 });
                 if display.is_some() {
                     if !valid {
-                        invalid_pending=pending_display.is_some();
-                        self.grant_generation.fetch_add(1,Ordering::SeqCst);
+                        invalid_pending = pending_display.is_some();
+                        self.grant_generation.fetch_add(1, Ordering::SeqCst);
                         session.guard.update_pill_rect(None);
-                        session.local_control.mini_pill_visible=false;
-                        if session.guard.status!=ll_room::GuardStatus::Idle {
-                            epoch=session.coord.as_ref().map(|c|c.control.control_epoch).unwrap_or(0);
-                            let _=crate::remote_safety::revoke_locked(&mut session,self.input.as_ref(),ll_room::RevokeReason::EmergencyHotkey);
-                            revoked=true;
+                        session.local_control.mini_pill_visible = false;
+                        if session.guard.status != ll_room::GuardStatus::Idle {
+                            epoch = session
+                                .coord
+                                .as_ref()
+                                .map(|c| c.control.control_epoch)
+                                .unwrap_or(0);
+                            let _ = crate::remote_safety::revoke_locked(
+                                &mut session,
+                                self.input.as_ref(),
+                                ll_room::RevokeReason::EmergencyHotkey,
+                            );
+                            revoked = true;
                         }
-                    } else { session.guard.update_pill_rect(rect); }
+                    } else {
+                        session.guard.update_pill_rect(rect);
+                    }
                 }
             }
         }
         if invalid_pending || revoked {
             self.clear_local_grant();
-            if revoked { self.notify_remote_revoked(epoch,"pill_invalid"); }
+            if revoked {
+                self.notify_remote_revoked(epoch, "pill_invalid");
+            }
         }
     }
 
@@ -1120,136 +1352,266 @@ impl AppRuntime {
         let mut revoke = false;
         let mut hide = false;
         let mut error = None;
-        let mut reset_controller_cursor=false;
+        let mut reset_controller_cursor = false;
         let eligible = self.can_host_control();
         let mut pending_slot = self.pending_local_grant.lock().ok();
         let pending = pending_slot.as_mut().and_then(|slot| {
-            if slot.as_ref().is_some_and(|(_,p)| snapshot.control.control_epoch >= p.expected_epoch) {slot.take()} else {None}
+            if slot
+                .as_ref()
+                .is_some_and(|(_, p)| snapshot.control.control_epoch >= p.expected_epoch)
+            {
+                slot.take()
+            } else {
+                None
+            }
         });
         let epoch = snapshot.control.control_epoch;
         if let Ok(mut session) = self.session.write() {
-            let local_host = snapshot.control.host_peer_id.is_some() && snapshot.control.host_peer_id == session.self_peer_id;
-            if let Some((generation,consent)) = pending {
-                let result = if eligible && self.grant_generation.load(Ordering::Acquire)==generation { crate::remote_safety::activate_confirmed_grant(&mut session,self.input.as_ref(),consent,&snapshot, self.control_now_ms()) }
-                    else { Err(LlError::new(ErrorCode::CtrlHotkeyConflict)) };
-                if let Err(err) = result { error = Some(err); revoke=local_host; hide=true; }
-                else { self.active_grant_generation.store(generation,Ordering::Release); }
+            let local_host = snapshot.control.host_peer_id.is_some()
+                && snapshot.control.host_peer_id == session.self_peer_id;
+            if let Some((generation, consent)) = pending {
+                let result =
+                    if eligible && self.grant_generation.load(Ordering::Acquire) == generation {
+                        crate::remote_safety::activate_confirmed_grant(
+                            &mut session,
+                            self.input.as_ref(),
+                            consent,
+                            &snapshot,
+                            self.control_now_ms(),
+                        )
+                    } else {
+                        Err(LlError::new(ErrorCode::CtrlHotkeyConflict))
+                    };
+                if let Err(err) = result {
+                    error = Some(err);
+                    revoke = local_host;
+                    hide = true;
+                } else {
+                    self.active_grant_generation
+                        .store(generation, Ordering::Release);
+                }
             } else {
-                match crate::remote_safety::reconcile_authoritative_control(&mut session,self.input.as_ref(),&snapshot) {
-                    Ok(changed) => hide=changed,
-                    Err(err) => { error=Some(err); hide=true; revoke=local_host; }
+                match crate::remote_safety::reconcile_authoritative_control(
+                    &mut session,
+                    self.input.as_ref(),
+                    &snapshot,
+                ) {
+                    Ok(changed) => hide = changed,
+                    Err(err) => {
+                        error = Some(err);
+                        hide = true;
+                        revoke = local_host;
+                    }
                 }
                 let pause_ack_pending = session.guard.status == ll_room::GuardStatus::Paused
-                    && snapshot.control.control_epoch.checked_add(1) == Some(session.guard.control_epoch)
+                    && snapshot.control.control_epoch.checked_add(1)
+                        == Some(session.guard.control_epoch)
                     && snapshot.control.controller_peer_id == session.guard.controller_peer_id
                     && !hide;
-                if local_host && snapshot.control.status == ControlCoordStatus::Active
-                    && session.guard.status != ll_room::GuardStatus::Active && !pause_ack_pending {
-                    revoke=true; hide=true;
+                if local_host
+                    && snapshot.control.status == ControlCoordStatus::Active
+                    && session.guard.status != ll_room::GuardStatus::Active
+                    && !pause_ack_pending
+                {
+                    revoke = true;
+                    hide = true;
                 }
             }
-            let binding_changed = session.coord.as_ref().is_none_or(|old|
-                old.control.control_epoch != snapshot.control.control_epoch || old.control.status != snapshot.control.status
-                || old.control.controller_peer_id != snapshot.control.controller_peer_id || old.control.host_peer_id != snapshot.control.host_peer_id
-                || old.share.share_epoch != snapshot.share.share_epoch || old.share.sharer_peer_id != snapshot.share.sharer_peer_id);
+            let binding_changed = session.coord.as_ref().is_none_or(|old| {
+                old.control.control_epoch != snapshot.control.control_epoch
+                    || old.control.status != snapshot.control.status
+                    || old.control.controller_peer_id != snapshot.control.controller_peer_id
+                    || old.control.host_peer_id != snapshot.control.host_peer_id
+                    || old.share.share_epoch != snapshot.share.share_epoch
+                    || old.share.sharer_peer_id != snapshot.share.sharer_peer_id
+            });
             if binding_changed {
                 let next_controller = snapshot.control.status == ControlCoordStatus::Active
-                    && snapshot.control.controller_peer_id.is_some() && snapshot.control.controller_peer_id == session.self_peer_id
-                    && snapshot.share.status == ShareCoordStatus::Active && snapshot.control.host_peer_id == snapshot.share.sharer_peer_id;
-                let new_grant = session.coord.as_ref().is_none_or(|old| old.control.control_epoch != snapshot.control.control_epoch
-                    || old.control.status != ControlCoordStatus::Active || old.control.controller_peer_id != snapshot.control.controller_peer_id);
-                let token = self.controller_focus.invalidate(next_controller && new_grant);
-                let _ = session.set_control_focus(false,false);
+                    && snapshot.control.controller_peer_id.is_some()
+                    && snapshot.control.controller_peer_id == session.self_peer_id
+                    && snapshot.share.status == ShareCoordStatus::Active
+                    && snapshot.control.host_peer_id == snapshot.share.sharer_peer_id;
+                let new_grant = session.coord.as_ref().is_none_or(|old| {
+                    old.control.control_epoch != snapshot.control.control_epoch
+                        || old.control.status != ControlCoordStatus::Active
+                        || old.control.controller_peer_id != snapshot.control.controller_peer_id
+                });
+                let token = self
+                    .controller_focus
+                    .invalidate(next_controller && new_grant);
+                let _ = session.set_control_focus(false, false);
                 session.local_control.focus_generation = token;
-                reset_controller_cursor=true;
+                reset_controller_cursor = true;
             }
             session.apply_coord_snapshot(snapshot);
             if session.guard.status == ll_room::GuardStatus::Paused {
                 session.local_control.view_mode = ll_proto::ControlViewMode::HostPaused;
             }
-            if revoke { session.local_control.view_mode=ll_proto::ControlViewMode::None; }
+            if revoke {
+                session.local_control.view_mode = ll_proto::ControlViewMode::None;
+            }
         }
         drop(pending_slot);
-        if reset_controller_cursor { if let Ok(handle)=self.app_handle.read() {if let Some(app)=handle.as_ref() {
-            use tauri::Manager;
-            if let Some(win)=app.get_webview_window("main"){let _=win.set_cursor_grab(false);let _=win.set_cursor_visible(true);}
-        }}}
-        if hide { self.hide_control_pill(); }
-        if let Some(err) = error { self.emit_custom_event("ll://signaling_error",err); }
-        if revoke { let _=self.send_signaling_checked("ctrl_revoke",json!({"controlEpoch":epoch,"reason":"local_safety_gate","nextLevel":"L2"})); }
+        if reset_controller_cursor {
+            if let Ok(handle) = self.app_handle.read() {
+                if let Some(app) = handle.as_ref() {
+                    use tauri::Manager;
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.set_cursor_grab(false);
+                        let _ = win.set_cursor_visible(true);
+                    }
+                }
+            }
+        }
+        if hide {
+            self.hide_control_pill();
+        }
+        if let Some(err) = error {
+            self.emit_custom_event("ll://signaling_error", err);
+        }
+        if revoke {
+            let _ = self.send_signaling_checked(
+                "ctrl_revoke",
+                json!({"controlEpoch":epoch,"reason":"local_safety_gate","nextLevel":"L2"}),
+            );
+        }
     }
 
-    pub fn controller_blur(self:&Arc<Self>) {
-        if !self.controller_focused() && !self.controller_focus.pending_focus() && self.controller_focus.ready() {return;}
-        let target=self.controller_target();
-        if target.is_none() {return;}
-        let token=self.begin_controller_transition();
+    pub fn controller_blur(self: &Arc<Self>) {
+        if !self.controller_focused()
+            && !self.controller_focus.pending_focus()
+            && self.controller_focus.ready()
+        {
+            return;
+        }
+        let target = self.controller_target();
+        if target.is_none() {
+            return;
+        }
+        let token = self.begin_controller_transition();
         self.emit_current_snapshot();
-        if let Some(target)=target {
-            let rt=Arc::clone(self);
+        if let Some(target) = target {
+            let rt = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
-                if let Err(err)=rt.controller_focus_request(target,token,false,None).await {
+                if let Err(err) = rt
+                    .controller_focus_request(target, token, false, None)
+                    .await
+                {
                     // A newer transition can supersede this blur; don't emit a
                     // stale error or change the newer lease.
-                    if rt.controller_focus.is_current(token) {rt.emit_custom_event("ll://signaling_error",err);}
+                    if rt.controller_focus.is_current(token) {
+                        rt.emit_custom_event("ll://signaling_error", err);
+                    }
                 }
             });
         }
     }
 
     pub fn emergency_remote_stop(&self) {
-        self.grant_generation.fetch_add(1,Ordering::SeqCst);
-        let pending = self.pending_local_grant.lock().ok().and_then(|mut slot|slot.take()).is_some();
+        self.grant_generation.fetch_add(1, Ordering::SeqCst);
+        let pending = self
+            .pending_local_grant
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .is_some();
         let snapshot = self.ui_snapshot();
-        let host = snapshot.coord.as_ref().is_some_and(|c| c.control.host_peer_id.is_some() && c.control.host_peer_id == snapshot.self_peer_id);
-        let guard_active = self.session.read().map(|s| s.guard.status != ll_room::GuardStatus::Idle).unwrap_or(false);
-        if !host && !guard_active { if pending { self.hide_control_pill(); } return; }
-        let epoch = snapshot.coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
+        let host = snapshot.coord.as_ref().is_some_and(|c| {
+            c.control.host_peer_id.is_some() && c.control.host_peer_id == snapshot.self_peer_id
+        });
+        let guard_active = self
+            .session
+            .read()
+            .map(|s| s.guard.status != ll_room::GuardStatus::Idle)
+            .unwrap_or(false);
+        if !host && !guard_active {
+            if pending {
+                self.hide_control_pill();
+            }
+            return;
+        }
+        let epoch = snapshot
+            .coord
+            .as_ref()
+            .map(|c| c.control.control_epoch)
+            .unwrap_or(0);
         if let Err(err) = crate::remote_safety::emergency_stop(&self.session, self.input.as_ref()) {
             self.emit_custom_event("ll://signaling_error", err);
         }
-        self.notify_remote_revoked(epoch,"emergency_hotkey");
+        self.notify_remote_revoked(epoch, "emergency_hotkey");
     }
 
     fn notify_remote_revoked(&self, epoch: u32, reason: &str) {
-        let _ = self.send_signaling_checked("ctrl_revoke", json!({
-            "controlEpoch": epoch, "reason":reason, "nextLevel":"L2"
-        }));
+        let _ = self.send_signaling_checked(
+            "ctrl_revoke",
+            json!({
+                "controlEpoch": epoch, "reason":reason, "nextLevel":"L2"
+            }),
+        );
         self.clear_local_grant();
         self.emit_current_snapshot();
     }
 
     pub fn start_power_monitor(self: &Arc<Self>) {
-        if self.real_media.is_none() { return; }
+        if self.real_media.is_none() {
+            return;
+        }
         let weak = Arc::downgrade(self);
         let monitor = ll_input::SessionPowerMonitor::start(Arc::new(move |_| {
-            let Some(rt) = weak.upgrade() else { return; };
+            let Some(rt) = weak.upgrade() else {
+                return;
+            };
             let generation = {
-                let mut gate=rt.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
-                gate.0=gate.0.wrapping_add(1);
-                gate.1=true;
+                let mut gate = rt
+                    .local_sender_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                gate.0 = gate.0.wrapping_add(1);
+                gate.1 = true;
                 rt.close_local_sender_locked();
                 *rt.room_generation.borrow()
             };
             rt.emergency_remote_stop();
             tauri::async_runtime::spawn(async move {
                 let _op = rt.room_op.lock().await;
-                if *rt.room_generation.borrow() != generation { return; }
-                let snap=rt.ui_snapshot();
+                if *rt.room_generation.borrow() != generation {
+                    return;
+                }
+                let snap = rt.ui_snapshot();
                 rt.stop_local_share().await;
-                if let Some(coord)=snap.coord.filter(|c|c.share.status==ShareCoordStatus::Active && c.share.sharer_peer_id==snap.self_peer_id) {
-                    let _=rt.send_signaling_checked("share_stop",json!({"shareEpoch":coord.share.share_epoch,"reason":"host_lock_sleep"}));
+                if let Some(coord) = snap.coord.filter(|c| {
+                    c.share.status == ShareCoordStatus::Active
+                        && c.share.sharer_peer_id == snap.self_peer_id
+                }) {
+                    let _ = rt.send_signaling_checked(
+                        "share_stop",
+                        json!({"shareEpoch":coord.share.share_epoch,"reason":"host_lock_sleep"}),
+                    );
                 }
                 {
-                    let mut gate=rt.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
-                    if *rt.room_generation.borrow()==generation {gate.1=false;}
+                    let mut gate = rt
+                        .local_sender_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *rt.room_generation.borrow() == generation {
+                        gate.1 = false;
+                    }
                 }
                 rt.emit_current_snapshot();
             });
         }));
         match monitor {
-            Ok(monitor) => { if let Ok(mut slot) = self.power_monitor.lock() { *slot = Some(monitor); } }
-            Err(err) => { if let Ok(mut session) = self.session.write() { session.guard.set_hotkey_registered(false); } self.emit_custom_event("ll://signaling_error", err); }
+            Ok(monitor) => {
+                if let Ok(mut slot) = self.power_monitor.lock() {
+                    *slot = Some(monitor);
+                }
+            }
+            Err(err) => {
+                if let Ok(mut session) = self.session.write() {
+                    session.guard.set_hotkey_registered(false);
+                }
+                self.emit_custom_event("ll://signaling_error", err);
+            }
         }
     }
 
@@ -1261,11 +1623,22 @@ impl AppRuntime {
             let mut last_error_ms: Option<u64> = None;
             loop {
                 tick.tick().await;
-                let Some(rt) = weak.upgrade() else { break; };
-                let epoch = rt.ui_snapshot().coord.as_ref().map(|c| c.control.control_epoch).unwrap_or(0);
-                match crate::remote_safety::watchdog_tick(&rt.session, rt.input.as_ref(), rt.control_now_ms()) {
+                let Some(rt) = weak.upgrade() else {
+                    break;
+                };
+                let epoch = rt
+                    .ui_snapshot()
+                    .coord
+                    .as_ref()
+                    .map(|c| c.control.control_epoch)
+                    .unwrap_or(0);
+                match crate::remote_safety::watchdog_tick(
+                    &rt.session,
+                    rt.input.as_ref(),
+                    rt.control_now_ms(),
+                ) {
                     Ok(true) => rt.notify_remote_revoked(epoch, "heartbeat_timeout"),
-                    Ok(false) => {},
+                    Ok(false) => {}
                     Err(err) => {
                         let now = rt.control_now_ms();
                         if last_error_ms.is_none_or(|last| now.saturating_sub(last) >= 1000) {
@@ -1283,18 +1656,40 @@ impl AppRuntime {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let Some(rt) = weak.upgrade() else { break; };
-                if !rt.controller_focus.ready() {continue;}
-                let Some(target)=rt.controller_target() else {continue;};
-                let focused=rt.controller_focused();
-                let packet=CtrlRealtimePacket {flags:if focused {0x02}else{0},control_epoch:target.control_epoch,
-                    seq:rt.ctrl_input_seq.fetch_add(1,Ordering::Relaxed),
-                    payload:ll_proto::CtrlRealtimePayload::Ping{sent_ts_ms:rt.control_now_ms() as u32}};
+                let Some(rt) = weak.upgrade() else {
+                    break;
+                };
+                if !rt.controller_focus.ready() {
+                    continue;
+                }
+                let Some(target) = rt.controller_target() else {
+                    continue;
+                };
+                let focused = rt.controller_focused();
+                let packet = CtrlRealtimePacket {
+                    flags: if focused { 0x02 } else { 0 },
+                    control_epoch: target.control_epoch,
+                    seq: rt.ctrl_input_seq.fetch_add(1, Ordering::Relaxed),
+                    payload: ll_proto::CtrlRealtimePayload::Ping {
+                        sent_ts_ms: rt.control_now_ms() as u32,
+                    },
+                };
                 // No network wait on the host watchdog. If a blur is pending,
                 // ready is false, and standby pings cannot renew a focused lease.
                 if rt.controller_focus.ready() && rt.controller_target_is_current(&target) {
-                    let sent=tokio::time::timeout(Duration::from_millis(200),rt.media.send_ctrl_realtime(&target.host,&packet)).await.is_ok_and(|r|r.is_ok());
-                    if !sent && focused && rt.controller_focused() && rt.controller_target_is_current(&target) {rt.controller_blur();}
+                    let sent = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        rt.media.send_ctrl_realtime(&target.host, &packet),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if !sent
+                        && focused
+                        && rt.controller_focused()
+                        && rt.controller_target_is_current(&target)
+                    {
+                        rt.controller_blur();
+                    }
                 }
             }
         });
@@ -1306,117 +1701,220 @@ impl AppRuntime {
 
     /// The returned exact cutoff token identifies the pipeline awaiting teardown.
     pub fn cut_local_sender_for_cleanup(&self) -> (u64, u64) {
-        let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
-        gate.0=gate.0.wrapping_add(1);
+        let mut gate = self
+            .local_sender_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gate.0 = gate.0.wrapping_add(1);
         self.close_local_sender_locked();
         (*self.room_generation.borrow(), gate.0)
     }
 
     fn close_local_sender_locked(&self) {
-        if let Some(capture)=&self.real_capture {capture.clear_local_preview();}
-        self.share_audio_generation.fetch_add(1,Ordering::SeqCst);
-        if let Some(engine)=&self.real_media {
+        if let Some(capture) = &self.real_capture {
+            capture.clear_local_preview();
+        }
+        self.share_audio_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(engine) = &self.real_media {
             engine.set_local_share_allowed(false);
             engine.set_share_audio_active(false);
         }
     }
 
-    pub fn begin_user_share_stop(&self) -> Result<UserShareStop<'_>,LlError> {
-        let mut gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
-        if gate.1 || !self.session.read().is_ok_and(|s|s.phase==RoomPhase::Active) {
+    pub fn begin_user_share_stop(&self) -> Result<UserShareStop<'_>, LlError> {
+        let mut gate = self
+            .local_sender_gate
+            .lock()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if gate.1
+            || !self
+                .session
+                .read()
+                .is_ok_and(|s| s.phase == RoomPhase::Active)
+        {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
-        let room_generation=*self.room_generation.borrow();
-        gate.2=gate.2.saturating_add(1);
-        gate.0=gate.0.wrapping_add(1);
+        let room_generation = *self.room_generation.borrow();
+        gate.2 = gate.2.saturating_add(1);
+        gate.0 = gate.0.wrapping_add(1);
         self.close_local_sender_locked();
-        Ok(UserShareStop{runtime:self,room_generation})
+        Ok(UserShareStop {
+            runtime: self,
+            room_generation,
+        })
     }
 
-    pub fn begin_share_transition(&self) -> Result<(u64,u64), LlError> {
-        let mut gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
-        if gate.1 || gate.2!=0 || !self.session.read().is_ok_and(|s|s.phase==RoomPhase::Active) { return Err(LlError::new(ErrorCode::InvalidState)); }
-        gate.0=gate.0.wrapping_add(1);
+    pub fn begin_share_transition(&self) -> Result<(u64, u64), LlError> {
+        let mut gate = self
+            .local_sender_gate
+            .lock()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if gate.1
+            || gate.2 != 0
+            || !self
+                .session
+                .read()
+                .is_ok_and(|s| s.phase == RoomPhase::Active)
+        {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        gate.0 = gate.0.wrapping_add(1);
         self.close_local_sender_locked();
-        Ok((*self.room_generation.borrow(),gate.0))
+        Ok((*self.room_generation.borrow(), gate.0))
     }
 
-    pub fn reset_share_pipeline(&self, token:(u64,u64)) -> Result<(),LlError> {
-        let gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
-        if gate.1 || gate.2!=0 || gate.0!=token.1 || *self.room_generation.borrow()!=token.0 {return Err(LlError::new(ErrorCode::InvalidState));}
+    pub fn reset_share_pipeline(&self, token: (u64, u64)) -> Result<(), LlError> {
+        let gate = self
+            .local_sender_gate
+            .lock()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
+        if gate.1 || gate.2 != 0 || gate.0 != token.1 || *self.room_generation.borrow() != token.0 {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
         self.close_local_sender_locked();
         Ok(())
     }
 
-    pub fn share_transition_current(&self, token:(u64,u64)) -> bool {
-        self.local_sender_gate.lock().is_ok_and(|gate| !gate.1 && gate.2==0 && gate.0==token.1 && *self.room_generation.borrow()==token.0)
+    pub fn share_transition_current(&self, token: (u64, u64)) -> bool {
+        self.local_sender_gate.lock().is_ok_and(|gate| {
+            !gate.1 && gate.2 == 0 && gate.0 == token.1 && *self.room_generation.borrow() == token.0
+        })
     }
 
     // Only this function may open the sender. Cancellation and exact authority
     // are checked in the same synchronous critical section as opening it.
     #[allow(clippy::too_many_arguments)]
-    pub fn open_share_if_current(&self, token:(u64,u64), epoch:u32, min_state_epoch:u32, kind:ShareSourceKind, source_id:&str, width:u32, height:u32, with_audio:bool) -> bool {
-        let Ok(gate)=self.local_sender_gate.lock() else{return false;};
-        if gate.1 || gate.2!=0 || gate.0!=token.1 || *self.room_generation.borrow()!=token.0 {return false;}
-        let Ok(session)=self.session.read() else{return false;};
-        let Some(coord)=session.coord.as_ref() else{return false;};
-        if session.phase!=RoomPhase::Active || coord.state_epoch<min_state_epoch || coord.share.share_epoch!=epoch
-            || coord.share.status!=ShareCoordStatus::Active || coord.share.sharer_peer_id!=session.self_peer_id
-            || coord.share.source_kind!=Some(kind)
-            || coord.share.source_display_id.as_deref()!=if kind==ShareSourceKind::Display {Some(source_id)}else{None}
-            || coord.share.display_width!=width || coord.share.display_height!=height || coord.share.has_audio!=with_audio
-            || (with_audio && self.native_audio.as_ref().is_some_and(|p|!p.is_share_audio_active())) {return false;}
-        let allowed = self.real_media.as_ref().is_none_or(|m| m.set_local_share_allowed_at_epoch(epoch));
+    pub fn open_share_if_current(
+        &self,
+        token: (u64, u64),
+        epoch: u32,
+        min_state_epoch: u32,
+        kind: ShareSourceKind,
+        source_id: &str,
+        width: u32,
+        height: u32,
+        with_audio: bool,
+    ) -> bool {
+        let Ok(gate) = self.local_sender_gate.lock() else {
+            return false;
+        };
+        if gate.1 || gate.2 != 0 || gate.0 != token.1 || *self.room_generation.borrow() != token.0 {
+            return false;
+        }
+        let Ok(session) = self.session.read() else {
+            return false;
+        };
+        let Some(coord) = session.coord.as_ref() else {
+            return false;
+        };
+        if session.phase != RoomPhase::Active
+            || coord.state_epoch < min_state_epoch
+            || coord.share.share_epoch != epoch
+            || coord.share.status != ShareCoordStatus::Active
+            || coord.share.sharer_peer_id != session.self_peer_id
+            || coord.share.source_kind != Some(kind)
+            || coord.share.source_display_id.as_deref()
+                != if kind == ShareSourceKind::Display {
+                    Some(source_id)
+                } else {
+                    None
+                }
+            || coord.share.display_width != width
+            || coord.share.display_height != height
+            || coord.share.has_audio != with_audio
+            || (with_audio
+                && self
+                    .native_audio
+                    .as_ref()
+                    .is_some_and(|p| !p.is_share_audio_active()))
+        {
+            return false;
+        }
+        let allowed = self
+            .real_media
+            .as_ref()
+            .is_none_or(|m| m.set_local_share_allowed_at_epoch(epoch));
         if allowed {
-            if let Some(capture)=&self.real_capture {capture.enable_local_preview(epoch, kind, source_id);}
+            if let Some(capture) = &self.real_capture {
+                capture.enable_local_preview(epoch, kind, source_id);
+            }
         }
         allowed
     }
 
     pub async fn stop_local_share(&self) {
         self.cut_local_sender();
-        self.grant_generation.fetch_add(1,Ordering::SeqCst);
+        self.grant_generation.fetch_add(1, Ordering::SeqCst);
         {
             let result = self.session.write().map(|mut sess| {
                 sess.local_share.hide_local_mirror = false;
-                if sess.guard.status!=ll_room::GuardStatus::Idle {
-                    crate::remote_safety::revoke_locked(&mut sess,self.input.as_ref(),ll_room::RevokeReason::StopShare)
-                } else { Ok(()) }
+                if sess.guard.status != ll_room::GuardStatus::Idle {
+                    crate::remote_safety::revoke_locked(
+                        &mut sess,
+                        self.input.as_ref(),
+                        ll_room::RevokeReason::StopShare,
+                    )
+                } else {
+                    Ok(())
+                }
             });
-            if let Ok(Err(err)) = result { self.emit_custom_event("ll://signaling_error",err); }
+            if let Ok(Err(err)) = result {
+                self.emit_custom_event("ll://signaling_error", err);
+            }
         }
 
         self.clear_local_grant();
-        if let Some(engine) = &self.real_media { engine.set_share_audio_active(false); }
-        if let Ok(mut slot) = self.share_audio_pid.lock() { *slot = None; }
+        if let Some(engine) = &self.real_media {
+            engine.set_share_audio_active(false);
+        }
+        if let Ok(mut slot) = self.share_audio_pid.lock() {
+            *slot = None;
+        }
         let _ = self.capture.stop_capture().await;
         let _ = self.audio.stop_share_audio().await;
-        if let Some(engine) = &self.real_media { let _ = engine.stop_screen_video().await; }
-
+        if let Some(engine) = &self.real_media {
+            let _ = engine.stop_screen_video().await;
+        }
     }
 
-    pub fn prepare_share_audio_pcm(&self) -> Result<(),LlError> {
-        if let Some(pipeline)=&self.native_audio {
-            let tx=self.share_pcm_sender.lock().map_err(|_|LlError::new(ErrorCode::Internal))?.clone()
-                .ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
-            let room=*self.room_generation.borrow();
-            let audio=self.share_audio_generation.load(Ordering::Acquire);
-            #[cfg(any(target_os="macos",target_os="windows"))]
-            pipeline.backend().set_share_pcm_callback(Some(Arc::new(move |pcm| {let _=tx.try_send((room,audio,pcm.to_vec()));})));
+    pub fn prepare_share_audio_pcm(&self) -> Result<(), LlError> {
+        if let Some(pipeline) = &self.native_audio {
+            let tx = self
+                .share_pcm_sender
+                .lock()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?
+                .clone()
+                .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+            let room = *self.room_generation.borrow();
+            let audio = self.share_audio_generation.load(Ordering::Acquire);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            pipeline
+                .backend()
+                .set_share_pcm_callback(Some(Arc::new(move |pcm| {
+                    let _ = tx.try_send((room, audio, pcm.to_vec()));
+                })));
         }
         Ok(())
     }
 
-    pub fn clear_playout_for_peer(&self,peer:&str) {
-        #[cfg(any(target_os="macos",target_os="windows"))]
-        if let Ok(guard)=self.native_speaker.lock() {if let Some(spk)=guard.as_ref(){spk.clear_peer(peer);}}
+    pub fn clear_playout_for_peer(&self, peer: &str) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Ok(guard) = self.native_speaker.lock() {
+            if let Some(spk) = guard.as_ref() {
+                spk.clear_peer(peer);
+            }
+        }
     }
 
     /// Deliver only within the same local authorization critical section as
     /// queue validation. Err means a stale producer (mic worker exits); None
     /// means a current but muted/inactive producer (worker can keep waiting).
     fn with_current_pcm_gate<T>(
-        &self, room: u64, producer: u64, kind: PcmGateKind, deliver: impl FnOnce(f32) -> T,
+        &self,
+        room: u64,
+        producer: u64,
+        kind: PcmGateKind,
+        deliver: impl FnOnce(f32) -> T,
     ) -> Result<Option<T>, ()> {
         let gate = self.local_sender_gate.lock().map_err(|_| ())?;
         let current_producer = match kind {
@@ -1429,11 +1927,15 @@ impl AppRuntime {
         let gain = match kind {
             PcmGateKind::Share => {
                 let snapshot = self.ui_snapshot();
-                if snapshot.phase != RoomPhase::Active { return Ok(None); }
+                if snapshot.phase != RoomPhase::Active {
+                    return Ok(None);
+                }
                 snapshot.local_voice.send_share_gain
             }
             PcmGateKind::Mic => {
-                if self.mic_muted.load(Ordering::Acquire) { return Ok(None); }
+                if self.mic_muted.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
                 1.0
             }
         };
@@ -1445,16 +1947,28 @@ impl AppRuntime {
     pub fn bind_share_audio(self: &Arc<Self>) {
         if let (Some(pipeline), Some(engine)) = (&self.native_audio, &self.real_media) {
             let weak = Arc::downgrade(self);
-            let (tx, mut rx) = mpsc::channel::<(u64,u64,Vec<i16>)>(8);
-            if let Ok(mut slot)=self.share_pcm_sender.lock(){*slot=Some(tx);}
+            let (tx, mut rx) = mpsc::channel::<(u64, u64, Vec<i16>)>(8);
+            if let Ok(mut slot) = self.share_pcm_sender.lock() {
+                *slot = Some(tx);
+            }
             let media = engine.clone();
             tauri::async_runtime::spawn(async move {
-                while let Some((generation,audio_generation,pcm)) = rx.recv().await {
-                    let Some(rt) = weak.upgrade() else { break; };
-                    let _ = rt.with_current_pcm_gate(generation,audio_generation,PcmGateKind::Share,|gain| {
-                        let pcm: Vec<i16> = pcm.iter().map(|s| (f32::from(*s) * gain).clamp(-32768.0,32767.0) as i16).collect();
-                        poll_native_once(media.push_share_audio_frame(&pcm))
-                    });
+                while let Some((generation, audio_generation, pcm)) = rx.recv().await {
+                    let Some(rt) = weak.upgrade() else {
+                        break;
+                    };
+                    let _ = rt.with_current_pcm_gate(
+                        generation,
+                        audio_generation,
+                        PcmGateKind::Share,
+                        |gain| {
+                            let pcm: Vec<i16> = pcm
+                                .iter()
+                                .map(|s| (f32::from(*s) * gain).clamp(-32768.0, 32767.0) as i16)
+                                .collect();
+                            poll_native_once(media.push_share_audio_frame(&pcm))
+                        },
+                    );
                 }
             });
             let weak = Arc::downgrade(self);
@@ -1548,14 +2062,34 @@ impl AppRuntime {
                 let generation = *rt.room_generation.borrow();
                 tauri::async_runtime::spawn(async move {
                     let _operation = rt.room_op.lock().await;
-                    if *rt.room_generation.borrow() != generation { return; }
+                    if *rt.room_generation.borrow() != generation {
+                        return;
+                    }
                     // Ignore late callbacks for a previously replaced source.
-                    if rt.real_capture.as_ref().and_then(|m| m.active_source()).is_some_and(|s| s.id != source_id) { return; }
+                    if rt
+                        .real_capture
+                        .as_ref()
+                        .and_then(|m| m.active_source())
+                        .is_some_and(|s| s.id != source_id)
+                    {
+                        return;
+                    }
                     let snapshot = rt.ui_snapshot();
-                    if snapshot.coord.as_ref().is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id) {
-                        let epoch = snapshot.coord.as_ref().map(|c| c.share.share_epoch).unwrap_or(0);
+                    if snapshot
+                        .coord
+                        .as_ref()
+                        .is_some_and(|c| c.share.sharer_peer_id == snapshot.self_peer_id)
+                    {
+                        let epoch = snapshot
+                            .coord
+                            .as_ref()
+                            .map(|c| c.share.share_epoch)
+                            .unwrap_or(0);
                         rt.stop_local_share().await;
-                        rt.send_signaling("share_stop", json!({"shareEpoch":epoch,"reason":"source_closed"}));
+                        rt.send_signaling(
+                            "share_stop",
+                            json!({"shareEpoch":epoch,"reason":"source_closed"}),
+                        );
                         rt.emit_current_snapshot();
                     }
                 });
@@ -1565,90 +2099,175 @@ impl AppRuntime {
 
     /// True only for a live member of the exact current room. Call under room_sync_gate
     /// alongside the media transport stamp, rather than trusting a queued peer ID alone.
-    fn current_inbound_member(s: &ll_room::RoomSession, stamp: &ll_media::inbound::InboundStamp) -> bool {
-        stamp.is_current() && s.phase == RoomPhase::Active
+    fn current_inbound_member(
+        s: &ll_room::RoomSession,
+        stamp: &ll_media::inbound::InboundStamp,
+    ) -> bool {
+        stamp.is_current()
+            && s.phase == RoomPhase::Active
             && s.self_peer_id.as_deref() != Some(stamp.peer_id())
-            && s.coord.as_ref().is_some_and(|coord| coord.peers.iter().any(|p|p.peer_id == stamp.peer_id()))
+            && s.coord
+                .as_ref()
+                .is_some_and(|coord| coord.peers.iter().any(|p| p.peer_id == stamp.peer_id()))
     }
 
     /// Dedicated bounded control, chat and file consumers. Awaiting a file-channel
     /// reply never delays an input release; a saturated peer is revoked/reconnected.
     pub fn start_inbound_media_pump(self: &Arc<Self>) {
-        let Some(rx_arc) = self.inbound_media_rx.clone() else { return; };
+        let Some(rx_arc) = self.inbound_media_rx.clone() else {
+            return;
+        };
         let rt = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            let Some(rx)=rx_arc.lock().await.take() else {return;};
-            let (mut control,mut chat,mut file)=rx.split();
-            let chat_rt=Arc::clone(&rt);
+            let Some(rx) = rx_arc.lock().await.take() else {
+                return;
+            };
+            let (mut control, mut chat, mut file) = rx.split();
+            let chat_rt = Arc::clone(&rt);
             tauri::async_runtime::spawn(async move {
-                while let Some(envelope)=chat.recv().await {
-                    let (stamp,event,_permit,receipt)=envelope.into_parts();
-                    let accepted=chat_rt.with_current_room_sync(stamp.host_generation(),|| {
-                        let Ok(mut session)=chat_rt.session.write() else {return None;};
-                        if !Self::current_inbound_member(&session,&stamp){return None;}
-                        match event {
-                            InboundMediaEvent::ChatText{peer_id,msg_id,sent_at_ms,body}=>session.chat.push_text(msg_id,peer_id,sent_at_ms,body,&[],false).ok(),
-                            InboundMediaEvent::ChatImage(img)=>{
-                                let thumb=img.bytes.clone();
-                                session.chat.push_image(img.msg_id,img.peer_id,img.sent_at_ms,img.mime,img.width,img.height,thumb,img.bytes,&[],false).ok()
+                while let Some(envelope) = chat.recv().await {
+                    let (stamp, event, _permit, receipt) = envelope.into_parts();
+                    let accepted = chat_rt
+                        .with_current_room_sync(stamp.host_generation(), || {
+                            let Ok(mut session) = chat_rt.session.write() else {
+                                return None;
+                            };
+                            if !Self::current_inbound_member(&session, &stamp) {
+                                return None;
                             }
-                            InboundMediaEvent::ChatAck{peer_id,msg_id,ok}=>{
-                                if ok {session.chat.ack_from_peer(&msg_id,&peer_id);}
-                                Some(ok)
+                            match event {
+                                InboundMediaEvent::ChatText {
+                                    peer_id,
+                                    msg_id,
+                                    sent_at_ms,
+                                    body,
+                                } => session
+                                    .chat
+                                    .push_text(msg_id, peer_id, sent_at_ms, body, &[], false)
+                                    .ok(),
+                                InboundMediaEvent::ChatImage(img) => {
+                                    let thumb = img.bytes.clone();
+                                    session
+                                        .chat
+                                        .push_image(
+                                            img.msg_id,
+                                            img.peer_id,
+                                            img.sent_at_ms,
+                                            img.mime,
+                                            img.width,
+                                            img.height,
+                                            thumb,
+                                            img.bytes,
+                                            &[],
+                                            false,
+                                        )
+                                        .ok()
+                                }
+                                InboundMediaEvent::ChatAck {
+                                    peer_id,
+                                    msg_id,
+                                    ok,
+                                } => {
+                                    if ok {
+                                        session.chat.ack_from_peer(&msg_id, &peer_id);
+                                    }
+                                    Some(ok)
+                                }
+                                _ => None,
                             }
-                            _=>None,
-                        }
-                    }).flatten();
-                    if let Some(receipt)=receipt {receipt.finish(accepted.is_some());}
-                    if accepted==Some(true) {chat_rt.emit_current_snapshot();}
+                        })
+                        .flatten();
+                    if let Some(receipt) = receipt {
+                        receipt.finish(accepted.is_some());
+                    }
+                    if accepted == Some(true) {
+                        chat_rt.emit_current_snapshot();
+                    }
                 }
             });
-            let file_rt=Arc::clone(&rt);
+            let file_rt = Arc::clone(&rt);
             tauri::async_runtime::spawn(async move {
-                while let Some(envelope)=file.recv().await {
-                    let (stamp,event,_permit,_receipt)=envelope.into_parts();
-                    if let InboundMediaEvent::FileChunk{peer_id,bytes}=event {
-                        let epoch=file_rt.with_current_room_sync(stamp.host_generation(),|| {
-                            let valid=file_rt.session.read().is_ok_and(|s|Self::current_inbound_member(&s,&stamp));
-                            if !valid{return None;}
-                            crate::v3::inbound_epoch(&file_rt,&peer_id).ok()
-                        }).flatten();
-                        if let Some(epoch)=epoch {
-                            if crate::v3::receive_at_epoch(&file_rt,&peer_id,&bytes,epoch).await.is_err(){
-                                file_rt.record_event("warn","v3.invalid_or_unconsented_frame",None);
+                while let Some(envelope) = file.recv().await {
+                    let (stamp, event, _permit, _receipt) = envelope.into_parts();
+                    if let InboundMediaEvent::FileChunk { peer_id, bytes } = event {
+                        let epoch = file_rt
+                            .with_current_room_sync(stamp.host_generation(), || {
+                                let valid = file_rt
+                                    .session
+                                    .read()
+                                    .is_ok_and(|s| Self::current_inbound_member(&s, &stamp));
+                                if !valid {
+                                    return None;
+                                }
+                                crate::v3::inbound_epoch(&file_rt, &peer_id).ok()
+                            })
+                            .flatten();
+                        if let Some(epoch) = epoch {
+                            if crate::v3::receive_at_epoch(&file_rt, &peer_id, &bytes, epoch)
+                                .await
+                                .is_err()
+                            {
+                                file_rt.record_event(
+                                    "warn",
+                                    "v3.invalid_or_unconsented_frame",
+                                    None,
+                                );
                             }
                         }
                     }
                 }
             });
-            let (pong_tx,mut pong_rx)=mpsc::channel::<(ll_media::inbound::InboundStamp,PeerId,CtrlRealtimePacket)>(16);
-            let pong_rt=Arc::clone(&rt);
+            let (pong_tx, mut pong_rx) =
+                mpsc::channel::<(ll_media::inbound::InboundStamp, PeerId, CtrlRealtimePacket)>(16);
+            let pong_rt = Arc::clone(&rt);
             tauri::async_runtime::spawn(async move {
-                while let Some((stamp,peer,packet))=pong_rx.recv().await {
-                    if stamp.is_current() && *pong_rt.room_generation.borrow()==stamp.host_generation(){let _=pong_rt.media.send_ctrl_realtime(&peer,&packet).await;}
+                while let Some((stamp, peer, packet)) = pong_rx.recv().await {
+                    if stamp.is_current()
+                        && *pong_rt.room_generation.borrow() == stamp.host_generation()
+                    {
+                        let _ = pong_rt.media.send_ctrl_realtime(&peer, &packet).await;
+                    }
                 }
             });
-            let (ack_tx,mut ack_rx)=mpsc::channel::<(ll_media::inbound::InboundStamp,PeerId,CtrlReliableMsg)>(16);
-            let ack_rt=Arc::clone(&rt);
+            let (ack_tx, mut ack_rx) =
+                mpsc::channel::<(ll_media::inbound::InboundStamp, PeerId, CtrlReliableMsg)>(16);
+            let ack_rt = Arc::clone(&rt);
             tauri::async_runtime::spawn(async move {
-                while let Some((stamp,peer,msg))=ack_rx.recv().await {
-                    if !stamp.is_current() || *ack_rt.room_generation.borrow()!=stamp.host_generation(){continue;}
-                    let CtrlReliableMsg::FocusAck{control_epoch,..}=&msg else {continue;};
-                    let sent=tokio::time::timeout(Duration::from_millis(600),ack_rt.media.send_ctrl_reliable(&peer,&msg)).await.is_ok_and(|r|r.is_ok());
-                    if !sent && stamp.is_current() && *ack_rt.room_generation.borrow()==stamp.host_generation()
-                        && ack_rt.session.read().is_ok_and(|s|s.guard.control_epoch==*control_epoch && s.guard.controller_peer_id.as_ref()==Some(&peer)) {
+                while let Some((stamp, peer, msg)) = ack_rx.recv().await {
+                    if !stamp.is_current()
+                        || *ack_rt.room_generation.borrow() != stamp.host_generation()
+                    {
+                        continue;
+                    }
+                    let CtrlReliableMsg::FocusAck { control_epoch, .. } = &msg else {
+                        continue;
+                    };
+                    let sent = tokio::time::timeout(
+                        Duration::from_millis(600),
+                        ack_rt.media.send_ctrl_reliable(&peer, &msg),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if !sent
+                        && stamp.is_current()
+                        && *ack_rt.room_generation.borrow() == stamp.host_generation()
+                        && ack_rt.session.read().is_ok_and(|s| {
+                            s.guard.control_epoch == *control_epoch
+                                && s.guard.controller_peer_id.as_ref() == Some(&peer)
+                        })
+                    {
                         ack_rt.emergency_remote_stop();
                     }
                 }
             });
-            while let Some(envelope)=control.recv().await {
-                let (stamp,event,_permit,_receipt)=envelope.into_parts();
-                let generation=stamp.host_generation();
+            while let Some(envelope) = control.recv().await {
+                let (stamp, event, _permit, _receipt) = envelope.into_parts();
+                let generation = stamp.host_generation();
                 // No async operation under the generation fence. Native input, including
                 // release, must apply while the exact room generation is held.
-                let mut pong=None;
-                let mut ack=None;
-                let mut reset=false;
+                let mut pong = None;
+                let mut ack = None;
+                let mut reset = false;
                 let _=rt.with_current_room_sync(generation,|| {
                     // Faults originate from an authenticated native peer instance, possibly
                     // before its welcome/StateSync is applied. Never lose that one-shot fault
@@ -1698,155 +2317,315 @@ impl AppRuntime {
                         _=>{}
                     }
                 });
-                if reset {rt.request_overload_reset(&stamp);}
-                if let Some((peer,msg))=ack {
-                    if ack_tx.try_send((stamp.clone(),peer,msg)).is_err() {rt.emergency_remote_stop();}
+                if reset {
+                    rt.request_overload_reset(&stamp);
                 }
-                if let Some((peer,packet))=pong {
+                if let Some((peer, msg)) = ack {
+                    if ack_tx.try_send((stamp.clone(), peer, msg)).is_err() {
+                        rt.emergency_remote_stop();
+                    }
+                }
+                if let Some((peer, packet)) = pong {
                     // A pong must never hold the release worker across an await.
                     // Probe replies are explicitly unreliable; dropping a pong on
                     // saturation is counted as RTT packet loss, never as reliable input.
-                    let _=pong_tx.try_send((stamp,peer,packet));
+                    let _ = pong_tx.try_send((stamp, peer, packet));
                 }
             }
         });
     }
 
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
-    if samples.is_empty() { return 0.0; }
-    (samples.iter().map(|&s| (f32::from(s) / 32768.0).powi(2)).sum::<f32>() / samples.len() as f32).sqrt()
-}
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        (samples
+            .iter()
+            .map(|&s| (f32::from(s) / 32768.0).powi(2))
+            .sum::<f32>()
+            / samples.len() as f32)
+            .sqrt()
+    }
 
     /// Open speaker only on room entry; mic is opened lazily after explicit unmute.
     pub fn start_live_audio_io(self: &Arc<Self>) -> Result<(), LlError> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            let Some(engine) = self.real_media.clone() else { return Ok(()); };
+            let Some(engine) = self.real_media.clone() else {
+                return Ok(());
+            };
             let generation = *self.room_generation.borrow();
-            let output = self.settings.read().ok().and_then(|s| s.audio.preferred_output_id.clone());
+            let output = self
+                .settings
+                .read()
+                .ok()
+                .and_then(|s| s.audio.preferred_output_id.clone());
             self.restart_live_audio_output_for_room(output.as_deref(), generation)?;
             self.with_current_room_sync(generation, || {
-            let audio_generation = self.audio_playout_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let weak = Arc::downgrade(self);
-            engine.set_remote_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
-                let Some(rt) = weak.upgrade() else { return; };
-                if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
-                let (gain, muted) = rt.session.read().ok().map(|s| (
-                    s.local_voice.peer_volumes.get(peer_id).copied().unwrap_or(1.0),
-                    s.local_voice.peer_muted.get(peer_id).copied().unwrap_or(false)
-                )).unwrap_or((1.0,false));
-                if muted || gain <= 0.001 { return; }
-                let scaled: Vec<i16> = samples.iter().map(|&s| {
-                    (ll_audio::soft_clip((f32::from(s)/32768.0)*gain)*32767.0).round() as i16
-                }).collect();
-                if let Some(pipeline) = rt.native_audio.as_ref() {
-                    pipeline.observe_render_pcm(&scaled);
-                }
-                if Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
-                    if let Ok(mut map) = rt.peer_speaking_until_ms.lock() {
-                        map.insert(peer_id.clone(), Self::now_ms().saturating_add(300));
-                    }
-                }
-                if let Ok(guard) = rt.native_speaker.lock() {
-                    if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
-                    if let Some(spk) = guard.as_ref() {
-                        if spk.play_peer_pcm(peer_id, &scaled) && Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
-                            if let Ok(mut map) = rt.peer_speaking_until_ms.lock() { map.insert(peer_id.clone(), Self::now_ms().saturating_add(300)); }
+                let audio_generation = self
+                    .audio_playout_generation
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
+                let weak = Arc::downgrade(self);
+                engine.set_remote_audio_callback(Some(Arc::new(
+                    move |peer_id, samples, _sr, _ch| {
+                        let Some(rt) = weak.upgrade() else {
+                            return;
+                        };
+                        if *rt.room_generation.borrow() != generation
+                            || rt.audio_playout_generation.load(Ordering::Acquire)
+                                != audio_generation
+                        {
+                            return;
                         }
-                    }
-                };
-            })));
-            let weak = Arc::downgrade(self);
-            engine.set_remote_share_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
-                let Some(rt) = weak.upgrade() else { return; };
-                if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
-                let gain = rt.session.read().map(|s| s.local_voice.recv_share_gain).unwrap_or(0.0);
-                if gain <= 0.001 { return; }
-                let scaled: Vec<i16> = samples.iter().map(|s| (f32::from(*s)*gain).clamp(-32768.0,32767.0) as i16).collect();
-                if let Some(pipeline) = rt.native_audio.as_ref() {
-                    pipeline.observe_render_pcm(&scaled);
-                }
-                if let Ok(guard) = rt.native_speaker.lock() {
-                    if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
-                    if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(&format!("screen:{peer_id}"),&scaled); }
-                };
-            })));
-            }).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+                        let (gain, muted) = rt
+                            .session
+                            .read()
+                            .ok()
+                            .map(|s| {
+                                (
+                                    s.local_voice
+                                        .peer_volumes
+                                        .get(peer_id)
+                                        .copied()
+                                        .unwrap_or(1.0),
+                                    s.local_voice
+                                        .peer_muted
+                                        .get(peer_id)
+                                        .copied()
+                                        .unwrap_or(false),
+                                )
+                            })
+                            .unwrap_or((1.0, false));
+                        if muted || gain <= 0.001 {
+                            return;
+                        }
+                        let scaled: Vec<i16> = samples
+                            .iter()
+                            .map(|&s| {
+                                (ll_audio::soft_clip((f32::from(s) / 32768.0) * gain) * 32767.0)
+                                    .round() as i16
+                            })
+                            .collect();
+                        if let Some(pipeline) = rt.native_audio.as_ref() {
+                            pipeline.observe_render_pcm(&scaled);
+                        }
+                        if Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
+                            if let Ok(mut map) = rt.peer_speaking_until_ms.lock() {
+                                map.insert(peer_id.clone(), Self::now_ms().saturating_add(300));
+                            }
+                        }
+                        if let Ok(guard) = rt.native_speaker.lock() {
+                            if *rt.room_generation.borrow() != generation
+                                || rt.audio_playout_generation.load(Ordering::Acquire)
+                                    != audio_generation
+                            {
+                                return;
+                            }
+                            if let Some(spk) = guard.as_ref() {
+                                if spk.play_peer_pcm(peer_id, &scaled)
+                                    && Self::compute_pcm_i16_rms(&scaled) >= 0.015
+                                {
+                                    if let Ok(mut map) = rt.peer_speaking_until_ms.lock() {
+                                        map.insert(
+                                            peer_id.clone(),
+                                            Self::now_ms().saturating_add(300),
+                                        );
+                                    }
+                                }
+                            }
+                        };
+                    },
+                )));
+                let weak = Arc::downgrade(self);
+                engine.set_remote_share_audio_callback(Some(Arc::new(
+                    move |peer_id, samples, _sr, _ch| {
+                        let Some(rt) = weak.upgrade() else {
+                            return;
+                        };
+                        if *rt.room_generation.borrow() != generation
+                            || rt.audio_playout_generation.load(Ordering::Acquire)
+                                != audio_generation
+                        {
+                            return;
+                        }
+                        let gain = rt
+                            .session
+                            .read()
+                            .map(|s| s.local_voice.recv_share_gain)
+                            .unwrap_or(0.0);
+                        if gain <= 0.001 {
+                            return;
+                        }
+                        let scaled: Vec<i16> = samples
+                            .iter()
+                            .map(|s| (f32::from(*s) * gain).clamp(-32768.0, 32767.0) as i16)
+                            .collect();
+                        if let Some(pipeline) = rt.native_audio.as_ref() {
+                            pipeline.observe_render_pcm(&scaled);
+                        }
+                        if let Ok(guard) = rt.native_speaker.lock() {
+                            if *rt.room_generation.borrow() != generation
+                                || rt.audio_playout_generation.load(Ordering::Acquire)
+                                    != audio_generation
+                            {
+                                return;
+                            }
+                            if let Some(spk) = guard.as_ref() {
+                                spk.play_peer_pcm(&format!("screen:{peer_id}"), &scaled);
+                            }
+                        };
+                    },
+                )));
+            })
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
         }
         Ok(())
     }
 
-    pub fn restart_live_audio_input(self: &Arc<Self>, device_id: Option<&str>) -> Result<(), LlError> {
+    pub fn restart_live_audio_input(
+        self: &Arc<Self>,
+        device_id: Option<&str>,
+    ) -> Result<(), LlError> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            let Some(engine) = self.real_media.clone() else { return Ok(()); };
+            let Some(engine) = self.real_media.clone() else {
+                return Ok(());
+            };
             use crate::voice_runtime::{voice_config, MicFrame, VoiceWorker};
             let (mic_tx, mut mic_rx) = mpsc::channel::<MicFrame>(8);
             let generation = *self.room_generation.borrow();
             let identity = self.ui_snapshot().img_base_url;
-            let mic_generation=self.mic_generation.load(Ordering::Acquire).wrapping_add(1);
+            let mic_generation = self.mic_generation.load(Ordering::Acquire).wrapping_add(1);
             let weak = Arc::downgrade(self);
             let weak_send = weak.clone();
-            let initial_config = voice_config(self.settings.read().map(|s| s.audio.voice_processing).unwrap_or_default());
+            let initial_config = voice_config(
+                self.settings
+                    .read()
+                    .map(|s| s.audio.voice_processing)
+                    .unwrap_or_default(),
+            );
             tauri::async_runtime::spawn(async move {
                 let mut worker = VoiceWorker::new(initial_config);
                 let mut last_emit_ms = 0u64;
                 while let Some(mut frame) = mic_rx.recv().await {
-                    let Some(rt) = weak_send.upgrade() else { break; };
-                    if frame.expired() { rt.voice_runtime.capture_dropped(); continue; }
+                    let Some(rt) = weak_send.upgrade() else {
+                        break;
+                    };
+                    if frame.expired() {
+                        rt.voice_runtime.capture_dropped();
+                        continue;
+                    }
                     // DSP work is outside the sender authorization lock. Validate
                     // again at the actual send point after processing completes.
-                    match rt.with_current_pcm_gate(generation, mic_generation, PcmGateKind::Mic, |_| ()) {
+                    match rt.with_current_pcm_gate(
+                        generation,
+                        mic_generation,
+                        PcmGateKind::Mic,
+                        |_| (),
+                    ) {
                         Err(()) => break,
                         Ok(None) => continue,
                         Ok(Some(())) => {}
                     }
-                    let config = voice_config(rt.settings.read().map(|s|s.audio.voice_processing).unwrap_or_default());
+                    let config = voice_config(
+                        rt.settings
+                            .read()
+                            .map(|s| s.audio.voice_processing)
+                            .unwrap_or_default(),
+                    );
                     let result = worker.process(&rt.voice_runtime, &mut frame, config);
                     // Preserve the local native render-reference echo gate on
                     // top of the remote voice runtime's AEC/NS/AGC processing.
                     if let Some(pipeline) = rt.native_audio.as_ref() {
-                        if let Some(input) = AudioFrame10ms::from_i16_pcm(ChannelLayout::Mono, &frame.pcm) {
+                        if let Some(input) =
+                            AudioFrame10ms::from_i16_pcm(ChannelLayout::Mono, &frame.pcm)
+                        {
                             let processed = pipeline.process_capture_mic(&input).to_i16_pcm();
                             if processed.len() == frame.pcm.len() {
                                 frame.pcm.copy_from_slice(&processed);
                             }
                         }
                     }
-                    let telemetry = match rt.with_current_pcm_gate(generation, mic_generation, PcmGateKind::Mic, |_| {
-                        let delivered = poll_native_once(engine.push_mic_audio_frame(&frame.pcm));
-                        if delivered != Some(true) { rt.voice_runtime.capture_dropped(); }
-                        rt.voice_runtime.publish(generation, mic_generation, config, result)
-                    }) {
+                    let telemetry = match rt.with_current_pcm_gate(
+                        generation,
+                        mic_generation,
+                        PcmGateKind::Mic,
+                        |_| {
+                            let delivered =
+                                poll_native_once(engine.push_mic_audio_frame(&frame.pcm));
+                            if delivered != Some(true) {
+                                rt.voice_runtime.capture_dropped();
+                            }
+                            rt.voice_runtime
+                                .publish(generation, mic_generation, config, result)
+                        },
+                    ) {
                         Err(()) => break,
                         Ok(None) => continue,
                         Ok(Some(sample)) => sample,
                     };
                     let now = Self::now_ms();
-                    if now.saturating_sub(last_emit_ms) >= 66 && *rt.room_generation.borrow() == generation
-                        && rt.mic_generation.load(Ordering::Acquire) == mic_generation && !rt.mic_muted.load(Ordering::Acquire) {
+                    if now.saturating_sub(last_emit_ms) >= 66
+                        && *rt.room_generation.borrow() == generation
+                        && rt.mic_generation.load(Ordering::Acquire) == mic_generation
+                        && !rt.mic_muted.load(Ordering::Acquire)
+                    {
                         last_emit_ms = now;
                         let rms = result.processed_rms;
-                        let peers: BTreeMap<String, bool> = rt.peer_speaking_until_ms.lock().ok()
-                            .map(|m| m.iter().map(|(k,until)| (k.clone(), *until >= now)).collect()).unwrap_or_default();
+                        let peers: BTreeMap<String, bool> = rt
+                            .peer_speaking_until_ms
+                            .lock()
+                            .ok()
+                            .map(|m| {
+                                m.iter()
+                                    .map(|(k, until)| (k.clone(), *until >= now))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         rt.emit_custom_event(EVENT_AUDIO_LEVELS, json!({"roomSessionId":identity,"selfRms":rms,"selfSpeaking":rms>=0.004,"peerSpeaking":peers,"voiceProcessing":telemetry.summary()}));
                     }
                 }
             });
-            let cap = ll_audio::NativeMicCapture::start(device_id, Arc::new(move |pcm| {
-                let Some(rt) = weak.upgrade() else { return; };
-                if *rt.room_generation.borrow()!=generation || rt.mic_generation.load(Ordering::Acquire)!=mic_generation || rt.mic_muted.load(Ordering::Acquire){return;}
-                if let Some(frame) = MicFrame::new(pcm) {
-                    if mic_tx.try_send(frame).is_err() { rt.voice_runtime.capture_dropped(); }
-                } else { rt.voice_runtime.capture_dropped(); }
-            })).map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("mic start: {e}")))?;
-            let previous={
-                let gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
-                if gate.1 || *self.room_generation.borrow()!=generation || self.mic_generation.load(Ordering::Acquire).wrapping_add(1)!=mic_generation {return Err(LlError::new(ErrorCode::InvalidState));}
-                let mut slot=self.native_mic.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
-                self.mic_generation.store(mic_generation,Ordering::Release);
+            let cap = ll_audio::NativeMicCapture::start(
+                device_id,
+                Arc::new(move |pcm| {
+                    let Some(rt) = weak.upgrade() else {
+                        return;
+                    };
+                    if *rt.room_generation.borrow() != generation
+                        || rt.mic_generation.load(Ordering::Acquire) != mic_generation
+                        || rt.mic_muted.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    if let Some(frame) = MicFrame::new(pcm) {
+                        if mic_tx.try_send(frame).is_err() {
+                            rt.voice_runtime.capture_dropped();
+                        }
+                    } else {
+                        rt.voice_runtime.capture_dropped();
+                    }
+                }),
+            )
+            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("mic start: {e}")))?;
+            let previous = {
+                let gate = self
+                    .local_sender_gate
+                    .lock()
+                    .map_err(|_| LlError::new(ErrorCode::Internal))?;
+                if gate.1
+                    || *self.room_generation.borrow() != generation
+                    || self.mic_generation.load(Ordering::Acquire).wrapping_add(1) != mic_generation
+                {
+                    return Err(LlError::new(ErrorCode::InvalidState));
+                }
+                let mut slot = self
+                    .native_mic
+                    .lock()
+                    .map_err(|_| LlError::new(ErrorCode::Internal))?;
+                self.mic_generation.store(mic_generation, Ordering::Release);
                 self.voice_runtime.clear_status();
                 self.voice_runtime.reset_capture_drops();
                 slot.replace(cap)
@@ -1863,56 +2642,90 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
             self.restart_live_audio_output_for_room(device_id, generation)
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        { let _ = device_id; Ok(()) }
+        {
+            let _ = device_id;
+            Ok(())
+        }
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    fn restart_live_audio_output_for_room(&self, device_id: Option<&str>, generation: u64) -> Result<(), LlError> {
-            if self.real_media.is_none() { return Ok(()); }
-            if *self.room_generation.borrow() != generation { return Err(LlError::new(ErrorCode::InvalidState)); }
-            let reference = Arc::new(crate::voice_runtime::RenderReference::default());
-            let callback_ref = Arc::clone(&reference);
-            let playback = ll_audio::NativeSpeakerPlayback::start_with_render_reference(device_id, move |pcm, at| callback_ref.push(pcm, at))
-                .map_err(|e| LlError::with_detail(ErrorCode::AudioOutSwitchFail, format!("speaker start: {e}")))?;
-            let previous = self.with_current_room_sync(generation, || {
-                let mut slot = self.native_speaker.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+    fn restart_live_audio_output_for_room(
+        &self,
+        device_id: Option<&str>,
+        generation: u64,
+    ) -> Result<(), LlError> {
+        if self.real_media.is_none() {
+            return Ok(());
+        }
+        if *self.room_generation.borrow() != generation {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        let reference = Arc::new(crate::voice_runtime::RenderReference::default());
+        let callback_ref = Arc::clone(&reference);
+        let playback = ll_audio::NativeSpeakerPlayback::start_with_render_reference(
+            device_id,
+            move |pcm, at| callback_ref.push(pcm, at),
+        )
+        .map_err(|e| {
+            LlError::with_detail(ErrorCode::AudioOutSwitchFail, format!("speaker start: {e}"))
+        })?;
+        let previous = self
+            .with_current_room_sync(generation, || {
+                let mut slot = self
+                    .native_speaker
+                    .lock()
+                    .map_err(|_| LlError::new(ErrorCode::Internal))?;
                 let old = slot.replace(playback);
                 self.voice_runtime.replace_reference(Some(reference));
                 Ok::<_, LlError>(old)
-            }).ok_or_else(|| LlError::new(ErrorCode::InvalidState))??;
-            drop(previous);
-            Ok(())
+            })
+            .ok_or_else(|| LlError::new(ErrorCode::InvalidState))??;
+        drop(previous);
+        Ok(())
     }
 
     pub fn stop_mic_test(&self) {
-        self.mic_test_request_generation.fetch_add(1, Ordering::SeqCst);
+        self.mic_test_request_generation
+            .fetch_add(1, Ordering::SeqCst);
         self.mic_test.stop();
     }
 
     pub fn stop_live_mic(&self) {
         {
-            let _gate=self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
-            self.mic_generation.fetch_add(1,Ordering::SeqCst);
+            let _gate = self
+                .local_sender_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.mic_generation.fetch_add(1, Ordering::SeqCst);
             self.mic_muted.store(true, Ordering::Release);
         }
         self.stop_mic_test();
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.voice_runtime.clear_status();
-            if let Ok(mut slot) = self.native_mic.lock() { *slot = None; }
+            if let Ok(mut slot) = self.native_mic.lock() {
+                *slot = None;
+            }
         }
     }
 
     pub fn stop_live_audio_io(&self) {
         self.audio_playout_generation.fetch_add(1, Ordering::AcqRel);
         self.stop_live_mic();
-        if let Some(engine) = &self.real_media { engine.set_remote_audio_callback(None); engine.set_remote_share_audio_callback(None); }
+        if let Some(engine) = &self.real_media {
+            engine.set_remote_audio_callback(None);
+            engine.set_remote_share_audio_callback(None);
+        }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            if let Ok(mut slot) = self.native_speaker.lock() { *slot = None; }
+            if let Ok(mut slot) = self.native_speaker.lock() {
+                *slot = None;
+            }
             self.voice_runtime.replace_reference(None);
         }
-        if let Ok(mut peers) = self.peer_speaking_until_ms.lock() { peers.clear(); }
+        if let Ok(mut peers) = self.peer_speaking_until_ms.lock() {
+            peers.clear();
+        }
     }
 
     /// Emits `ll://media_stats` at 1 Hz while in an active room.
@@ -1940,8 +2753,13 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 let generation = *rt.room_generation.borrow();
                 if let Some(stats) = rt.media.collect_stats().await {
                     let current = rt.ui_snapshot();
-                    if *rt.room_generation.borrow()!=generation || current.img_base_url != identity
-                        || current.coord.as_ref().map(|coord| coord.share.share_epoch) != share_epoch { continue; }
+                    if *rt.room_generation.borrow() != generation
+                        || current.img_base_url != identity
+                        || current.coord.as_ref().map(|coord| coord.share.share_epoch)
+                            != share_epoch
+                    {
+                        continue;
+                    }
                     rt.emit_custom_event(
                         EVENT_MEDIA_STATS,
                         json!({
@@ -1971,8 +2789,15 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
         // A recent frame from the current authorized live mic is required.
         // No mock/configuration inference and no device open for diagnostics.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let processing = if self.mic_muted.load(Ordering::Acquire) { None } else {
-            self.voice_runtime.latest(*self.room_generation.borrow(), self.mic_generation.load(Ordering::Acquire)).map(|sample| sample.summary())
+        let processing = if self.mic_muted.load(Ordering::Acquire) {
+            None
+        } else {
+            self.voice_runtime
+                .latest(
+                    *self.room_generation.borrow(),
+                    self.mic_generation.load(Ordering::Acquire),
+                )
+                .map(|sample| sample.summary())
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let processing: Option<ll_proto::VoiceDspSummary> = None;
@@ -1991,7 +2816,10 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
             });
             let role = if !share_active {
                 "voice"
-            } else if sess.coord.as_ref().and_then(|c| c.share.sharer_peer_id.as_deref())
+            } else if sess
+                .coord
+                .as_ref()
+                .and_then(|c| c.share.sharer_peer_id.as_deref())
                 == sess.self_peer_id.as_deref()
             {
                 "sharer"
@@ -2023,11 +2851,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 .ok()
                 .and_then(|g| g.as_ref().map(|z| (**z).clone()));
 
-            let timeline = self
-                .timeline
-                .read()
-                .map(|t| t.clone())
-                .unwrap_or_default();
+            let timeline = self.timeline.read().map(|t| t.clone()).unwrap_or_default();
 
             let report = DiagnosticReport {
                 schema_version: 1,
@@ -2086,7 +2910,8 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
         {
             if let Ok(mut sess) = self.session.write() {
                 let releases = sess.leave_room();
-                let _ = crate::remote_safety::release_locked(&mut sess,self.input.as_ref(),&releases);
+                let _ =
+                    crate::remote_safety::release_locked(&mut sess, self.input.as_ref(), &releases);
             }
         }
         if let Ok(mut key) = self.raw_room_key.write() {
@@ -2143,49 +2968,69 @@ mod wake_and_diagnostic_tests {
             self.live.fetch_add(1, Ordering::SeqCst);
             true
         }
-        fn release(&mut self) { self.live.store(0,Ordering::SeqCst); }
+        fn release(&mut self) {
+            self.live.store(0, Ordering::SeqCst);
+        }
     }
 
     #[test]
     fn wake_acquire_and_release_are_one_serialized_resource_transition() {
-        let (entered_tx,entered_rx)=sync_mpsc::channel();
-        let (proceed_tx,proceed_rx)=sync_mpsc::channel();
-        let (released_tx,released_rx)=sync_mpsc::channel();
-        let live=Arc::new(AtomicU32::new(0));
-        let guard=WakeLockGuard::with_backend(Box::new(BlockingBackend{
-            entered:entered_tx,proceed:proceed_rx,live:live.clone(),
+        let (entered_tx, entered_rx) = sync_mpsc::channel();
+        let (proceed_tx, proceed_rx) = sync_mpsc::channel();
+        let (released_tx, released_rx) = sync_mpsc::channel();
+        let live = Arc::new(AtomicU32::new(0));
+        let guard = WakeLockGuard::with_backend(Box::new(BlockingBackend {
+            entered: entered_tx,
+            proceed: proceed_rx,
+            live: live.clone(),
         }));
-        std::thread::scope(|scope|{
-            scope.spawn(||guard.set_needed(true));
+        std::thread::scope(|scope| {
+            scope.spawn(|| guard.set_needed(true));
             entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert!(guard.state.try_lock().is_err(),"resource acquire must hold the state lock");
-            scope.spawn(||{guard.set_needed(false);released_tx.send(()).unwrap();});
+            assert!(
+                guard.state.try_lock().is_err(),
+                "resource acquire must hold the state lock"
+            );
+            scope.spawn(|| {
+                guard.set_needed(false);
+                released_tx.send(()).unwrap();
+            });
             proceed_tx.send(()).unwrap();
             released_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         });
         assert!(!guard.is_active());
-        assert_eq!(live.load(Ordering::SeqCst),0,"the release must clean the newly acquired resource");
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "the release must clean the newly acquired resource"
+        );
     }
 
     #[test]
     fn wake_refresh_cannot_reacquire_after_a_concurrent_room_exit() {
-        let dir = std::env::temp_dir().join(format!("ll-wake-refresh-{}",uuid::Uuid::now_v7()));
-        let mut rt=AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
-        let (entered_tx,entered_rx)=sync_mpsc::channel();
-        let (proceed_tx,proceed_rx)=sync_mpsc::channel();
-        let live=Arc::new(AtomicU32::new(0));
-        rt.wake_lock=Arc::new(WakeLockGuard::with_backend(Box::new(BlockingBackend{
-            entered:entered_tx,proceed:proceed_rx,live:live.clone(),
+        let dir = std::env::temp_dir().join(format!("ll-wake-refresh-{}", uuid::Uuid::now_v7()));
+        let mut rt =
+            AppRuntime::new_with_defaults(dir.join("settings.json"), dir.join("downloads"), false);
+        let (entered_tx, entered_rx) = sync_mpsc::channel();
+        let (proceed_tx, proceed_rx) = sync_mpsc::channel();
+        let live = Arc::new(AtomicU32::new(0));
+        rt.wake_lock = Arc::new(WakeLockGuard::with_backend(Box::new(BlockingBackend {
+            entered: entered_tx,
+            proceed: proceed_rx,
+            live: live.clone(),
         })));
         {
-            let mut session=rt.session.write().unwrap();
-            session.phase=RoomPhase::Active;
-            session.local_voice.muted=false;
+            let mut session = rt.session.write().unwrap();
+            session.phase = RoomPhase::Active;
+            session.local_voice.muted = false;
         }
-        std::thread::scope(|scope|{
-            scope.spawn(||rt.refresh_wake_lock());
+        std::thread::scope(|scope| {
+            scope.spawn(|| rt.refresh_wake_lock());
             entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert!(rt.session.try_write().is_err(),"stale wake decision cannot escape its session read lock");
+            assert!(
+                rt.session.try_write().is_err(),
+                "stale wake decision cannot escape its session read lock"
+            );
             scope.spawn(|| {
                 rt.session.write().unwrap().leave_room();
                 rt.refresh_wake_lock();
@@ -2193,8 +3038,8 @@ mod wake_and_diagnostic_tests {
             proceed_tx.send(()).unwrap();
         });
         assert!(!rt.wake_lock.is_active());
-        assert_eq!(live.load(Ordering::SeqCst),0);
-        let _=std::fs::remove_dir_all(dir);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     struct RetryBackend {
@@ -2203,25 +3048,30 @@ mod wake_and_diagnostic_tests {
     }
     impl WakeBackend for RetryBackend {
         fn acquire(&mut self) -> bool {
-            let success=self.attempts.fetch_add(1,Ordering::SeqCst)>0;
-            self.live.store(success,Ordering::SeqCst);
+            let success = self.attempts.fetch_add(1, Ordering::SeqCst) > 0;
+            self.live.store(success, Ordering::SeqCst);
             success
         }
-        fn release(&mut self) {self.live.store(false,Ordering::SeqCst);}
+        fn release(&mut self) {
+            self.live.store(false, Ordering::SeqCst);
+        }
     }
 
     #[test]
     fn unsuccessful_acquire_is_not_reported_active_and_drop_always_releases() {
-        let attempts=Arc::new(AtomicU32::new(0));
-        let live=Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicU32::new(0));
+        let live = Arc::new(AtomicBool::new(false));
         {
-            let guard=WakeLockGuard::with_backend(Box::new(RetryBackend{attempts:attempts.clone(),live:live.clone()}));
+            let guard = WakeLockGuard::with_backend(Box::new(RetryBackend {
+                attempts: attempts.clone(),
+                live: live.clone(),
+            }));
             guard.set_needed(true);
             assert!(!guard.is_active());
             guard.set_needed(true);
             assert!(guard.is_active());
             guard.set_needed(true);
-            assert_eq!(attempts.load(Ordering::SeqCst),2);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
             assert!(live.load(Ordering::SeqCst));
         }
         assert!(!live.load(Ordering::SeqCst));
@@ -2229,40 +3079,46 @@ mod wake_and_diagnostic_tests {
 
     #[test]
     fn execution_state_worker_sets_and_clears_on_same_thread() {
-        let (tx,rx)=sync_mpsc::channel();
-        let caller=std::thread::current().id();
+        let (tx, rx) = sync_mpsc::channel();
+        let caller = std::thread::current().id();
         // Substitute a recorder for the Windows execution-state API. The
         // exact worker lifetime is exercised without changing device power.
-        let assertion=ThreadWakeAssertion::start(move |needed|{
-            tx.send((needed,std::thread::current().id())).unwrap();
+        let assertion = ThreadWakeAssertion::start(move |needed| {
+            tx.send((needed, std::thread::current().id())).unwrap();
             true
-        }).expect("synthetic execution state");
-        let (needed,worker)=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        })
+        .expect("synthetic execution state");
+        let (needed, worker) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(needed);
-        assert_ne!(worker,caller);
-        std::thread::spawn(move ||drop(assertion)).join().unwrap();
-        let (needed,released_on)=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(worker, caller);
+        std::thread::spawn(move || drop(assertion)).join().unwrap();
+        let (needed, released_on) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!needed);
-        assert_eq!(released_on,worker,"Windows state must be cleared on its owner thread");
+        assert_eq!(
+            released_on, worker,
+            "Windows state must be cleared on its owner thread"
+        );
 
-        assert!(ThreadWakeAssertion::start(|_|false).is_none());
+        assert!(ThreadWakeAssertion::start(|_| false).is_none());
     }
 
     #[tokio::test]
     async fn diagnostic_does_not_infer_three_a_from_empty_degradation_flags() {
-        let dir = std::env::temp_dir().join(format!("ll-diag-3a-{}",uuid::Uuid::now_v7()));
-        let rt=AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
+        let dir = std::env::temp_dir().join(format!("ll-diag-3a-{}", uuid::Uuid::now_v7()));
+        let rt =
+            AppRuntime::new_with_defaults(dir.join("settings.json"), dir.join("downloads"), false);
         {
-            let mut session=rt.session.write().unwrap();
-            session.phase=RoomPhase::Active;
-            session.local_voice.muted=false;
+            let mut session = rt.session.write().unwrap();
+            session.phase = RoomPhase::Active;
+            session.local_voice.muted = false;
             session.local_voice.processing_degraded.clear();
         }
-        let report:serde_json::Value=serde_json::from_str(&rt.build_sanitized_diagnostic_json().await).unwrap();
-        assert_eq!(report["aecActive"],json!(false));
-        assert_eq!(report["nsActive"],json!(false));
-        assert_eq!(report["agcActive"],json!(false));
-        let _=std::fs::remove_dir_all(dir);
+        let report: serde_json::Value =
+            serde_json::from_str(&rt.build_sanitized_diagnostic_json().await).unwrap();
+        assert_eq!(report["aecActive"], json!(false));
+        assert_eq!(report["nsActive"], json!(false));
+        assert_eq!(report["agcActive"], json!(false));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -2273,25 +3129,31 @@ mod pcm_gate_tests {
 
     #[tokio::test]
     async fn overload_before_welcome_keeps_reset_permit_for_exact_room() {
-        let dir=std::env::temp_dir().join(format!("ll-ingress-reset-{}",uuid::Uuid::now_v7()));
-        let rt=AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
-        let generation=rt.begin_room_operation();
-        rt.session.write().unwrap().phase=RoomPhase::Connecting;
+        let dir = std::env::temp_dir().join(format!("ll-ingress-reset-{}", uuid::Uuid::now_v7()));
+        let rt =
+            AppRuntime::new_with_defaults(dir.join("settings.json"), dir.join("downloads"), false);
+        let generation = rt.begin_room_operation();
+        rt.session.write().unwrap().phase = RoomPhase::Connecting;
         assert!(!rt.request_room_reset(generation));
-        assert!(rt.request_room_reset_impl(generation,23,true,||true));
-        assert_eq!(rt.room_reset_generation.load(Ordering::Acquire),generation);
-        assert_eq!(rt.room_reset_transport.load(Ordering::Acquire),23);
-        tokio::time::timeout(std::time::Duration::from_millis(100),rt.room_reset.notified()).await.unwrap();
+        assert!(rt.request_room_reset_impl(generation, 23, true, || true));
+        assert_eq!(rt.room_reset_generation.load(Ordering::Acquire), generation);
+        assert_eq!(rt.room_reset_transport.load(Ordering::Acquire), 23);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            rt.room_reset.notified(),
+        )
+        .await
+        .unwrap();
         // If that transport vanished or a newer room started it cannot reset a later app.
         assert!(!rt.room_reset_matches(generation));
         rt.invalidate_room_operation();
-        let next=rt.begin_room_operation();
-        rt.session.write().unwrap().phase=RoomPhase::Active;
-        assert!(!rt.request_room_reset_impl(generation,23,true,||true));
-        assert!(!rt.request_room_reset_impl(next,24,true,||false));
+        let next = rt.begin_room_operation();
+        rt.session.write().unwrap().phase = RoomPhase::Active;
+        assert!(!rt.request_room_reset_impl(generation, 23, true, || true));
+        assert!(!rt.request_room_reset_impl(next, 24, true, || false));
         assert!(rt.request_room_reset(next));
         assert!(rt.room_reset_matches(next));
-        let _=std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2299,75 +3161,117 @@ mod pcm_gate_tests {
         let dir = std::env::temp_dir().join(format!("ll-pcm-gate-{}", uuid::Uuid::now_v7()));
         // Mock ports only. The sink measures synthetic delivery and never opens
         // a real speaker, microphone, capture source, or network connection.
-        let rt = AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
+        let rt =
+            AppRuntime::new_with_defaults(dir.join("settings.json"), dir.join("downloads"), false);
         let room = rt.begin_room_operation();
         rt.session.write().unwrap().phase = RoomPhase::Active;
         let count = Cell::new(0);
-        let sink = |gain| { count.set(count.get()+1); gain };
+        let sink = |gain| {
+            count.set(count.get() + 1);
+            gain
+        };
         let audio = rt.share_audio_generation.load(Ordering::Acquire);
-        assert!(rt.with_current_pcm_gate(room.wrapping_add(1),audio,PcmGateKind::Share,sink).is_err());
-        assert!(rt.with_current_pcm_gate(room,audio.wrapping_add(1),PcmGateKind::Share,sink).is_err());
-        assert_eq!(count.get(),0);
+        assert!(rt
+            .with_current_pcm_gate(room.wrapping_add(1), audio, PcmGateKind::Share, sink)
+            .is_err());
+        assert!(rt
+            .with_current_pcm_gate(room, audio.wrapping_add(1), PcmGateKind::Share, sink)
+            .is_err());
+        assert_eq!(count.get(), 0);
         rt.session.write().unwrap().local_voice.send_share_gain = 0.25;
-        assert_eq!(rt.with_current_pcm_gate(room,audio,PcmGateKind::Share,sink),Ok(Some(0.25)));
+        assert_eq!(
+            rt.with_current_pcm_gate(room, audio, PcmGateKind::Share, sink),
+            Ok(Some(0.25))
+        );
         rt.cut_local_sender();
-        assert!(rt.with_current_pcm_gate(room,audio,PcmGateKind::Share,sink).is_err());
-        assert_eq!(count.get(),1);
+        assert!(rt
+            .with_current_pcm_gate(room, audio, PcmGateKind::Share, sink)
+            .is_err());
+        assert_eq!(count.get(), 1);
         let next_audio = rt.share_audio_generation.load(Ordering::Acquire);
         rt.session.write().unwrap().phase = RoomPhase::Reconnecting;
-        assert_eq!(rt.with_current_pcm_gate(room,next_audio,PcmGateKind::Share,sink),Ok(None));
+        assert_eq!(
+            rt.with_current_pcm_gate(room, next_audio, PcmGateKind::Share, sink),
+            Ok(None)
+        );
         rt.session.write().unwrap().phase = RoomPhase::Active;
 
         let mic = rt.mic_generation.load(Ordering::Acquire);
-        assert_eq!(rt.with_current_pcm_gate(room,mic,PcmGateKind::Mic,sink),Ok(None)); // default muted
-        assert!(rt.with_current_pcm_gate(room.wrapping_add(1),mic,PcmGateKind::Mic,sink).is_err());
-        assert!(rt.with_current_pcm_gate(room,mic.wrapping_add(1),PcmGateKind::Mic,sink).is_err());
-        rt.mic_muted.store(false,Ordering::Release);
-        assert_eq!(rt.with_current_pcm_gate(room,mic,PcmGateKind::Mic,sink),Ok(Some(1.0)));
+        assert_eq!(
+            rt.with_current_pcm_gate(room, mic, PcmGateKind::Mic, sink),
+            Ok(None)
+        ); // default muted
+        assert!(rt
+            .with_current_pcm_gate(room.wrapping_add(1), mic, PcmGateKind::Mic, sink)
+            .is_err());
+        assert!(rt
+            .with_current_pcm_gate(room, mic.wrapping_add(1), PcmGateKind::Mic, sink)
+            .is_err());
+        rt.mic_muted.store(false, Ordering::Release);
+        assert_eq!(
+            rt.with_current_pcm_gate(room, mic, PcmGateKind::Mic, sink),
+            Ok(Some(1.0))
+        );
         rt.stop_live_mic();
-        assert!(rt.with_current_pcm_gate(room,mic,PcmGateKind::Mic,sink).is_err());
-        let next_mic=rt.mic_generation.load(Ordering::Acquire);
-        assert_eq!(rt.with_current_pcm_gate(room,next_mic,PcmGateKind::Mic,sink),Ok(None));
+        assert!(rt
+            .with_current_pcm_gate(room, mic, PcmGateKind::Mic, sink)
+            .is_err());
+        let next_mic = rt.mic_generation.load(Ordering::Acquire);
+        assert_eq!(
+            rt.with_current_pcm_gate(room, next_mic, PcmGateKind::Mic, sink),
+            Ok(None)
+        );
         rt.invalidate_room_operation();
-        assert!(rt.with_current_pcm_gate(room,next_audio,PcmGateKind::Share,sink).is_err());
-        assert_eq!(count.get(),2, "one share and one voice delivery only");
-        let _=std::fs::remove_dir_all(dir);
+        assert!(rt
+            .with_current_pcm_gate(room, next_audio, PcmGateKind::Share, sink)
+            .is_err());
+        assert_eq!(count.get(), 2, "one share and one voice delivery only");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn pcm_delivery_critical_section_serializes_producer_cutoff() {
         let dir = std::env::temp_dir().join(format!("ll-pcm-race-{}", uuid::Uuid::now_v7()));
-        let rt = AppRuntime::new_with_defaults(dir.join("settings.json"),dir.join("downloads"),false);
+        let rt =
+            AppRuntime::new_with_defaults(dir.join("settings.json"), dir.join("downloads"), false);
         let room = rt.begin_room_operation();
         rt.session.write().unwrap().phase = RoomPhase::Active;
-        let producer=rt.share_audio_generation.load(Ordering::Acquire);
-        let deliveries=AtomicU32::new(0);
-        let (entered_tx,entered_rx)=std::sync::mpsc::channel();
-        let (release_tx,release_rx)=std::sync::mpsc::channel();
-        let (cut_tx,cut_rx)=std::sync::mpsc::channel();
-        std::thread::scope(|scope|{
-            let rt_ref=&rt;
-            let deliveries_ref=&deliveries;
+        let producer = rt.share_audio_generation.load(Ordering::Acquire);
+        let deliveries = AtomicU32::new(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (cut_tx, cut_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let rt_ref = &rt;
+            let deliveries_ref = &deliveries;
             scope.spawn(move || {
-                rt_ref.with_current_pcm_gate(room,producer,PcmGateKind::Share,|_|{
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                    deliveries_ref.fetch_add(1,Ordering::SeqCst);
-                }).unwrap().unwrap();
+                rt_ref
+                    .with_current_pcm_gate(room, producer, PcmGateKind::Share, |_| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        deliveries_ref.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .unwrap()
+                    .unwrap();
             });
             entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             // The producer has passed validation but not finished delivery.
             // Cutoff cannot race past the native injection critical section.
             assert!(rt.local_sender_gate.try_lock().is_err());
-            scope.spawn(|| { rt.cut_local_sender(); cut_tx.send(()).unwrap(); });
+            scope.spawn(|| {
+                rt.cut_local_sender();
+                cut_tx.send(()).unwrap();
+            });
             release_tx.send(()).unwrap();
             cut_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert!(rt.with_current_pcm_gate(room,producer,PcmGateKind::Share,|_|{
-                deliveries.fetch_add(1,Ordering::SeqCst);
-            }).is_err());
+            assert!(rt
+                .with_current_pcm_gate(room, producer, PcmGateKind::Share, |_| {
+                    deliveries.fetch_add(1, Ordering::SeqCst);
+                })
+                .is_err());
         });
-        assert_eq!(deliveries.load(Ordering::SeqCst),1);
-        let _=std::fs::remove_dir_all(dir);
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2382,21 +3286,40 @@ mod pcm_gate_tests {
             fn poll(self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
                 let attempts = self.polls.get() + 1;
                 self.polls.set(attempts);
-                if attempts == 1 { Poll::Pending }
-                else { self.deliveries.set(self.deliveries.get()+1); Poll::Ready(()) }
+                if attempts == 1 {
+                    Poll::Pending
+                } else {
+                    self.deliveries.set(self.deliveries.get() + 1);
+                    Poll::Ready(())
+                }
             }
         }
         impl Drop for PendingDelivery<'_> {
-            fn drop(&mut self) { self.dropped.set(true); }
+            fn drop(&mut self) {
+                self.dropped.set(true);
+            }
         }
-        let polls=Cell::new(0);
-        let dropped=Cell::new(false);
-        let delivered=Cell::new(0);
-        assert_eq!(poll_native_once(PendingDelivery{polls:&polls,dropped:&dropped,deliveries:&delivered}),None);
-        assert_eq!(polls.get(),1);
+        let polls = Cell::new(0);
+        let dropped = Cell::new(false);
+        let delivered = Cell::new(0);
+        assert_eq!(
+            poll_native_once(PendingDelivery {
+                polls: &polls,
+                dropped: &dropped,
+                deliveries: &delivered
+            }),
+            None
+        );
+        assert_eq!(polls.get(), 1);
         assert!(dropped.get());
-        assert_eq!(delivered.get(),0);
-        assert_eq!(poll_native_once(async { delivered.set(delivered.get()+1); 7 }),Some(7));
-        assert_eq!(delivered.get(),1);
+        assert_eq!(delivered.get(), 0);
+        assert_eq!(
+            poll_native_once(async {
+                delivered.set(delivered.get() + 1);
+                7
+            }),
+            Some(7)
+        );
+        assert_eq!(delivered.get(), 1);
     }
 }

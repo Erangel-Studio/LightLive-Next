@@ -349,7 +349,10 @@ impl InputInjectorPort for MacInputInjector {
             map_key_code_cross_os(code, smart_cross_os_map, Platform::Macos).to_owned()
         });
         let Some(keycode) = web_code_to_mac_keycode(&effective) else {
-            return Err(LlError::with_detail(ErrorCode::InvalidState, "unsupported native keyboard code"));
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "unsupported native keyboard code",
+            ));
         };
         Self::ensure_accessibility()?;
 
@@ -410,7 +413,10 @@ mod tests {
         assert_eq!(st.modifier_flags(), 0);
         st.held_effective_keys.insert("ControlLeft".to_owned());
         st.held_effective_keys.insert("MetaRight".to_owned());
-        assert_eq!(st.modifier_flags(), K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_COMMAND);
+        assert_eq!(
+            st.modifier_flags(),
+            K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_COMMAND
+        );
         st.held_effective_keys.remove("ControlLeft");
         assert_eq!(st.modifier_flags(), K_CG_EVENT_FLAG_MASK_COMMAND);
     }
@@ -418,7 +424,13 @@ mod tests {
     #[test]
     fn unsupported_native_key_is_rejected_without_injection() {
         let injector = MacInputInjector::new();
-        assert_eq!(injector.key_event("UnknownKeyXYZ", true, false).unwrap_err().code, ErrorCode::InvalidState);
+        assert_eq!(
+            injector
+                .key_event("UnknownKeyXYZ", true, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidState
+        );
         assert!(injector.key_event("UnknownKeyXYZ", false, false).is_ok());
     }
 

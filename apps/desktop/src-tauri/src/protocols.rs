@@ -195,10 +195,7 @@ mod tests {
         assert!(fallback.thumb_fallback);
         assert_eq!(fallback.body, vec![1, 2, 3]);
         let http_resp = build_http_response(fallback);
-        assert_eq!(
-            http_resp.headers().get(HEADER_THUMB_FALLBACK).unwrap(),
-            "1"
-        );
+        assert_eq!(http_resp.headers().get(HEADER_THUMB_FALLBACK).unwrap(), "1");
 
         // 4. Wrong nonce => 404
         let wrong = resolve_ll_img_request("/wrong-nonce/m2/thumb", Some(&nonce1), &chat);

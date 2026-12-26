@@ -87,7 +87,11 @@ struct StepDemand {
     scale_resolution_down_by: f64,
 }
 
-fn step_demand(spec: QualityPresetSpec, degraded_step: u8, receiver_cap_kbps: Option<u32>) -> StepDemand {
+fn step_demand(
+    spec: QualityPresetSpec,
+    degraded_step: u8,
+    receiver_cap_kbps: Option<u32>,
+) -> StepDemand {
     let clamped_step = degraded_step.min(MAX_DEGRADED_STEP);
 
     let (mut cap_kbps, mut target_fps, mut scale_down): (u32, u32, f64) = if clamped_step == 0 {
@@ -188,13 +192,12 @@ pub fn allocate_fair_uplink(
             let spec = inp.requested_preset.spec();
             let d = demands[idx];
             let target_bitrate_kbps = bitrates[idx];
-            let quality_state = if inp.degraded_step > 0
-                || target_bitrate_kbps < spec.min_bitrate_kbps
-            {
-                QUALITY_STATE_DEGRADED.to_owned()
-            } else {
-                QUALITY_STATE_STABLE.to_owned()
-            };
+            let quality_state =
+                if inp.degraded_step > 0 || target_bitrate_kbps < spec.min_bitrate_kbps {
+                    QUALITY_STATE_DEGRADED.to_owned()
+                } else {
+                    QUALITY_STATE_STABLE.to_owned()
+                };
             ViewerBitrateAllocation {
                 peer_id: inp.peer_id.clone(),
                 target_bitrate_kbps,
@@ -648,7 +651,8 @@ mod tests {
     }
 
     #[test]
-    fn weak_network_viewer_b_8pct_loss_and_2mbps_cap_isolates_b_while_a_stays_locked_and_recovers() {
+    fn weak_network_viewer_b_8pct_loss_and_2mbps_cap_isolates_b_while_a_stays_locked_and_recovers()
+    {
         let mut ctrl = MultiViewerBitrateController::new(QualityPresetId::High1440p60);
         let peer_a = "viewer_a".to_owned();
         let peer_b = "viewer_b".to_owned();
@@ -656,7 +660,10 @@ mod tests {
         ctrl.register_viewer(peer_b.clone());
 
         // Phase 1: Both healthy on 20 Mbps uplink -> both locked at 1440p60 / 10 Mbps
-        let healthy = ctrl.evaluate(20_000, &[(peer_a.clone(), 0.0, 18), (peer_b.clone(), 0.1, 20)]);
+        let healthy = ctrl.evaluate(
+            20_000,
+            &[(peer_a.clone(), 0.0, 18), (peer_b.clone(), 0.1, 20)],
+        );
         assert_eq!(healthy[0].target_bitrate_kbps, 10_000);
         assert_eq!(healthy[0].target_fps, 60);
         assert_eq!(healthy[0].scale_resolution_down_by, 1.0);
@@ -729,7 +736,10 @@ mod tests {
                 assert_eq!(allocs[1].scale_resolution_down_by, 1.0);
             }
         }
-        assert!(saw_recovered, "expected viewer B to pass through 'recovered' state");
+        assert!(
+            saw_recovered,
+            "expected viewer B to pass through 'recovered' state"
+        );
 
         // Next clean tick settles cleanly into "stable"
         let final_allocs = ctrl.evaluate(
@@ -758,7 +768,13 @@ mod tests {
             ctrl.set_viewer_quality_pref(&peer_b, QualityPresetId::Saver720p30),
             QualityPresetId::Saver720p30
         );
-        assert_eq!(ctrl.effective_preset_for(&peer_a), QualityPresetId::Game1080p60);
-        assert_eq!(ctrl.effective_preset_for(&peer_b), QualityPresetId::Saver720p30);
+        assert_eq!(
+            ctrl.effective_preset_for(&peer_a),
+            QualityPresetId::Game1080p60
+        );
+        assert_eq!(
+            ctrl.effective_preset_for(&peer_b),
+            QualityPresetId::Saver720p30
+        );
     }
 }

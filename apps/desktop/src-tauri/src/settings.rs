@@ -163,10 +163,18 @@ pub fn apply_partial_settings(target: &mut LocalSettings, patch: PartialLocalSet
         }
         if let Some(voice) = audio.voice_processing {
             let current = &mut target.audio.voice_processing;
-            if let Some(value) = voice.echo_cancellation { current.echo_cancellation = value; }
-            if let Some(value) = voice.noise_suppression { current.noise_suppression = value; }
-            if let Some(value) = voice.automatic_gain { current.automatic_gain = value; }
-            if let Some(value) = voice.input_gain_percent { current.input_gain_percent = value; }
+            if let Some(value) = voice.echo_cancellation {
+                current.echo_cancellation = value;
+            }
+            if let Some(value) = voice.noise_suppression {
+                current.noise_suppression = value;
+            }
+            if let Some(value) = voice.automatic_gain {
+                current.automatic_gain = value;
+            }
+            if let Some(value) = voice.input_gain_percent {
+                current.input_gain_percent = value;
+            }
         }
     }
     if let Some(adv) = patch.advanced {
@@ -245,7 +253,9 @@ pub fn resolve_restored_window_bounds(
             target.width,
             target.height,
         );
-        let max_x = target.x.saturating_add(target.width.saturating_sub(w) as i32);
+        let max_x = target
+            .x
+            .saturating_add(target.width.saturating_sub(w) as i32);
         let max_y = target
             .y
             .saturating_add(target.height.saturating_sub(h) as i32);
@@ -338,33 +348,65 @@ mod tests {
         let audio = legacy["audio"].as_object_mut().unwrap();
         audio.remove("voiceProcessing");
         audio.insert("preferredInputId".into(), serde_json::json!("selected-mic"));
-        audio.insert("preferredOutputId".into(), serde_json::json!("selected-speaker"));
+        audio.insert(
+            "preferredOutputId".into(),
+            serde_json::json!("selected-speaker"),
+        );
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let mut loaded = load_settings(&path);
-        assert_eq!(loaded.audio.preferred_input_id.as_deref(), Some("selected-mic"));
-        assert_eq!(loaded.audio.preferred_output_id.as_deref(), Some("selected-speaker"));
-        assert_eq!(loaded.audio.voice_processing, ll_proto::VoiceProcessingSettings::default());
+        assert_eq!(
+            loaded.audio.preferred_input_id.as_deref(),
+            Some("selected-mic")
+        );
+        assert_eq!(
+            loaded.audio.preferred_output_id.as_deref(),
+            Some("selected-speaker")
+        );
+        assert_eq!(
+            loaded.audio.voice_processing,
+            ll_proto::VoiceProcessingSettings::default()
+        );
 
         let patch: PartialLocalSettings = serde_json::from_value(serde_json::json!({
             "audio": {"voiceProcessing": {"echoCancellation": false,
                 "noiseSuppression": true, "automaticGain": false, "inputGainPercent": 350}}
-        })).unwrap();
+        }))
+        .unwrap();
         let share_preset = loaded.audio.default_share_preset;
         apply_partial_settings(&mut loaded, patch);
-        assert_eq!(loaded.audio.voice_processing, ll_proto::VoiceProcessingSettings {
-            echo_cancellation: false, noise_suppression: true,
-            automatic_gain: false, input_gain_percent: 200,
-        });
+        assert_eq!(
+            loaded.audio.voice_processing,
+            ll_proto::VoiceProcessingSettings {
+                echo_cancellation: false,
+                noise_suppression: true,
+                automatic_gain: false,
+                input_gain_percent: 200,
+            }
+        );
         assert_eq!(loaded.audio.default_share_preset, share_preset);
-        assert_eq!(loaded.audio.preferred_input_id.as_deref(), Some("selected-mic"));
-        assert_eq!(loaded.audio.preferred_output_id.as_deref(), Some("selected-speaker"));
-        let partial = serde_json::from_value(serde_json::json!({"audio":{"voiceProcessing":{"noiseSuppression":false}}})).unwrap();
+        assert_eq!(
+            loaded.audio.preferred_input_id.as_deref(),
+            Some("selected-mic")
+        );
+        assert_eq!(
+            loaded.audio.preferred_output_id.as_deref(),
+            Some("selected-speaker")
+        );
+        let partial = serde_json::from_value(
+            serde_json::json!({"audio":{"voiceProcessing":{"noiseSuppression":false}}}),
+        )
+        .unwrap();
         apply_partial_settings(&mut loaded, partial);
-        assert_eq!(loaded.audio.voice_processing, ll_proto::VoiceProcessingSettings {
-            echo_cancellation: false, noise_suppression: false,
-            automatic_gain: false, input_gain_percent: 200,
-        });
+        assert_eq!(
+            loaded.audio.voice_processing,
+            ll_proto::VoiceProcessingSettings {
+                echo_cancellation: false,
+                noise_suppression: false,
+                automatic_gain: false,
+                input_gain_percent: 200,
+            }
+        );
         save_settings_atomic(&path, &loaded).unwrap();
         assert_eq!(load_settings(&path), loaded);
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -387,11 +429,9 @@ mod tests {
             height: 1400,
             monitor_name: "DISPLAY2".into(),
         };
-        let restored = resolve_restored_window_bounds(
-            Some(&saved_unplugged),
-            std::slice::from_ref(&primary),
-        )
-            .expect("restored");
+        let restored =
+            resolve_restored_window_bounds(Some(&saved_unplugged), std::slice::from_ref(&primary))
+                .expect("restored");
         assert_eq!(restored.width, 1920);
         assert_eq!(restored.height, 1040);
         assert_eq!(restored.x, 0);
