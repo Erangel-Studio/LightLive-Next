@@ -262,6 +262,11 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
             ));
         }
         guard.generation = generation;
+        guard.local_preview.prepare();
+        let startup = pending_frame.lock().ok().and_then(|mut g| g.take());
+        if let Some(frame) = startup.as_ref() {
+            guard.local_preview.accept(frame);
+        }
         guard.active_source = Some(source.clone());
         guard.active_preset = Some(preset);
         if let Some(existing) = guard
@@ -277,9 +282,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         initialized.store(true, Ordering::Release);
         let cb = guard.frame_callback.clone();
         drop(guard);
-        if let (Some(callback), Some(frame)) =
-            (cb, pending_frame.lock().ok().and_then(|mut g| g.take()))
-        {
+        if let (Some(callback), Some(frame)) = (cb, startup) {
             callback(frame);
         }
         Ok(source)
@@ -495,8 +498,7 @@ mod tests {
         manager.backend().emit_synthetic_frame();
         assert!(manager.local_preview_packet(7).is_none());
         manager.enable_local_preview(7, ShareSourceKind::Display, "display:win-primary");
-        manager.backend().emit_synthetic_frame();
-        assert!(manager.local_preview_packet(7).is_some());
+        assert!(manager.local_preview_packet(7).is_some()); // static initial frame suffices.
         assert!(manager.local_preview_packet(8).is_none());
 
         manager.start_capture(ShareSourceKind::Window, "window:game-1001", QualityPresetId::Saver720p30).await.unwrap();
