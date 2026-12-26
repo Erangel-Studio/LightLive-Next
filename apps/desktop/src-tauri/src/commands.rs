@@ -50,8 +50,17 @@ pub struct PermissionsStatus {
     pub mic: MicPermState,
     pub screen: MicPermState,
     pub accessibility: MicPermState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_control_permissions: Option<MacControlPermissionDetails>,
     pub remote_control_ready: bool,
     pub remote_control_blocker: Option<ErrorCode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacControlPermissionDetails {
+    pub ax_trusted: bool,
+    pub post_event_allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,25 +127,34 @@ pub async fn perm_check_all_impl(runtime: &AppRuntime) -> PermissionsStatus {
         })
         .unwrap_or(MicPermState::Unknown);
     #[cfg(target_os = "macos")]
-    let accessibility = if runtime.real_media.is_some() {
-        if ll_input::mac_inject::is_accessibility_trusted() {
-            MicPermState::Granted
-        } else {
-            MicPermState::Denied
+    let mac_control_permissions = runtime.real_media.as_ref().map(|_| {
+        let status = ll_input::mac_inject::mac_control_permission_status();
+        MacControlPermissionDetails {
+            ax_trusted: status.ax_trusted,
+            post_event_allowed: status.post_event_allowed,
         }
-    } else {
-        MicPermState::Unknown
-    };
+    });
     #[cfg(not(target_os = "macos"))]
-    let accessibility = MicPermState::Unknown;
+    let mac_control_permissions: Option<MacControlPermissionDetails> = None;
+    let accessibility = match &mac_control_permissions {
+        Some(status) if status.ax_trusted && status.post_event_allowed => MicPermState::Granted,
+        Some(_) => MicPermState::Denied,
+        None => MicPermState::Unknown,
+    };
     if let Ok(mut session) = runtime.session.write() {
         session.local_voice.mic_perm = mic;
     }
-    let remote_control_blocker = runtime.host_control_blocker();
+    let mut remote_control_blocker = runtime.host_control_blocker();
+    // Never publish ready if the sampled process permissions already failed,
+    // even if the second native gate observed a change during the check.
+    if remote_control_blocker.is_none() && accessibility == MicPermState::Denied {
+        remote_control_blocker = Some(ErrorCode::CtrlAccessibilityDenied);
+    }
     PermissionsStatus {
         mic,
         screen,
         accessibility,
+        mac_control_permissions,
         remote_control_ready: remote_control_blocker.is_none(),
         remote_control_blocker,
     }
@@ -4198,8 +4216,83 @@ pub async fn perm_request_accessibility(
     Ok(MicPermState::Unknown)
 }
 
+/// Use AppKit's public NSWorkspace URL launcher rather than a child
+/// `open` command (which can produce unrelated AppleEvents authorization
+/// errors under Hardened Runtime). This only opens Settings; it grants nothing.
+#[cfg(target_os = "macos")]
+fn open_macos_settings_url(uri: &str) -> bool {
+    use std::ffi::{c_char, c_void};
+    use std::ptr;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFURLCreateWithBytes(
+            allocator: *const c_void,
+            bytes: *const u8,
+            length: isize,
+            encoding: u32,
+            base_url: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(value: *const c_void);
+    }
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    #[cfg(target_arch = "aarch64")]
+    type ObjcBool = bool;
+    #[cfg(not(target_arch = "aarch64"))]
+    type ObjcBool = i8;
+
+    // SAFETY: executed on the main thread. CFURL is toll-free bridged to
+    // NSURL. objc_msgSend is cast to the documented selector signatures:
+    // +[NSWorkspace sharedWorkspace] and -[NSWorkspace openURL:]. The URL
+    // is retained for the call and released once afterwards.
+    unsafe {
+        let url = CFURLCreateWithBytes(
+            ptr::null(),
+            uri.as_ptr(),
+            uri.len() as isize,
+            0x0800_0100,
+            ptr::null(),
+        );
+        if url.is_null() {
+            return false;
+        }
+        let workspace_class = objc_getClass(c"NSWorkspace".as_ptr());
+        let shared_selector = sel_registerName(c"sharedWorkspace".as_ptr());
+        let open_selector = sel_registerName(c"openURL:".as_ptr());
+        type SharedWorkspace = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type OpenUrl = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> ObjcBool;
+        let shared_workspace: SharedWorkspace =
+            std::mem::transmute::<*const (), SharedWorkspace>(objc_msgSend as *const ());
+        let open: OpenUrl = std::mem::transmute::<*const (), OpenUrl>(objc_msgSend as *const ());
+        let workspace = if workspace_class.is_null() || shared_selector.is_null() {
+            ptr::null_mut()
+        } else {
+            shared_workspace(workspace_class, shared_selector)
+        };
+        let success = if workspace.is_null() || open_selector.is_null() {
+            false
+        } else {
+            #[cfg(target_arch = "aarch64")]
+            {
+                open(workspace, open_selector, url)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                open(workspace, open_selector, url) != 0
+            }
+        };
+        CFRelease(url);
+        success
+    }
+}
+
 #[tauri::command]
-pub async fn perm_open_settings(kind: String) -> Result<(), LlError> {
+pub async fn perm_open_settings(_app: AppHandle, kind: String) -> Result<(), LlError> {
     #[cfg(target_os = "macos")]
     {
         let uri = match kind.as_str() {
@@ -4212,24 +4305,18 @@ pub async fn perm_open_settings(kind: String) -> Result<(), LlError> {
             }
             _ => return Err(LlError::new(ErrorCode::InvalidState)),
         };
-        // LaunchServices may reject an old deep link on newer macOS. Fall
-        // back to the main Privacy & Security pane, and don't report success
-        // if even opening the pane failed.
-        let open = |uri: &str| std::process::Command::new("open").arg(uri).status();
-        let status = open(uri).map_err(|e| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        _app.run_on_main_thread(move || {
+            let opened = open_macos_settings_url(uri)
+                || open_macos_settings_url(
+                    "x-apple.systempreferences:com.apple.preference.security",
+                );
+            let _ = tx.send(opened);
+        })
+        .map_err(|e| {
             LlError::with_detail(ErrorCode::Internal, format!("open system settings: {e}"))
         })?;
-        if status.success() {
-            return Ok(());
-        }
-        let fallback =
-            open("x-apple.systempreferences:com.apple.preference.security").map_err(|e| {
-                LlError::with_detail(
-                    ErrorCode::Internal,
-                    format!("open privacy & security settings: {e}"),
-                )
-            })?;
-        if fallback.success() {
+        if rx.await.map_err(|_| LlError::new(ErrorCode::Internal))? {
             Ok(())
         } else {
             Err(LlError::with_detail(

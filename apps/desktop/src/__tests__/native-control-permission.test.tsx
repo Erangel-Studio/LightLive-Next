@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsHelpModal } from "../components/modals/SettingsHelpModal";
 import { HostGrantModal } from "../features/remote/HostGrantModal";
+import { NativeControlReadinessNotice, useNativeControlReadiness } from "../features/remote/NativeControlReadiness";
 import { ipcClient } from "../ipc/client";
 import {
   CONTROL_SCOPE_KM, INITIAL_UI_SNAPSHOT, type PermissionsState, type PeerSummary,
@@ -34,6 +35,7 @@ describe("explicit native control permissions", () => {
     cleanup();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
   it("only requests macOS control access from the explicit button, and trusts a new preflight rather than the prompt result", async () => {
@@ -68,6 +70,58 @@ describe("explicit native control permissions", () => {
     expect(check).toHaveBeenCalledTimes(2);
     await act(async () => finish(permissions(true)));
     expect(useAppStore.getState().permissions.accessibility).toBe("denied");
+  });
+
+  it("distinguishes an AX-approved app from missing event-posting access and requests only via the explicit button", async () => {
+    const splitDenied: PermissionsState = {
+      ...permissions(), macControlPermissions: { axTrusted: true, postEventAllowed: false },
+    };
+    vi.spyOn(ipcClient, "permCheckAll").mockResolvedValue(splitDenied);
+    const request = vi.spyOn(ipcClient, "permRequestAccessibility").mockResolvedValue("granted");
+    openPermissionSettings();
+    await screen.findByText("权限检测完成");
+    const details = screen.getByLabelText("macOS 当前进程键鼠权限检测");
+    expect(details).toHaveTextContent("辅助功能进程信任（AX）：通过");
+    expect(details).toHaveTextContent("键鼠事件发送权限（CG）：未通过");
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "申请键鼠事件发送权限" }));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole("button", { name: "申请键鼠事件发送权限" })).toBeEnabled();
+  });
+
+  it("polls a visible missing native permission without overlapping checks, prompting, or continuing after close", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    let finish!: (value: PermissionsState) => void;
+    const check = vi.spyOn(ipcClient, "permCheckAll")
+      .mockResolvedValueOnce({
+        ...permissions(), macControlPermissions: { axTrusted: true, postEventAllowed: false },
+      })
+      .mockImplementationOnce(() => new Promise<PermissionsState>((resolve) => { finish = resolve; }));
+    const request = vi.spyOn(ipcClient, "permRequestAccessibility");
+    function ReadinessHarness({ open }: { open: boolean }) {
+      const readiness = useNativeControlReadiness(open);
+      return <><span data-testid="ready">{String(readiness.ready)}</span>
+        {open && <NativeControlReadinessNotice platform="macos" readiness={readiness} onError={() => {}} />}
+      </>;
+    }
+    const { rerender } = render(<ReadinessHarness open />);
+    await act(async () => {});
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("ready")).toHaveTextContent("false");
+    // The Settings change happens outside this app, with no focus event.
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(check).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(check).toHaveBeenCalledTimes(2);
+    await act(async () => finish({
+      ...permissions(true), macControlPermissions: { axTrusted: true, postEventAllowed: true },
+    }));
+    expect(screen.getByTestId("ready")).toHaveTextContent("true");
+    expect(request).not.toHaveBeenCalled();
+    rerender(<ReadinessHarness open={false} />);
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(check).toHaveBeenCalledTimes(2);
   });
 
   it("does not present a fictitious macOS accessibility grant on Windows", async () => {

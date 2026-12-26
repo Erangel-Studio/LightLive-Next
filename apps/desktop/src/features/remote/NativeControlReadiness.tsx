@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { MacControlPermissionRecovery, macControlRequestLabel } from "./MacControlPermissions";
 import { ipcClient } from "../../ipc/client";
 import { ERROR_MESSAGES_ZH, extractErrorMessage, type PermissionsState } from "../../ipc/types";
 
@@ -13,6 +14,7 @@ export function useNativeControlReadiness(open: boolean) {
   const [requesting, setRequesting] = useState(false);
   const [revision, setRevision] = useState(0);
   const requestLock = useRef(false);
+  const checkLock = useRef(false);
   const refresh = () => {
     if (!requestLock.current) {
       setPermissions(null);
@@ -24,18 +26,51 @@ export function useNativeControlReadiness(open: boolean) {
   useEffect(() => {
     if (!open || requesting) return;
     let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = (delay: number) => {
+      if (!active) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => { if (document.visibilityState === "visible") void check(); }, delay);
+    };
+    const check = async () => {
+      timer = null;
+      if (!active || requestLock.current) return;
+      // A stale preflight may still be resolving after focus or manual refresh.
+      // Wait until it settles instead of overlapping native permission checks.
+      if (checkLock.current) {
+        schedule(100);
+        return;
+      }
+      checkLock.current = true;
+      let ready = false;
+      try {
+        const next = await ipcClient.permCheckAll();
+        if (active) {
+          setPermissions(next);
+          setError(null);
+          ready = next.remoteControlReady === true;
+        }
+      } catch (err) {
+        if (active) setError(extractErrorMessage(err));
+      } finally {
+        checkLock.current = false;
+        // Only while the approval modal is open and visible, recheck missing
+        // readiness. The public preflight does not prompt or grant permission.
+        if (active && !ready && !requestLock.current && document.visibilityState === "visible") schedule(1500);
+      }
+    };
     setPermissions(null);
     setError(null);
-    void ipcClient.permCheckAll().then((next) => {
-      if (active) setPermissions(next);
-    }).catch((err) => {
-      if (active) setError(extractErrorMessage(err));
-    });
+    void check();
     const onFocus = () => refresh();
+    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
     window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       active = false;
+      if (timer !== null) clearTimeout(timer);
       window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [open, requesting, revision]);
 
@@ -75,7 +110,7 @@ export function NativeControlReadinessNotice({
   const { permissions, requesting, error } = readiness;
   const blocker = permissions?.remoteControlBlocker;
   const missingAccessibility = platform === "macos" && permissions != null &&
-    permissions.accessibility !== "granted";
+    (permissions.accessibility !== "granted" || blocker === "LL_E_CTRL_ACCESSIBILITY_DENIED");
   const missingScreen = permissions != null && permissions.screen !== "granted";
   const explanation = requesting
     ? "正在等待系统权限申请…"
@@ -89,13 +124,13 @@ export function NativeControlReadinessNotice({
   return (
     <div role="alert" className="ll-field-error" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <strong>{explanation}</strong>
-      {missingAccessibility && <span>仅开启系统权限不等于授予当前成员控制权限。请在 macOS 隐私与安全性中确认当前安装的 LightLive；权限生效后重新检测。</span>}
+      {missingAccessibility && <MacControlPermissionRecovery permissions={permissions} />}
       {blocker === "LL_E_CTRL_HOTKEY_CONFLICT" && <span>请先确认紧急停止快捷键可用、系统未锁屏，且控制提示窗口与安全监控已就绪。如果持续失败，可完全退出 LightLive 后重新打开。</span>}
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         {missingAccessibility && <>
           <button type="button" className="ll-btn sm" disabled={requesting}
             onClick={() => void readiness.requestAccessibility().catch((err) => onError(extractErrorMessage(err)))}>
-            申请辅助功能权限
+            {macControlRequestLabel(permissions)}
           </button>
           <button type="button" className="ll-btn sm" disabled={requesting}
             onClick={() => void ipcClient.permOpenSettings("accessibility").catch((err) => onError(extractErrorMessage(err)))}>

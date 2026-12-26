@@ -467,6 +467,8 @@ export interface PermissionsState {
   mic: MicPermState;
   screen: "unknown" | "granted" | "denied";
   accessibility: "unknown" | "granted" | "denied";
+  /** Independent, non-prompting macOS checks from the currently running app. */
+  macControlPermissions?: { axTrusted: boolean; postEventAllowed: boolean };
   /** A fresh native readiness check; absence is never authorization. */
   remoteControlReady?: boolean;
   remoteControlBlocker?: ErrorCode | null;

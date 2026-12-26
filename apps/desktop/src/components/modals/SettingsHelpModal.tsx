@@ -15,6 +15,7 @@ import {
 import { useAppStore, type SettingsTabKind } from "../../store/useAppStore";
 import { ThemeSwitcher } from "../ThemeSwitcher";
 import { ScreenPermissionRecovery } from "./ScreenPermissionRecovery";
+import { MacControlPermissionDetails, MacControlPermissionRecovery, macControlRequestLabel } from "../../features/remote/MacControlPermissions";
 
 function permLabel(state: string): string {
   if (state === "granted") return "已授权";
@@ -348,15 +349,16 @@ export function SettingsHelpModal() {
                   onRefresh={handleRefreshPerms}
                   onError={(message) => showToast(message, "warn")}
                 />}
+                {platform === "macos" && permissions.accessibility === "granted" &&
+                  <MacControlPermissionDetails permissions={permissions} />}
                 {platform === "macos" && permissions.accessibility !== "granted" && (
                   <div role="alert" className="ll-field-error" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     <strong>当前运行的 LightLive 未获得完整键鼠控制系统权限</strong>
-                    <span>点击申请由 macOS 决定是否显示权限请求。也可在「隐私与安全性」中的「辅助功能」或新版系统的「设备控制与数据访问 / 系统与 App 保护覆盖」中选择当前安装的 LightLive。仅在你明确同意时才开启，并不会自动授权房间其他成员。</span>
-                    <span>若设置已开启而检测仍未通过，确认授权的是 Applications 中当前版本，完全退出应用后重新打开，再检测。切勿关闭系统保护或修改权限数据库。</span>
+                    <MacControlPermissionRecovery permissions={permissions} />
                     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                       <button type="button" className="ll-btn sm" disabled={requestingPermission !== null}
                         onClick={() => void handleRequestPermission("accessibility")}>
-                        {requestingPermission === "accessibility" ? "正在申请权限…" : "申请辅助功能权限"}
+                        {requestingPermission === "accessibility" ? "正在申请权限…" : macControlRequestLabel(permissions)}
                       </button>
                       <button type="button" className="ll-btn sm" disabled={requestingPermission !== null}
                         onClick={() => void ipcClient.permOpenSettings("accessibility").catch((err) => showToast(extractErrorMessage(err), "warn"))}>

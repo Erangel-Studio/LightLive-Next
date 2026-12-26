@@ -115,32 +115,53 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
     static kAXTrustedCheckOptionPrompt: *const c_void;
 }
 
-/// Returns `true` if the current process holds macOS Accessibility permission
-/// required for `CGEventPost`.
+/// Independent effective permission results from the current process. The
+/// System Settings toggle alone is not proof of either result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacControlPermissionStatus {
+    pub ax_trusted: bool,
+    pub post_event_allowed: bool,
+}
+
+impl MacControlPermissionStatus {
+    pub fn fully_granted(self) -> bool {
+        self.ax_trusted && self.post_event_allowed
+    }
+}
+
+/// Both queries are non-prompting. Evaluate them independently, even when AX
+/// is denied, so diagnostics can distinguish trust from event-posting access.
+pub fn mac_control_permission_status() -> MacControlPermissionStatus {
+    // SAFETY: These public non-prompting system preflight routines accept no
+    // arguments and return the current process's effective authorization.
+    unsafe {
+        MacControlPermissionStatus {
+            ax_trusted: AXIsProcessTrusted() != 0,
+            post_event_allowed: CGPreflightPostEventAccess(),
+        }
+    }
+}
+
+/// All native injection safety checks keep requiring BOTH actual OS checks.
 pub fn is_accessibility_trusted() -> bool {
-    // Both checks must pass. Event posting is a separate capability on
-    // some macOS versions; the AX result by itself cannot authorize CGEventPost.
-    unsafe { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
+    mac_control_permission_status().fully_granted()
 }
 
 /// Invoked exclusively for an explicit local user request on the app's main
-/// thread. Prompt via the exact CoreGraphics permission API first; if that is
-/// already available but AX trust is not, request AX trust separately. Neither
-/// return value grants access: the caller must perform a fresh effective check.
+/// thread. Request untrusted AX access first, then event-posting access if AX
+/// is already trusted. Only one system request per click; the caller must
+/// always recheck both effective permissions rather than trusting its result.
 pub fn request_accessibility_access() {
+    let status = mac_control_permission_status();
     // SAFETY: all globals are immutable CoreFoundation singletons; the local
     // dictionary retains them using the standard callbacks and is released exactly once.
     unsafe {
-        if !CGPreflightPostEventAccess() {
-            let _ = CGRequestPostEventAccess();
-            return;
-        }
-        if !AXIsProcessTrusted() {
+        if !status.ax_trusted {
             let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];
             let options = CFDictionaryCreate(
@@ -155,6 +176,8 @@ pub fn request_accessibility_access() {
                 let _ = AXIsProcessTrustedWithOptions(options);
                 CFRelease(options);
             }
+        } else if !status.post_event_allowed {
+            let _ = CGRequestPostEventAccess();
         }
     }
 }
@@ -454,6 +477,22 @@ impl InputInjectorPort for MacInputInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_control_requires_both_ax_and_post_event_preflight() {
+        for ax_trusted in [false, true] {
+            for post_event_allowed in [false, true] {
+                assert_eq!(
+                    MacControlPermissionStatus {
+                        ax_trusted,
+                        post_event_allowed
+                    }
+                    .fully_granted(),
+                    ax_trusted && post_event_allowed,
+                );
+            }
+        }
+    }
 
     #[test]
     fn tracked_remote_modifiers_apply_to_mouse_events() {
