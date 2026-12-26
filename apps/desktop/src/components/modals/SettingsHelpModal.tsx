@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { HelpCircle, RefreshCw, X } from "lucide-react";
@@ -14,6 +14,7 @@ import {
 } from "../../ipc/types";
 import { useAppStore, type SettingsTabKind } from "../../store/useAppStore";
 import { ThemeSwitcher } from "../ThemeSwitcher";
+import { ScreenPermissionRecovery } from "./ScreenPermissionRecovery";
 
 function permLabel(state: string): string {
   if (state === "granted") return "已授权";
@@ -36,6 +37,9 @@ export function SettingsHelpModal() {
   const updater = useAppStore((s) => s.snapshot.updater);
   const showToast = useAppStore((s) => s.showToast);
   const [confirmInstall, setConfirmInstall] = useState(false);
+  const [permissionRefresh, setPermissionRefresh] = useState(0);
+  const [requestingScreen, setRequestingScreen] = useState(false);
+  const screenRequestLock = useRef(false);
   const phase = useAppStore((s) => s.snapshot.phase);
   const inRoom = phase !== "lobby";
   const handleInstall = async (confirmed = false) => {
@@ -48,13 +52,17 @@ export function SettingsHelpModal() {
   useEffect(() => {
     if (!open || settingsTab !== "permissions") return;
     let active = true;
-    const refresh = () => { void ipcClient.permCheckAll().then((next) => {
-      if (active) setPermissions(next);
-    }).catch((err) => { if (active) showToast(extractErrorMessage(err), "warn"); }); };
-    refresh();
+    const refresh = () => {
+      if (!screenRequestLock.current) setPermissionRefresh((n) => n + 1);
+    };
+    if (!requestingScreen) {
+      void ipcClient.permCheckAll().then((next) => {
+        if (active) setPermissions(next);
+      }).catch((err) => { if (active) showToast(extractErrorMessage(err), "warn"); });
+    }
     window.addEventListener("focus", refresh);
     return () => { active = false; window.removeEventListener("focus", refresh); };
-  }, [open, settingsTab, setPermissions, showToast]);
+  }, [open, settingsTab, permissionRefresh, requestingScreen, setPermissions, showToast]);
   useEffect(() => { if (!open) setConfirmInstall(false); }, [open]);
 
   const handleDefaultPresetChange = async (preset: QualityPresetId) => {
@@ -100,13 +108,22 @@ export function SettingsHelpModal() {
     showToast("将在 24 小时后再提醒更新", "info");
   };
 
-  const handleRefreshPerms = async () => {
+  const handleRefreshPerms = () => {
+    if (!screenRequestLock.current) setPermissionRefresh((n) => n + 1);
+  };
+
+  const handleRequestScreen = async () => {
+    if (screenRequestLock.current) return;
+    screenRequestLock.current = true;
+    setRequestingScreen(true);
     try {
-      const next = await ipcClient.permCheckAll();
-      setPermissions(next);
-      showToast("权限状态已刷新", "success");
+      await ipcClient.permRequestScreen();
     } catch (err) {
       showToast(extractErrorMessage(err), "warn");
+    } finally {
+      screenRequestLock.current = false;
+      setRequestingScreen(false);
+      handleRefreshPerms();
     }
   };
 
@@ -215,7 +232,8 @@ export function SettingsHelpModal() {
                   <button
                     type="button"
                     className="ll-btn sm"
-                    onClick={() => void handleRefreshPerms()}
+                    disabled={requestingScreen}
+                    onClick={handleRefreshPerms}
                   >
                     <RefreshCw size={13} strokeWidth={1.75} aria-hidden="true" />
                     <span>重新检测权限</span>
@@ -232,7 +250,7 @@ export function SettingsHelpModal() {
                   {
                     kind: "screen" as const,
                     title: "屏幕录制权限",
-                    desc: "开启屏幕共享时需要系统授权",
+                    desc: "在当前运行的应用中检测屏幕录制授权，不会自动开始共享",
                     status: permissions.screen,
                   },
                   {
@@ -267,16 +285,22 @@ export function SettingsHelpModal() {
                       <span className={`ll-pill${item.status === "granted" ? " accent" : ""}`}>
                         {permLabel(item.status)}
                       </span>
-                      <button
+                      {!(item.kind === "screen" && platform === "macos" && permissions.screen !== "granted") && <button
                         type="button"
                         className="ll-btn sm"
                         onClick={() => void ipcClient.permOpenSettings(item.kind).catch((err) => showToast(extractErrorMessage(err), "warn"))}
                       >
                         前往系统设置
-                      </button>
+                      </button>}
                     </div>
                   </div>
                 ))}
+                {platform === "macos" && permissions.screen !== "granted" && <ScreenPermissionRecovery
+                  requesting={requestingScreen} showRefresh={false}
+                  onRequest={() => void handleRequestScreen()}
+                  onRefresh={handleRefreshPerms}
+                  onError={(message) => showToast(message, "warn")}
+                />}
               </Tabs.Content>
 
               <Tabs.Content value="update" style={{ paddingTop: "16px", display: "flex", flexDirection: "column", gap: "14px" }}>

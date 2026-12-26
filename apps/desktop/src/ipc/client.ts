@@ -1119,6 +1119,11 @@ export const ipcClient = {
     return invoke<PermissionsState>("perm_check_all");
   },
 
+  async permRequestScreen(): Promise<PermissionsState["screen"]> {
+    if (!isTauriRuntime()) return "granted";
+    return invoke<PermissionsState["screen"]>("perm_request_screen");
+  },
+
   async permOpenSettings(kind: "mic" | "screen" | "accessibility"): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke("perm_open_settings", { kind });

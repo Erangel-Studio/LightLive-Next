@@ -10,6 +10,7 @@ import {
   type MacAppAudioSource,
 } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
+import { isScreenPermissionError, ScreenPermissionRecovery } from "./ScreenPermissionRecovery";
 
 export function SourcePickerModal() {
   const open = useAppStore((s) => s.activeModal === "source_picker");
@@ -21,6 +22,7 @@ export function SourcePickerModal() {
   const canShareAudio = useAppStore((s) => s.snapshot.coord?.peers.find((p) => p.peerId === s.snapshot.selfPeerId)?.capabilities.canShareAudio === true);
   const closeModal = useAppStore((s) => s.closeModal);
   const showToast = useAppStore((s) => s.showToast);
+  const setPermissions = useAppStore((s) => s.setPermissions);
 
   const [sources, setSources] = useState<CaptureSourceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
@@ -32,36 +34,80 @@ export function SourcePickerModal() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const [screenPermission, setScreenPermission] = useState<"unknown" | "granted" | "denied">("unknown");
+  const [requestingPermission, setRequestingPermission] = useState(false);
+  const requestLock = useRef(false);
+
+  const handleRequestPermission = async () => {
+    if (submitLock.current || requestLock.current) return;
+    requestLock.current = true;
+    setRequestingPermission(true);
+    try {
+      await ipcClient.permRequestScreen();
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    } finally {
+      requestLock.current = false;
+      setRequestingPermission(false);
+      // A fresh preflight, not merely the request result, is authoritative.
+      setRefresh((n) => n + 1);
+    }
+  };
 
   useLayoutEffect(() => {
     if (!open) return;
     let active = true;
     setSources([]);
     setSelectedId("");
+    setScreenPermission("unknown");
     setLoading(true);
     setWithAudio(false);
     setLoadError(null);
     setMacApps([]);
     setMacAppPid("");
-    if (isMac && canShareAudio) void ipcClient.audioListDevices().then((list) => { if (active) setMacApps(list.macApps); }).catch(() => { if (active) setMacApps([]); });
-    void ipcClient.shareListSources().then((list) => {
-      if (!active) return;
-      setSources(list);
-      setSelectedId(list[0]?.id ?? "");
-    }).catch((err) => {
-      if (active) setLoadError(extractErrorMessage(err));
-    }).finally(() => {
-      if (active) setLoading(false);
-    });
+    const refreshOnFocus = () => {
+      if (!requestLock.current && !submitLock.current) setRefresh((n) => n + 1);
+    };
+    if (isMac) window.addEventListener("focus", refreshOnFocus);
+    // Don't enumerate while an explicit OS permission request is in flight.
+    // The effect is restarted after it resolves or after a fresh focus event.
+    if (!requestingPermission) {
+      void (async () => {
+        if (isMac) {
+          const next = await ipcClient.permCheckAll();
+          if (!active) return;
+          setPermissions(next);
+          setScreenPermission(next.screen);
+          if (next.screen !== "granted") return;
+          if (canShareAudio) void ipcClient.audioListDevices().then((list) => { if (active) setMacApps(list.macApps); }).catch(() => { if (active) setMacApps([]); });
+        }
+        const list = await ipcClient.shareListSources();
+        if (!active) return;
+        setSources(list);
+        setSelectedId(list[0]?.id ?? "");
+      })().catch((err) => {
+        if (!active) return;
+        if (isMac && isScreenPermissionError(err)) {
+          setScreenPermission("denied");
+          setPermissions({ ...useAppStore.getState().permissions, screen: "denied" });
+        } else {
+          setLoadError(extractErrorMessage(err));
+        }
+      }).finally(() => {
+        if (active) setLoading(false);
+      });
+    }
     return () => {
       active = false;
+      if (isMac) window.removeEventListener("focus", refreshOnFocus);
       setSources([]);
       setSelectedId("");
       setLoading(true);
     };
-  }, [open, refresh, mode, swapId, isMac, canShareAudio]);
+  }, [open, refresh, mode, swapId, isMac, canShareAudio, requestingPermission, setPermissions]);
 
-  const selectedSource = loading || loadError ? null : sources.find((s) => s.id === selectedId) ?? null;
+  const screenAllowed = !isMac || screenPermission === "granted";
+  const selectedSource = !screenAllowed || loading || loadError ? null : sources.find((s) => s.id === selectedId) ?? null;
   const audioAvailable = canShareAudio && (!isMac || macApps.length > 0);
   const audioSelected = withAudio && audioAvailable && (!isMac || macApps.some((app) => String(app.pid) === macAppPid));
   const presetSpec = getPresetSpec(selectedPreset);
@@ -101,7 +147,15 @@ export function SourcePickerModal() {
       }
       closeModal();
     } catch (err) {
-      showToast(extractErrorMessage(err), "error");
+      if (isMac && isScreenPermissionError(err)) {
+        // Permission can be revoked between enumeration and actual capture.
+        setScreenPermission("denied");
+        setPermissions({ ...useAppStore.getState().permissions, screen: "denied" });
+        setSources([]);
+        setSelectedId("");
+      } else {
+        showToast(extractErrorMessage(err), "error");
+      }
     } finally {
       submitLock.current = false;
       setSubmitting(false);
@@ -161,11 +215,17 @@ export function SourcePickerModal() {
             </div>
 
             {mode === "swap_commit" && isTauriRuntime() && <div role="alert">安全切换尚未通过验收，请先停止再重新开启共享。</div>}
-            {loading && <div role="status">正在获取可共享画面…</div>}
+            {loading && <div role="status">{requestingPermission ? "正在等待系统权限申请…" : isMac && screenPermission === "unknown" ? "正在检测屏幕录制权限…" : "正在获取可共享画面…"}</div>}
+            {isMac && !screenAllowed && (!loading || requestingPermission) && <ScreenPermissionRecovery
+              requesting={requestingPermission} disabled={submitting}
+              onRequest={() => void handleRequestPermission()}
+              onRefresh={() => setRefresh((n) => n + 1)}
+              onError={(message) => showToast(message, "warn")}
+            />}
             {loadError && <div role="alert" className="ll-field-error">无法获取共享画面：{loadError}</div>}
-            {!loading && !loadError && sources.length === 0 && <div role="status">暂无可共享画面，请检查录屏权限。</div>}
-            {!loading && <button className="ll-btn sm" type="button" disabled={submitting} onClick={() => setRefresh((n) => n + 1)}>重新获取画面列表</button>}
-            <div className="ll-source-grid" role="radiogroup" aria-label="可共享的画面列表"
+            {screenAllowed && !loading && !loadError && sources.length === 0 && <div role="status">暂无可共享画面，请检查录屏权限。</div>}
+            {screenAllowed && !loading && <button className="ll-btn sm" type="button" disabled={submitting} onClick={() => setRefresh((n) => n + 1)}>重新获取画面列表</button>}
+            {screenAllowed && <div className="ll-source-grid" role="radiogroup" aria-label="可共享的画面列表"
               onKeyDown={(e) => moveDirectionalFocus(e, '[role="radio"]', true)}>
               {sources.map((src) => {
                 const selected = src.id === selectedSource?.id;
@@ -202,9 +262,9 @@ export function SourcePickerModal() {
                   </button>
                 );
               })}
-            </div>
+            </div>}
 
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "var(--ll-text-base)", cursor: "pointer" }}>
+            {screenAllowed && <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "var(--ll-text-base)", cursor: "pointer" }}>
               <input
                 type="checkbox"
                 checked={withAudio && audioAvailable}
@@ -212,8 +272,8 @@ export function SourcePickerModal() {
                 onChange={(e) => setWithAudio(e.target.checked)}
               />
               <span>{audioAvailable ? "同时共享画面声音" : "本机共享画面声音暂不可用"}</span>
-            </label>
-            {withAudio && audioAvailable && isMac && <div className="ll-field">
+            </label>}
+            {screenAllowed && withAudio && audioAvailable && isMac && <div className="ll-field">
               <label className="ll-field-label" htmlFor="source-share-app">选择要捕获声音的应用</label>
               <select id="source-share-app" className="ll-select" value={macAppPid} onChange={(e) => setMacAppPid(e.target.value)} disabled={submitting}>
                 <option value="">请选择应用</option>

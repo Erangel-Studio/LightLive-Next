@@ -290,6 +290,7 @@ pub fn run() {
             commands::ctrl_report_decoder_stall,
             commands::diag_export_sanitized,
             commands::perm_check_all,
+            commands::perm_request_screen,
             commands::perm_open_settings,
             commands::updater_check,
             commands::updater_download,
