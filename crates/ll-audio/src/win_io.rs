@@ -25,8 +25,11 @@ pub const AUDIO_FRAME_SAMPLES: usize = 480; // 10ms @ 48kHz mono
 const CAPTURE_BUFFER_COUNT: usize = 6;
 // The hardware completion event, not the incoming packet or mixer timer,
 // replenishes this small queue. A separate bounded handoff absorbs drift.
-const PLAYBACK_BUFFER_COUNT: usize = 3;
-const PLAYBACK_HANDOFF_CAPACITY: usize = 4;
+// Keep enough bounded slack for a short scheduler/network burst without
+// allowing unbounded live-audio latency. Older values (3/4) caused frequent
+// device starvation when the UI or WebRTC worker was briefly descheduled.
+const PLAYBACK_BUFFER_COUNT: usize = 6;
+const PLAYBACK_HANDOFF_CAPACITY: usize = 8;
 const MAX_PLAYBACK_FRAME_AGE: Duration = Duration::from_millis(40);
 const PLAYBACK_WAIT_MS: u32 = 10;
 
@@ -679,13 +682,20 @@ impl PlaybackHandoff {
     }
 
     fn stats(&self) -> WinPlayoutStats {
-        let dropped = self.drop_counts().into_iter().sum::<u64>();
+        let [dropped, contention, stale] = self.drop_counts();
+        let frame_samples = AUDIO_FRAME_SAMPLES as u64;
         WinPlayoutStats {
             underrun_samples: self
                 .underrun_frames
                 .load(Ordering::Relaxed)
                 .saturating_mul(AUDIO_FRAME_SAMPLES as u64),
-            overflow_samples: dropped.saturating_mul(AUDIO_FRAME_SAMPLES as u64),
+            overflow_samples: dropped
+                .saturating_add(contention)
+                .saturating_add(stale)
+                .saturating_mul(frame_samples),
+            handoff_dropped_samples: dropped.saturating_mul(frame_samples),
+            handoff_contention_samples: contention.saturating_mul(frame_samples),
+            handoff_stale_samples: stale.saturating_mul(frame_samples),
             // There is no native reference ring: accepted PCM is dispatched
             // synchronously from the playback worker. Drops after dispatch
             // belong to the downstream reference queue.
@@ -722,7 +732,14 @@ unsafe fn device_sample_position(hwo: Hwaveout) -> Option<u32> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WinPlayoutStats {
     pub underrun_samples: u64,
+    /// Backwards-compatible total of all handoff drops.
     pub overflow_samples: u64,
+    /// Handoff queue was full and the oldest frame was discarded.
+    pub handoff_dropped_samples: u64,
+    /// Producer could not acquire the handoff lock immediately.
+    pub handoff_contention_samples: u64,
+    /// Frames exceeded the live playout age and were discarded.
+    pub handoff_stale_samples: u64,
     pub reference_drops: u64,
 }
 
@@ -1005,11 +1022,11 @@ mod tests {
     fn output_handoff_preserves_freshest_bounded_frames() {
         let queue = PlaybackHandoff::default();
         let base = Instant::now();
-        for n in 1..=6 {
+        for n in 1..=10 {
             queue.push([n; AUDIO_FRAME_SAMPLES], base);
         }
         assert_eq!(queue.drop_counts(), [2, 0, 0]);
-        for n in 3..=6 {
+        for n in 3..=10 {
             assert_eq!(queue.pop_fresh(base), Some([n; AUDIO_FRAME_SAMPLES]));
         }
         assert_eq!(queue.pop_fresh(base), None);
@@ -1026,6 +1043,9 @@ mod tests {
             WinPlayoutStats {
                 underrun_samples: 960,
                 overflow_samples: 1440,
+                handoff_dropped_samples: 960,
+                handoff_contention_samples: 0,
+                handoff_stale_samples: 480,
                 reference_drops: 0,
             }
         );
@@ -1071,7 +1091,7 @@ mod tests {
         assert_eq!(samples_duration(720), Duration::from_millis(15));
         assert_eq!(queued_device_samples(239, u32::MAX - 240), Some(480));
         assert_eq!(queued_device_samples(1440, 1441), None);
-        assert_eq!(queued_device_samples(2400, 0), None);
+        assert_eq!(queued_device_samples(2881, 0), None);
     }
 
     #[test]

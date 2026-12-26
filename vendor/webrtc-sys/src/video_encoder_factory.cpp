@@ -641,8 +641,14 @@ VideoEncoderFactory::InternalFactory::Create(
                                             stripped_format)) {
           auto encoder = backend_factory.factory->Create(env, stripped_format);
           if (encoder) {
+            RTC_LOG(LS_INFO) << "Video encoder backend selected="
+                             << BackendName(backend_factory.backend)
+                             << " codec=" << stripped_format.name;
             return encoder;
           }
+          RTC_LOG(LS_WARNING) << "Video encoder backend create failed="
+                              << BackendName(backend_factory.backend)
+                              << " codec=" << stripped_format.name;
         }
       }
     }
@@ -674,8 +680,15 @@ VideoEncoderFactory::InternalFactory::Create(
     }
     for (const auto& supported_format :
          backend_factory.factory->GetSupportedFormats()) {
-      if (supported_format.IsSameCodec(stripped_format))
-        return backend_factory.factory->Create(env, stripped_format);
+      if (supported_format.IsSameCodec(stripped_format)) {
+        auto encoder = backend_factory.factory->Create(env, stripped_format);
+        if (encoder) {
+          RTC_LOG(LS_INFO) << "Video encoder fallback selected="
+                           << BackendName(backend_factory.backend)
+                           << " codec=" << stripped_format.name;
+        }
+        return encoder;
+      }
     }
   }
 

@@ -32,10 +32,38 @@ using Microsoft::WRL::ComPtr;
 
 constexpr char kImplementationName[] = "MediaFoundationH264";
 
+// MFT enumeration/activation is COM based.  WebRTC's worker threads are not
+// guaranteed to have entered an apartment, so establish an MTA for each call
+// site and only undo the initialization owned by this guard.  If the thread
+// already entered a different apartment, keep running (some Windows builds
+// still permit MFT enumeration there) but make the limitation visible.
+class ScopedComMta final {
+ public:
+  ScopedComMta() : hr_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {
+    if (hr_ == RPC_E_CHANGED_MODE) {
+      RTC_LOG(LS_WARNING)
+          << "Media Foundation encoder thread is not an MTA (CoInitializeEx="
+          << std::hex << hr_ << ")";
+    } else if (FAILED(hr_)) {
+      RTC_LOG(LS_WARNING) << "Media Foundation COM initialization failed: 0x"
+                          << std::hex << hr_;
+    }
+  }
+
+  ~ScopedComMta() {
+    if (hr_ == S_OK || hr_ == S_FALSE) {
+      CoUninitialize();
+    }
+  }
+
+ private:
+  HRESULT hr_;
+};
+
 void EnsureMediaFoundation() {
   static std::once_flag once;
   std::call_once(once, [] {
-    const HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    const HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     if (FAILED(hr)) {
       RTC_LOG(LS_WARNING) << "Media Foundation startup failed: 0x" << std::hex
                           << hr;
@@ -44,6 +72,7 @@ void EnsureMediaFoundation() {
 }
 
 ComPtr<IMFActivate> FindHardwareH264Encoder() {
+  ScopedComMta com;
   EnsureMediaFoundation();
 
   MFT_REGISTER_TYPE_INFO input_type = {MFMediaType_Video, MFVideoFormat_NV12};
@@ -55,6 +84,8 @@ ComPtr<IMFActivate> FindHardwareH264Encoder() {
       MFT_CATEGORY_VIDEO_ENCODER,
       MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
       &input_type, &output_type, &activates, &count);
+  RTC_LOG(LS_INFO) << "Media Foundation H264 MFTEnumEx hr=0x" << std::hex << hr
+                   << " count=" << std::dec << count;
   if (FAILED(hr) || count == 0 || !activates) {
     if (activates) {
       CoTaskMemFree(activates);
@@ -95,9 +126,17 @@ class MediaFoundationH264VideoEncoder final : public VideoEncoder {
     codec_ = *codec;
 
     ComPtr<IMFActivate> activate = FindHardwareH264Encoder();
-    if (!activate || FAILED(activate->ActivateObject(
-                           IID_PPV_ARGS(transform_.ReleaseAndGetAddressOf())))) {
+    if (!activate) {
       RTC_LOG(LS_WARNING) << "No Windows Media Foundation hardware H264 encoder";
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    ScopedComMta com;
+    const HRESULT activate_hr = activate->ActivateObject(
+        IID_PPV_ARGS(transform_.ReleaseAndGetAddressOf()));
+    if (FAILED(activate_hr)) {
+      RTC_LOG(LS_WARNING)
+          << "Media Foundation H264 ActivateObject failed: 0x" << std::hex
+          << activate_hr;
       return WEBRTC_VIDEO_CODEC_ERROR;
     }
 

@@ -97,6 +97,10 @@ class FixedVideoEncoderSelector final
   void OnCurrentEncoder(const webrtc::SdpVideoFormat& format) override {
     current_encoder_ = format;
     requested_ = BackendFromFormat(format) == backend_;
+    RTC_LOG(LS_INFO) << "Video encoder selector current=" << format.name
+                     << " requested_backend=" << BackendName(backend_)
+                     << " tagged_current="
+                     << (BackendFromFormat(format).has_value() ? "yes" : "no");
   }
 
   std::optional<webrtc::SdpVideoFormat> OnAvailableBitrate(
@@ -119,6 +123,8 @@ class FixedVideoEncoderSelector final
       return std::nullopt;
     }
     requested_ = true;
+    RTC_LOG(LS_INFO) << "Video encoder selector switching to backend="
+                     << BackendName(backend_);
     return WithBackend(*current_encoder_, backend_);
   }
 
