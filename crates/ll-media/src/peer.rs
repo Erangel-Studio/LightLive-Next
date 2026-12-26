@@ -329,7 +329,7 @@ impl VoiceLaneRate {
                         // That interval isn't a reliable percentage.
                         if lost < 0 { return None; }
                         let total = received as f64 + lost as f64;
-                        (total > 0.0).then(|| lost as f64 * 100.0 / total)
+                        if total > 0.0 { Some(lost as f64 * 100.0 / total) } else { None }
                     });
                     let jitter_buffer_ms = before.jitter_buffer.zip(current.jitter_buffer).and_then(|((old_count, old_delay), (count, delay))| {
                         let n = count.checked_sub(old_count)?;
