@@ -485,6 +485,12 @@ impl MediaEngine {
                 rt.video_encoder_preference,
             )
         };
+        #[cfg(target_os = "windows")]
+        if encoder_preference == VideoEncoderPreference::Hardware
+            && !self.advertises_hardware_h264()
+        {
+            return Err(LlError::new(ErrorCode::EncoderUnavailable));
+        }
         let mut peers = self.peers.lock().await;
         let mut staged = Vec::new();
         let mut attempted = Vec::new();
@@ -521,7 +527,12 @@ impl MediaEngine {
                 if let Some(session) = peers.get_mut(&id) {
                     let negotiation = session.rollback_local_offer().await;
                     let restore = if let Some(old) = &old_source {
-                        session.attach_video_track(&self.factory, old, old_preset, encoder_preference)
+                        session.attach_video_track(
+                            &self.factory,
+                            old,
+                            old_preset,
+                            encoder_preference,
+                        )
                     } else {
                         session.detach_video_track()
                     };
@@ -1250,6 +1261,18 @@ mod tests {
     use crate::chat_dc::new_msg_id_v7;
     use crate::video::{is_polite_peer, list_h264_nal_types, parse_h264_sps_codec_string};
 
+    fn test_engine(config: MediaEngineConfig) -> MediaEngine {
+        let engine = MediaEngine::new(config);
+        // Hosted Windows CI commonly has no hardware MFT. Exercise the full
+        // same real-wire pipeline via the explicit software setting; a real
+        // hardware host must still pass the identical assertions on hardware.
+        #[cfg(target_os = "windows")]
+        if !engine.advertises_hardware_h264() {
+            engine.set_video_encoder_preference(VideoEncoderPreference::Software);
+        }
+        engine
+    }
+
     fn make_auth(room_key: &str, peer_id: &str) -> RoomMediaAuth {
         let derived = ll_crypto::derive_room_keys(room_key).expect("derive room keys");
         RoomMediaAuth {
@@ -1334,11 +1357,11 @@ mod tests {
         let auth_a = make_auth("TestRoomKey#2026", "peer_a");
         let auth_b = make_auth("TestRoomKey#2026", "peer_b");
 
-        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_a = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(auth_a),
             ..Default::default()
         }));
-        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_b = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(auth_b),
             ..Default::default()
         }));
@@ -1439,11 +1462,11 @@ mod tests {
         let auth_a = make_auth("ChatLoopbackKey99", "peer_a");
         let auth_b = make_auth("ChatLoopbackKey99", "peer_b");
 
-        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_a = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(auth_a),
             ..Default::default()
         }));
-        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_b = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(auth_b),
             ..Default::default()
         }));
@@ -1652,7 +1675,7 @@ mod tests {
 
     #[tokio::test]
     async fn share_frames_require_authoritative_owner() {
-        let engine = MediaEngine::new(MediaEngineConfig {
+        let engine = test_engine(MediaEngineConfig {
             auth: Some(make_auth("OwnerTestRoomKey#2026", "self")),
             ..Default::default()
         });
@@ -1697,7 +1720,7 @@ mod tests {
 
     #[tokio::test]
     async fn engine_enforces_max_two_remote_peers_and_preset_updates() {
-        let engine = MediaEngine::new(MediaEngineConfig {
+        let engine = test_engine(MediaEngineConfig {
             auth: Some(make_auth("TestRoomKey#2026", "self")),
             ..Default::default()
         });
@@ -1744,11 +1767,11 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_voice_and_share_pcm_are_independently_received() {
-        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_a = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(make_auth("AudioWireRoomKey#2026", "peer_a")),
             ..Default::default()
         }));
-        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_b = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(make_auth("AudioWireRoomKey#2026", "peer_b")),
             ..Default::default()
         }));
@@ -1884,11 +1907,11 @@ mod tests {
     async fn loopback_voice_survives_video_budget_suspend_and_recovery() {
         use crate::bitrate::AUDIO_TRANSPORT_RESERVE_KBPS;
 
-        let a = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let a = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(make_auth("VoiceVideoBudgetRoom#2026", "peer_a")),
             ..Default::default()
         }));
-        let b = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let b = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(make_auth("VoiceVideoBudgetRoom#2026", "peer_b")),
             ..Default::default()
         }));
@@ -2037,7 +2060,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_video_sender_detach_and_restart_are_safe() {
-        let engine = MediaEngine::new(MediaEngineConfig {
+        let engine = test_engine(MediaEngineConfig {
             auth: Some(make_auth("VideoDetachRoomKey7", "peer_a")),
             ..Default::default()
         });
@@ -2071,12 +2094,12 @@ mod tests {
         let pb = "peer_b".to_owned();
         let preset = QualityPresetId::Game720p60;
         for a_polite in [false, true] {
-            let a = Arc::new(MediaEngine::new(MediaEngineConfig {
+            let a = Arc::new(test_engine(MediaEngineConfig {
                 auth: Some(make_auth("LateShareLoopback7", &pa)),
                 share_preset: preset,
                 ..Default::default()
             }));
-            let b = Arc::new(MediaEngine::new(MediaEngineConfig {
+            let b = Arc::new(test_engine(MediaEngineConfig {
                 auth: Some(make_auth("LateShareLoopback7", &pb)),
                 share_preset: preset,
                 ..Default::default()
@@ -2200,12 +2223,12 @@ mod tests {
         let auth_a = make_auth("VideoTapRoomKey7", "peer_a");
         let auth_b = make_auth("VideoTapRoomKey7", "peer_b");
 
-        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_a = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(auth_a),
             share_preset: QualityPresetId::Game720p60,
             ..Default::default()
         }));
-        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_b = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(auth_b),
             ..Default::default()
         }));
@@ -2285,6 +2308,22 @@ mod tests {
         assert_ne!(kf.flags & VIDEO_FLAG_KEYFRAME, 0);
         assert_ne!(kf.flags & VIDEO_FLAG_CONFIG_RESET, 0);
 
+        #[cfg(target_os = "windows")]
+        if engine_a.advertises_hardware_h264() {
+            let stats = engine_a
+                .collect_stats()
+                .await
+                .expect("active hardware stats");
+            assert_eq!(
+                stats
+                    .encoder_details
+                    .expect("encoder stats")
+                    .encoder_implementation,
+                Some(ll_proto::EncoderImplementationKind::MediaFoundation),
+                "hardware-capable Windows must provide actual Media Foundation output"
+            );
+        }
+
         let nals = list_h264_nal_types(&kf.payload);
         assert!(nals.contains(&7), "Missing SPS NAL (7): {nals:?}");
         assert!(nals.contains(&8), "Missing PPS NAL (8): {nals:?}");
@@ -2331,12 +2370,12 @@ mod tests {
         let peer_a = "peer_a".to_owned();
         let peer_b = "peer_b".to_owned();
         let preset = QualityPresetId::Ultra4k60;
-        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_a = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(make_auth("NativeUltraRetinaLoopback7", &peer_a)),
             share_preset: preset,
             ..Default::default()
         }));
-        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_b = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(make_auth("NativeUltraRetinaLoopback7", &peer_b)),
             ..Default::default()
         }));
@@ -2415,7 +2454,7 @@ mod tests {
         };
         use crate::latency::{LatencyMetricsWindow, PRD_MAX_HEALTHY_FPS_JITTER_PCT};
 
-        let engine = MediaEngine::new(MediaEngineConfig {
+        let engine = test_engine(MediaEngineConfig {
             auth: Some(make_auth("MultiViewerRoomKey#2026", "self")),
             share_preset: QualityPresetId::High1440p60,
             ..Default::default()
@@ -2505,7 +2544,7 @@ mod tests {
 
     #[tokio::test]
     async fn engine_inbound_viewer_quality_pref_isolates_viewer_and_rejects_stale_epoch() {
-        let engine = MediaEngine::new(MediaEngineConfig {
+        let engine = test_engine(MediaEngineConfig {
             auth: Some(make_auth("MultiViewerRoomKey#2026", "self")),
             share_preset: QualityPresetId::High1440p60,
             ..Default::default()
@@ -2567,12 +2606,12 @@ mod tests {
         let auth_a = make_auth("ZeroPlayoutDelay#2026", "peer_a");
         let auth_b = make_auth("ZeroPlayoutDelay#2026", "peer_b");
 
-        let engine_a = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_a = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(auth_a),
             share_preset: QualityPresetId::High1440p60,
             ..Default::default()
         }));
-        let engine_b = Arc::new(MediaEngine::new(MediaEngineConfig {
+        let engine_b = Arc::new(test_engine(MediaEngineConfig {
             auth: Some(auth_b),
             ..Default::default()
         }));

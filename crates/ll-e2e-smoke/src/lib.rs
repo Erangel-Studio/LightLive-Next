@@ -28,6 +28,16 @@ mod tests {
     use serde_json::{json, Value};
     use tokio_tungstenite::tungstenite::Message;
 
+    fn test_engine(config: MediaEngineConfig) -> MediaEngine {
+        let engine = MediaEngine::new(config);
+        #[cfg(target_os = "windows")]
+        if !engine.advertises_hardware_h264() {
+            engine.set_video_encoder_preference(ll_proto::VideoEncoderPreference::Software);
+            eprintln!("Windows smoke: no hardware MFT; explicit software encoder selected");
+        }
+        engine
+    }
+
     struct WranglerGuard {
         child: Child,
         persist_dir: PathBuf,
@@ -342,7 +352,7 @@ mod tests {
         // 5. Real libwebrtc P2P connection between A & B through live Cloudflare DO signaling
         //    with mandatory HMAC-SHA256 `dtlsProof` verification!
         let auth_key = Arc::new(derived.room_auth_key);
-        let engine_a = MediaEngine::new(MediaEngineConfig {
+        let engine_a = test_engine(MediaEngineConfig {
             auth: Some(RoomMediaAuth {
                 room_id: derived.room_id.clone(),
                 self_peer_id: peer_a.clone(),
@@ -350,7 +360,7 @@ mod tests {
             }),
             ..Default::default()
         });
-        let engine_b = MediaEngine::new(MediaEngineConfig {
+        let engine_b = test_engine(MediaEngineConfig {
             auth: Some(RoomMediaAuth {
                 room_id: derived.room_id.clone(),
                 self_peer_id: peer_b.clone(),
@@ -517,8 +527,11 @@ mod tests {
         engine_a.set_share_owner(epoch1, Some(&peer_a));
         engine_b.set_share_owner(epoch1, Some(&peer_a));
         engine_a.set_local_share_allowed(true);
+        // Match the authoritative office_1080p30 share preset above. Its
+        // maintain-resolution policy makes the exact 640x360 assertion valid.
+        // Game720p60 deliberately allows bandwidth-driven spatial downscaling.
         engine_a
-            .start_screen_video(width, height, QualityPresetId::Game720p60)
+            .start_screen_video(width, height, QualityPresetId::Office1080p30)
             .await
             .expect("start synthetic video after share grant");
         // Real libwebrtc encode + DTLS/SRTP + receive tap over live local wire.
@@ -585,10 +598,12 @@ mod tests {
             }
         }
         if !(got_video && got_audio && submitted_video > 0 && submitted_audio > 0) {
+            let tap = engine_b.video_tap_statistics();
+            let sender_stats = engine_a.collect_stats().await;
             engine_a.shutdown_all().await;
             engine_b.shutdown_all().await;
             let observed = *audio_observed.lock().unwrap();
-            panic!("real synthetic media failed: video={got_video} accepted={submitted_video}, audio={got_audio} accepted={submitted_audio}; callback frames/rate/channels/peak={observed:?}");
+            panic!("real synthetic media failed: video={got_video} accepted={submitted_video}, audio={got_audio} accepted={submitted_audio}; callback frames/rate/channels/peak={observed:?}; receive tap={tap:?}; sender encoder={:?}", sender_stats.and_then(|stats| stats.encoder_details));
         }
 
         sess_a.apply_coord_snapshot(snap_share);
@@ -692,7 +707,7 @@ mod tests {
         ));
 
         engine_b
-            .start_screen_video(width, height, QualityPresetId::Game720p60)
+            .start_screen_video(width, height, QualityPresetId::Office1080p30)
             .await
             .unwrap();
         engine_b.set_local_share_allowed(true);
@@ -817,7 +832,7 @@ mod tests {
 
         // 1. Real libwebrtc P2P + SCTP ctrl-reliable & ctrl-realtime through live DO
         let auth_key = Arc::new(derived.room_auth_key);
-        let engine_a = MediaEngine::new(MediaEngineConfig {
+        let engine_a = test_engine(MediaEngineConfig {
             auth: Some(RoomMediaAuth {
                 room_id: derived.room_id.clone(),
                 self_peer_id: peer_a.clone(),
@@ -825,7 +840,7 @@ mod tests {
             }),
             ..Default::default()
         });
-        let engine_b = MediaEngine::new(MediaEngineConfig {
+        let engine_b = test_engine(MediaEngineConfig {
             auth: Some(RoomMediaAuth {
                 room_id: derived.room_id.clone(),
                 self_peer_id: peer_b.clone(),

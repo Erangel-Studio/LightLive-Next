@@ -98,9 +98,12 @@ fn reselect_windows_hardware_encoder(sender: &RtpSender) -> Result<(), LlError> 
     // the current track forces that creation immediately instead of waiting for
     // a later bitrate/resolution callback, which otherwise leaves OpenH264 active.
     if let Some(track) = sender.track() {
-        sender
-            .set_track(Some(track))
-            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("reselect Windows encoder: {e}")))?;
+        sender.set_track(Some(track)).map_err(|e| {
+            LlError::with_detail(
+                ErrorCode::Internal,
+                format!("reselect Windows encoder: {e}"),
+            )
+        })?;
     }
     Ok(())
 }
@@ -1042,6 +1045,8 @@ impl PeerSession {
                 .lock()
                 .map_err(|_| LlError::new(ErrorCode::Internal))?;
             if let Some(sender) = guard.as_ref() {
+                #[cfg(target_os = "windows")]
+                configure_windows_encoder(factory, sender, encoder_preference);
                 sender
                     .set_track(Some(MediaStreamTrack::Video(track)))
                     .map_err(|e| {
@@ -1052,12 +1057,11 @@ impl PeerSession {
                     })?;
                 #[cfg(target_os = "windows")]
                 {
-                    configure_windows_encoder(factory, sender, encoder_preference);
                     reselect_windows_hardware_encoder(sender)?;
                 }
             }
             drop(guard);
-            self.prefer_h264_on_video_transceivers(factory);
+            self.prefer_h264_on_video_transceivers(factory, encoder_preference);
             return self.apply_video_preset(share_preset, Some(source.video_resolution()));
         }
 
@@ -1074,7 +1078,7 @@ impl PeerSession {
             configure_windows_encoder(factory, &sender, encoder_preference);
             reselect_windows_hardware_encoder(&sender)?;
         }
-        self.prefer_h264_on_video_transceivers(factory);
+        self.prefer_h264_on_video_transceivers(factory, encoder_preference);
         if let Ok(mut guard) = self.video_sender.lock() {
             *guard = Some(sender);
         }
@@ -1119,13 +1123,29 @@ impl PeerSession {
         Ok(())
     }
 
-    fn prefer_h264_on_video_transceivers(&self, factory: &PeerConnectionFactory) {
+    fn prefer_h264_on_video_transceivers(
+        &self,
+        factory: &PeerConnectionFactory,
+        _encoder_preference: VideoEncoderPreference,
+    ) {
         let sender_caps = factory.get_rtp_sender_capabilities(MediaType::Video);
         let h264_codecs: Vec<_> = sender_caps
             .codecs
             .into_iter()
             .filter(|c| c.mime_type.eq_ignore_ascii_case("video/H264"))
             .collect();
+        // A Windows hardware MFT currently advertises only constrained baseline,
+        // packetization-mode=1. Selecting an unconstrained software profile
+        // prevents the explicit hardware backend from ever creating an encoder.
+        #[cfg(target_os = "windows")]
+        let h264_codecs = if _encoder_preference == VideoEncoderPreference::Hardware {
+            h264_codecs
+                .into_iter()
+                .filter(|codec| windows_hardware_h264_profile(codec.sdp_fmtp_line.as_deref()))
+                .collect::<Vec<_>>()
+        } else {
+            h264_codecs
+        };
         // The native Mac VideoToolbox H.264 factory advertises packetization-mode=1
         // constrained-high and constrained-baseline. libwebrtc's combined capability
         // list otherwise starts with unconstrained OpenH264 software profiles.
@@ -1808,9 +1828,14 @@ impl PeerSession {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_hardware_h264_profile(fmtp: Option<&str>) -> bool {
+    mac_h264_profile_rank(fmtp) == 1
+}
+
 /// Lower ranks are VideoToolbox-compatible profiles; keep every other codec
 /// in its original relative order as a cross-platform software fallback.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn mac_h264_profile_rank(fmtp: Option<&str>) -> u8 {
     let mut packetization_mode = None;
     let mut profile = None;
@@ -2018,6 +2043,26 @@ fn resolution_scale_for_preset(res: VideoResolution, preset: QualityPresetId) ->
 #[cfg(test)]
 mod resolution_scale_tests {
     use super::*;
+
+    #[test]
+    fn windows_hardware_h264_only_negotiates_supported_profile() {
+        assert!(windows_hardware_h264_profile(Some(
+            "profile-level-id=42E01f;packetization-mode=1"
+        )));
+        assert!(windows_hardware_h264_profile(Some(
+            "packetization-mode=1;profile-level-id=42e034"
+        )));
+        assert!(!windows_hardware_h264_profile(Some(
+            "profile-level-id=42001f;packetization-mode=1"
+        )));
+        assert!(!windows_hardware_h264_profile(Some(
+            "profile-level-id=640c34;packetization-mode=1"
+        )));
+        assert!(!windows_hardware_h264_profile(Some(
+            "profile-level-id=42e01f;packetization-mode=0"
+        )));
+        assert!(!windows_hardware_h264_profile(None));
+    }
 
     #[test]
     fn hardware_codec_narrowing_requires_exact_remote_receiving_mid_and_payload() {
