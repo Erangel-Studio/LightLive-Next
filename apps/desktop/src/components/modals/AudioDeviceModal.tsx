@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { SlidersHorizontal, X } from "lucide-react";
+import { Copy, SlidersHorizontal, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ipcClient, isTauriRuntime } from "../../ipc/client";
 import { extractErrorMessage, type AudioDeviceList, type MicTestStatus, type VoiceProcessingSettings } from "../../ipc/types";
@@ -20,6 +20,72 @@ function processingStatus(requested: boolean, active: boolean | undefined, muted
   return requested ? "未运行（已请求开启）" : "已关闭";
 }
 
+// Only known scalar fields are exported. Never serialize the room snapshot,
+// peerSpeaking map, device identifiers, or arbitrary future telemetry keys.
+const DSP_DIAGNOSTIC_FIELDS = [
+  "aecActive", "nsActive", "agcActive", "rawRms", "processedRms",
+  "processingMs", "clippedSamples", "renderReference", "delayKnown",
+  "captureDropped", "captureQueueFull", "captureStale", "captureInvalidPcm",
+  "captureNativeSendFailed", "referenceDropped", "referenceGapMs",
+  "processorResets", "estimatedErleDb", "estimatedEchoDelayMs",
+  "estimatedErlDb", "degraded",
+] as const;
+const PLAYOUT_DIAGNOSTIC_FIELDS = [
+  "mixerUnderrunEvents", "mixerOverflowSamples", "mixerClockDiscardedSamples",
+  "skippedClockTicks", "deviceUnderrunSamples", "deviceOverflowSamples",
+  "nativeReferenceDrops",
+] as const;
+const TRANSPORT_DIAGNOSTIC_FIELDS = [
+  "txKbps", "rxKbps", "txLossPct", "rxLossPct", "rxJitterMs", "rxJitterBufferMs",
+  "rxConcealedSamples", "txCodec", "rxCodec", "txRttMs", "txOpusFecSignaled",
+  "rxOpusFecSignaled", "txOpusDtxSignaled", "rxOpusDtxSignaled",
+] as const;
+
+function diagnosticScalars<T extends object, K extends keyof T>(source: T, keys: readonly K[]) {
+  return Object.fromEntries(keys.map((key) => {
+    const value = source[key];
+    return [key, typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))
+      || value === "opus" || value === "other" ? value : null];
+  }));
+}
+
+function voiceDiagnosticJson(): string {
+  const state = useAppStore.getState();
+  const now = Date.now();
+  const age = state.audioLevelsReceivedAt == null ? null : now - state.audioLevelsReceivedAt;
+  const active = state.snapshot.phase === "active";
+  const muted = state.snapshot.localVoice.muted;
+  const fresh = active && !muted && age != null && age >= 0 && age < AUDIO_TELEMETRY_MAX_AGE_MS;
+  const dsp = fresh ? state.audioLevels.voiceProcessing : undefined;
+  const requested = state.settings.audio.voiceProcessing;
+  const transport = active && (state.snapshot.coord?.peers.length ?? 0) > 1
+    ? state.mediaStats?.voiceTransport : undefined;
+  return JSON.stringify({
+    schemaVersion: 1,
+    appVersion: state.appVersion,
+    platform: state.platform,
+    osVersion: state.osVersion,
+    generatedAtUtc: new Date(now).toISOString(),
+    inRoom: active,
+    muted,
+    shareActive: active && state.snapshot.coord?.share.status === "active",
+    requested: {
+      echoCancellation: requested.echoCancellation,
+      noiseSuppression: requested.noiseSuppression,
+      automaticGain: requested.automaticGain,
+      inputGainPercent: requested.inputGainPercent,
+    },
+    captureStatus: muted ? "muted" : !active ? "notInRoom" : dsp ? "fresh" : "unavailable",
+    captureAgeMs: fresh ? age : null,
+    voiceProcessing: dsp ? {
+      ...diagnosticScalars(dsp, DSP_DIAGNOSTIC_FIELDS),
+      playout: dsp.playout ? diagnosticScalars(dsp.playout, PLAYOUT_DIAGNOSTIC_FIELDS) : null,
+    } : null,
+    // This is the latest sampled RTP report, separate from the capture clock.
+    lastSampledVoiceTransport: transport ? diagnosticScalars(transport, TRANSPORT_DIAGNOSTIC_FIELDS) : null,
+  }, null, 2);
+}
+
 export function AudioDeviceModal() {
   const open = useAppStore((s) => s.activeModal === "audio");
   const closeModal = useAppStore((s) => s.closeModal);
@@ -29,6 +95,7 @@ export function AudioDeviceModal() {
   const phase = useAppStore((s) => s.snapshot.phase);
   const sharing = useAppStore((s) => s.snapshot.coord?.share.status === "active");
   const roomSession = useAppStore((s) => s.snapshot.imgBaseUrl);
+  const selfPeerId = useAppStore((s) => s.snapshot.selfPeerId);
   const setSettings = useAppStore((s) => s.setSettings);
   const audioLevels = useAppStore((s) => s.audioLevels);
   const audioLevelsReceivedAt = useAppStore((s) => s.audioLevelsReceivedAt);
@@ -58,6 +125,28 @@ export function AudioDeviceModal() {
   const speakerTestAllowed = micTestAllowed && !sharing;
   const voiceProcessing = settings.audio.voiceProcessing;
   const [expiredTelemetryAt, setExpiredTelemetryAt] = useState<number | null>(null);
+  const [diagnosticPreview, setDiagnosticPreview] = useState<string | null>(null);
+  const diagnosticGeneration = useRef(0);
+  useEffect(() => {
+    setDiagnosticPreview(null);
+    // Invalidate async clipboard fallbacks when this room or mic context ends.
+    return () => { ++diagnosticGeneration.current; };
+  }, [open, roomSession, selfPeerId, phase, localVoice.muted]);
+  const copyVoiceDiagnostic = async () => {
+    const generation = ++diagnosticGeneration.current;
+    const json = voiceDiagnosticJson();
+    const stillCurrent = () => generation === diagnosticGeneration.current
+      && useAppStore.getState().activeModal === "audio";
+    try {
+      if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(json);
+      if (stillCurrent()) showToast("语音诊断 JSON 已复制到剪贴板", "success");
+    } catch {
+      if (!stillCurrent()) return;
+      setDiagnosticPreview(json);
+      showToast("无法自动复制，请从下方手动复制诊断 JSON", "warn");
+    }
+  };
   const telemetryFresh = audioLevelsReceivedAt != null && expiredTelemetryAt !== audioLevelsReceivedAt
     && Date.now() - audioLevelsReceivedAt < AUDIO_TELEMETRY_MAX_AGE_MS;
   const voiceDiagnostics = localVoice.muted || phase !== "active" || !telemetryFresh ? undefined : audioLevels.voiceProcessing;
@@ -315,6 +404,21 @@ export function AudioDeviceModal() {
             <section aria-label="麦克风增强" className="ll-field" style={{ padding: "12px", border: "1px solid var(--ll-border-subtle)", borderRadius: "var(--ll-radius-sm)" }}>
               <h3 className="ll-diagnostic-heading">麦克风增强（本机人声）</h3>
               <p className="ll-diagnostic-note" style={{ margin: 0 }}>默认开启自然语音处理。只影响麦克风，不改变共享应用/系统声音；设置保存在本机。</p>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                <button type="button" className="ll-btn" onClick={() => void copyVoiceDiagnostic()}>
+                  <Copy size={15} strokeWidth={1.75} aria-hidden="true" />
+                  <span>复制语音诊断 JSON</span>
+                </button>
+                <button type="button" className="ll-btn" onClick={() => {
+                  ++diagnosticGeneration.current;
+                  setDiagnosticPreview(diagnosticPreview == null ? voiceDiagnosticJson() : null);
+                }}>{diagnosticPreview == null ? "查看 JSON" : "收起 JSON"}</button>
+              </div>
+              <p className="ll-diagnostic-note" style={{ margin: 0 }}>仅导出处理状态、回声、设备队列和语音传输指标，不包含录音、成员昵称、房间密钥或设备标识。</p>
+              {diagnosticPreview != null && <>
+                <p className="ll-diagnostic-note" style={{ margin: 0 }}>当前显示的是生成时的诊断快照；如需最新数据，请重新复制或查看。</p>
+                <textarea aria-label="语音诊断 JSON" className="ll-textarea mono" rows={8} readOnly value={diagnosticPreview} />
+              </>}
               {([
                 ["echoCancellation", "回声消除（AEC）", voiceDiagnostics?.aecActive],
                 ["noiseSuppression", "背景降噪（NS）", voiceDiagnostics?.nsActive],

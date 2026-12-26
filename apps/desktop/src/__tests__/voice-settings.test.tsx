@@ -28,6 +28,7 @@ describe("voice preferences and local microphone test", () => {
     render(<><LobbyView /><AudioDeviceModal /></>);
     fireEvent.click(screen.getByRole("button", {name:"音频设备与麦克风自测"}));
     expect(start).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "复制语音诊断 JSON" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", {name:"开始本地自测"}));
     await screen.findByRole("button", {name:"停止本地自测"});
     expect(start).toHaveBeenCalledTimes(1);
@@ -88,6 +89,74 @@ describe("voice preferences and local microphone test", () => {
     expect(screen.queryByText("运行中")).not.toBeInTheDocument();
     expect(screen.queryByText("1.24 ms")).not.toBeInTheDocument();
     expect(screen.queryByText("27.8 dB")).not.toBeInTheDocument();
+  });
+
+  it("exports only fresh, allowlisted voice diagnostic JSON and hides stale or muted processing", async () => {
+    openAudio(false);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      render(<AudioDeviceModal />);
+      const voiceProcessing = {
+        aecActive: true, renderReference: true, estimatedErleDb: 31, estimatedEchoDelayMs: 42, estimatedErlDb: 11,
+        rawRms: Number.NaN, unexpectedDeviceId: "private-device-id",
+        playout: { mixerUnderrunEvents: 2, skippedClockTicks: 1, mixerOverflowSamples: 480,
+          mixerClockDiscardedSamples: 960, deviceUnderrunSamples: 240, deviceOverflowSamples: 480,
+          nativeReferenceDrops: 3, unexpectedIdentifier: "private-playout-id" },
+      };
+      act(() => useAppStore.getState().setAudioLevels({
+        roomSessionId: "test-room-a", selfRms: .05, selfSpeaking: true, peerSpeaking: { "private-peer-name": true },
+        voiceProcessing,
+      }));
+      fireEvent.click(screen.getByRole("button", { name: "复制语音诊断 JSON" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      const exported = JSON.parse(writeText.mock.calls[0][0]);
+      expect(exported.captureStatus).toBe("fresh");
+      expect(exported.voiceProcessing.estimatedErleDb).toBe(31);
+      expect(exported.voiceProcessing.estimatedEchoDelayMs).toBe(42);
+      expect(writeText.mock.calls[0][0]).not.toContain("private-peer-name");
+      expect(writeText.mock.calls[0][0]).not.toContain("test-room-a");
+      expect(writeText.mock.calls[0][0]).not.toContain("private-device-id");
+      expect(writeText.mock.calls[0][0]).not.toContain("private-playout-id");
+      expect(exported.voiceProcessing.rawRms).toBeNull();
+      expect(exported.voiceProcessing.playout.nativeReferenceDrops).toBe(3);
+      // Click exports a current snapshot, not data retained by a stale render.
+      const mockNow = vi.spyOn(Date, "now").mockReturnValue((useAppStore.getState().audioLevelsReceivedAt ?? 0) + 2001);
+      fireEvent.click(screen.getByRole("button", { name: "复制语音诊断 JSON" }));
+      mockNow.mockRestore();
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+      const stale = JSON.parse(writeText.mock.calls[1][0]);
+      expect(stale.captureStatus).toBe("unavailable");
+      expect(stale.voiceProcessing).toBeNull();
+      expect(stale.captureAgeMs).toBeNull();
+      const snapshot = structuredClone(useAppStore.getState().snapshot);
+      snapshot.localVoice.muted = true;
+      act(() => useAppStore.getState().setSnapshot(snapshot));
+      fireEvent.click(screen.getByRole("button", { name: "查看 JSON" }));
+      const preview = JSON.parse((screen.getByRole("textbox", { name: "语音诊断 JSON" }) as HTMLTextAreaElement).value);
+      expect(preview.captureStatus).toBe("muted");
+      expect(preview.voiceProcessing).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "收起 JSON" }));
+      expect(screen.queryByRole("textbox", { name: "语音诊断 JSON" })).not.toBeInTheDocument();
+      writeText.mockRejectedValueOnce(new Error("unavailable"));
+      fireEvent.click(screen.getByRole("button", { name: "复制语音诊断 JSON" }));
+      const fallback = await screen.findByRole("textbox", { name: "语音诊断 JSON" }) as HTMLTextAreaElement;
+      expect(JSON.parse(fallback.value).captureStatus).toBe("muted");
+      expect(fallback).toHaveAttribute("readonly");
+      // Late results from a closed/reopened modal must not show an old snapshot.
+      fireEvent.click(screen.getByRole("button", { name: "收起 JSON" }));
+      let rejectClipboard!: (reason: Error) => void;
+      writeText.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectClipboard = reject; }));
+      fireEvent.click(screen.getByRole("button", { name: "复制语音诊断 JSON" }));
+      fireEvent.click(screen.getByRole("button", { name: "关闭弹窗" }));
+      act(() => useAppStore.getState().openModal("audio"));
+      await act(async () => rejectClipboard(new Error("late clipboard rejection")));
+      expect(screen.queryByRole("textbox", { name: "语音诊断 JSON" })).not.toBeInTheDocument();
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 
   it("expires microphone processing telemetry when the capture path stops emitting", async () => {
@@ -158,7 +227,7 @@ describe("voice preferences and local microphone test", () => {
     expect(speaker).toHaveBeenCalledTimes(1);
   });
 
-  it("displays separate voice RTP statistics and treats unavailable values as unknown", () => {
+  it("displays and exports separate voice RTP statistics without private identifiers", async () => {
     const snapshot = structuredClone(INITIAL_UI_SNAPSHOT);
     snapshot.phase = "active";
     snapshot.imgBaseUrl = "test-room-a";
@@ -169,9 +238,10 @@ describe("voice preferences and local microphone test", () => {
       control: { status: "none", controlEpoch: 0, hostPeerId: null, controllerPeerId: null, grantedScope: 0, gamepadSlots: [], pendingRequest: null },
     };
     useAppStore.getState().setSnapshot(snapshot);
-    useAppStore.getState().setMediaStats({ roomSessionId: "test-room-a", connectionType: "direct", rttMs: 30, lossPct: 0, width: 0, height: 0, fps: 0, bitrateKbps: 0, qualityState: "stable", voiceTransport: { txKbps: 47, txRttMs: 47.333, rxJitterMs: 0, rxJitterBufferMs: 135.3488372093, txLossPct: 1.5, rxLossPct: 0, rxConcealedSamples: 6601, txCodec: "opus", txOpusFecSignaled: true, rxOpusFecSignaled: false, txOpusDtxSignaled: false, rxOpusDtxSignaled: null } });
+    const voiceTransport = { txKbps: 47, txRttMs: 47.333, rxJitterMs: 0, rxJitterBufferMs: 135.3488372093, txLossPct: 1.5, rxLossPct: 0, rxConcealedSamples: 6601, txCodec: "opus" as const, txOpusFecSignaled: true, rxOpusFecSignaled: false, txOpusDtxSignaled: false, rxOpusDtxSignaled: null, privateTransportId: "do-not-export-this-id" };
+    useAppStore.getState().setMediaStats({ roomSessionId: "test-room-a", connectionType: "direct", rttMs: 30, lossPct: 0, width: 0, height: 0, fps: 0, bitrateKbps: 0, qualityState: "stable", voiceTransport });
     useAppStore.getState().openModal("details");
-    render(<ShareDetailsModal />);
+    render(<><ShareDetailsModal /><AudioDeviceModal /></>);
     const voice = within(screen.getByRole("region", { name: "实时语音传输指标" }));
     expect(voice.getByText("47 kbps")).toBeInTheDocument();
     expect(voice.getByText("0 ms")).toBeInTheDocument();
@@ -186,5 +256,13 @@ describe("voice preferences and local microphone test", () => {
     expect(voice.getByText("Opus DTX（发送 / 接收协商）").parentElement).toHaveTextContent("关 / --");
     expect(voice.getByText(/时间窗口可能不同/)).toBeInTheDocument();
     expect(voice.getAllByText("--").length).toBeGreaterThan(0);
+    act(() => useAppStore.getState().openModal("audio"));
+    fireEvent.click(await screen.findByRole("button", { name: "查看 JSON" }));
+    const exported = (screen.getByRole("textbox", { name: "语音诊断 JSON" }) as HTMLTextAreaElement).value;
+    const diagnostics = JSON.parse(exported);
+    expect(diagnostics.lastSampledVoiceTransport).toMatchObject({ txKbps: 47, txCodec: "opus", rxLossPct: 0, rxOpusDtxSignaled: null });
+    expect(exported).not.toContain("do-not-export-this-id");
+    expect(exported).not.toContain("test-room-a");
+    expect(diagnostics.voiceProcessing).toBeNull();
   });
 });
