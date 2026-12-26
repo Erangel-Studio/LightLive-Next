@@ -76,8 +76,13 @@ jobs:
       - name: Clippy workspace (zero warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Isolate native Annex-B fixture for this CI attempt
+        shell: bash
+        run: |
+          node -e 'const fs=require("node:fs"),path=require("node:path"); const dir=fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"ll-rtc-probe-")); fs.appendFileSync(process.env.GITHUB_ENV,"LL_WEBRTC_PROBE_DIR="+dir+"\n")'
+
       - name: Test workspace (including fresh native W0-1 Annex-B probe)
-        run: cargo test --workspace -- --nocapture
+        run: cargo test --locked --workspace -- --nocapture
 
       - name: Install Chrome for browser decode gate
         run: pnpm --filter desktop exec playwright install chrome
@@ -88,6 +93,13 @@ jobs:
       - name: Build frontend before desktop shell check
         run: pnpm --filter desktop build
 
+      # The Tauri shell is an independent workspace; the root cargo test does
+      # not exercise its native permission, remote guard, AEC or video IPC code.
+      - name: Clippy desktop shell (zero warnings)
+        run: cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test desktop shell and native control lifecycle
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
 
   frontend-worker:
     name: Frontend and Worker (browser interaction + JS)

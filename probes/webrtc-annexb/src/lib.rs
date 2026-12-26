@@ -273,7 +273,9 @@ mod tests {
         );
 
         // Persist captured keyframe for WebCodecs VideoDecoder headless verification
-        let tmp_dir = std::env::temp_dir();
+        let tmp_dir = std::env::var_os("LL_WEBRTC_PROBE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
         std::fs::write(tmp_dir.join("ll_w0_1_h264_keyframe.bin"), &kf.payload)
             .expect("write keyframe bin");
         std::fs::write(tmp_dir.join("ll_w0_1_codec.txt"), &codec_str).expect("write codec txt");

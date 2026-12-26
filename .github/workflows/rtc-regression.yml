@@ -1,0 +1,71 @@
+name: RTC Regression (on demand)
+
+# Keep the more expensive two-OS suite on demand. The normal push CI already
+# runs the Windows workspace, desktop shell, and browser/native decode gates.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rtc-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rtc-regression:
+    name: Isolated RTC regression (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Use short shared Cargo target (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '[System.IO.File]::AppendAllText($env:GITHUB_ENV, "CARGO_TARGET_DIR=D:\\t`n")'
+      - name: Use shared Cargo target (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
+      - name: Cache Cargo (Windows)
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wave0-cargo-windows
+          key: stable-v1
+          workspaces: '. -> D:\\t'
+      - name: Cache Cargo (macOS)
+        if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wave0-cargo-macos
+          key: stable-v1
+          workspaces: '. -> target'
+      - name: Setup cached official libwebrtc
+        uses: ./.github/actions/webrtc-cache
+      - name: Install Chrome
+        run: pnpm --filter desktop exec playwright install chrome
+      - name: Run isolated real-wire and browser regression
+        run: pnpm test:rtc
+      - name: Upload stage results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtc-regression-${{ matrix.os }}
+          path: |
+            target/rtc-regression/report.json
+            apps/desktop/test-results
+          if-no-files-found: ignore

@@ -48,8 +48,21 @@ pnpm install --frozen-lockfile
 | 测试 | `pnpm test:release` | 运行版本升级与发布校验脚本测试 |
 | 测试 | `pnpm test:rust` | 运行根 Rust workspace 测试 |
 | 测试 | `pnpm test:tauri` | 运行 Tauri 桌面壳 Rust 测试 |
+| 测试 | `pnpm test:rtc` | 一键隔离 RTC 回归（双端真实协议、合成媒体、桌面指令和浏览器解码） |
 | 版本 | `pnpm version:check` | 校验受跟踪版本清单与可选 tag 是否一致 |
 | 版本 | `pnpm version:bump <spec>` | 升级版本并同步两份 `Cargo.lock`（支持 `--dry-run`、`--no-lock`） |
+
+## 自动 RTC 回归
+
+在 macOS 或 Windows 安装项目依赖及 Chrome（`pnpm --filter desktop exec playwright install chrome`）后，运行：
+
+```bash
+pnpm test:rtc
+```
+
+脚本串行运行原生媒体/采集/音频/输入测试、真实本地 Wrangler + WebRTC 双端冒烟（共享交接、远控授权/撤销、多观看者隔离、聊天和文件）、新鲜原生 H.264 帧解码、Tauri 原生壳、前端及浏览器交互检查。不加入生产房间，不模拟系统级按键注入，不打开物理麦克风或屏幕共享；合成媒体及 mock 输入不代表两台实体电脑上的性能。失败立即返回非零，报告在 `target/rtc-regression/report.json`，其中包含真实授权路径的 16 次本机 SCTP Ping/Pong 往返采样（P50/P95/P99 与丢包率），不是实体远控点击到屏幕回显延迟。每次原生 H.264 测试使用独立临时目录，防止上一次的帧被误当作本次通过证据。
+
+每次推 main，现有 Windows CI 自动覆盖原生 workspace、Tauri 桌面壳与真实本地 RTC 冒烟；在 GitHub Actions 的 **RTC Regression (on demand)** 选择 Run workflow，可在 macOS ARM64 与 Windows 同时回归，不需朋友操作。按需触发避免每次小改动重复耗用 Mac runner 分钟数。实际 GPU 硬编码、OS 权限面板、扬声器回声与真实跨设备输入到回显延迟仍需物理设备验收。
 
 ## 版本升级与发布
 

@@ -953,6 +953,7 @@ mod tests {
         let mut out_a = engine_a.take_outbound_signals().unwrap();
         let mut out_b = engine_b.take_outbound_signals().unwrap();
         let mut in_a = engine_a.take_inbound_events().unwrap();
+        let mut in_b = engine_b.take_inbound_events().unwrap();
 
         engine_a
             .connect_peer(&peer_b, is_polite_peer(&peer_a, &peer_b))
@@ -1166,6 +1167,99 @@ mod tests {
         // Pill click must have been 100% blocked (0 mouse buttons held!)
         assert_eq!(injector.held_button_count(), 0);
         assert!(injector.held_keys().iter().any(|k| k == "KeyW"));
+
+        // Measure the exact native control channel, not ICE candidate RTT and
+        // not a fabricated pixel-feedback metric. The host guard must actually
+        // authorize and echo each ping, and the controller must receive that
+        // exact epoch/sequence/timestamp over SCTP. No OS input is injected.
+        const RTT_ATTEMPTS: u32 = 16;
+        let probe_started = std::time::Instant::now();
+        let mut rtt_ms = Vec::new();
+        for seq in 2..2 + RTT_ATTEMPTS {
+            let started = std::time::Instant::now();
+            let sent_ts_ms = 10_200u32.saturating_add(seq);
+            let ping = CtrlRealtimePacket {
+                flags: 0,
+                control_epoch: ep,
+                seq,
+                payload: CtrlRealtimePayload::Ping { sent_ts_ms },
+            };
+            let result = tokio::time::timeout(Duration::from_millis(500), async {
+                engine_b.send_ctrl_realtime(&peer_a, &ping).await.unwrap();
+                loop {
+                    let event = in_a.recv().await.expect("host control lane closed");
+                    if let InboundMediaEvent::CtrlRealtime { peer_id, packet } = event {
+                        if peer_id != peer_b || packet != ping {
+                            continue;
+                        }
+                        let now = 10_200 + probe_started.elapsed().as_millis() as u64;
+                        match sess_a.guard.handle_realtime(&peer_id, &packet, now) {
+                            Some(ll_room::GuardAction::Pong {
+                                control_epoch,
+                                seq,
+                                sent_ts_ms,
+                            }) => {
+                                engine_a
+                                    .send_ctrl_realtime(
+                                        &peer_b,
+                                        &CtrlRealtimePacket {
+                                            flags: 0,
+                                            control_epoch,
+                                            seq,
+                                            payload: CtrlRealtimePayload::Pong { sent_ts_ms },
+                                        },
+                                    )
+                                    .await
+                                    .unwrap();
+                                break;
+                            }
+                            _ => panic!("current authorized control ping was not acknowledged"),
+                        }
+                    }
+                }
+                loop {
+                    let event = in_b.recv().await.expect("controller lane closed");
+                    if let InboundMediaEvent::CtrlRealtime { peer_id, packet } = event {
+                        if peer_id == peer_a
+                            && packet.control_epoch == ep
+                            && packet.seq == seq
+                            && packet.payload == (CtrlRealtimePayload::Pong { sent_ts_ms })
+                        {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
+            if result.is_ok() {
+                rtt_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+            }
+        }
+        // Unreliable SCTP may drop an individual ping, even on a runner. Fail
+        // for loss of useful control connectivity, not an arbitrary time target.
+        assert!(
+            rtt_ms.len() >= 12,
+            "control loopback replies: {}/{}",
+            rtt_ms.len(),
+            RTT_ATTEMPTS
+        );
+        rtt_ms.sort_by(f64::total_cmp);
+        let percentile =
+            |p: f64| rtt_ms[((rtt_ms.len() as f64 * p).ceil() as usize).saturating_sub(1)];
+        let rtt_report = json!({
+            "scope": "same-machine native SCTP + RemoteGuard roundtrip; no physical input or video feedback",
+            "attempted": RTT_ATTEMPTS, "received": rtt_ms.len(),
+            "lossPct": (1.0 - rtt_ms.len() as f64 / f64::from(RTT_ATTEMPTS)) * 100.0,
+            "p50Ms": percentile(0.5), "p95Ms": percentile(0.95), "p99Ms": percentile(0.99),
+        });
+        eprintln!("RTC_CONTROL_LOOPBACK: {rtt_report}");
+        if let Some(dir) = std::env::var_os("LL_WEBRTC_PROBE_DIR") {
+            std::fs::write(
+                PathBuf::from(dir).join("ll_control_loopback_rtt.json"),
+                serde_json::to_string_pretty(&rtt_report).unwrap(),
+            )
+            .expect("write control RTT diagnostics");
+        }
 
         // Global emergency hotkey releases KeyW (0 stuck keys) & raises persistent red banner!
         let releases = sess_a.on_emergency_hotkey();
