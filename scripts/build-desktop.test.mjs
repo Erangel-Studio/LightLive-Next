@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { macSigningEnvironment } from './build-desktop.mjs';
+import { macSigningEnvironment, macBuildOptions } from './build-desktop.mjs';
 
 test('local macOS build defaults to explicit ad-hoc signing', () => {
   const input = { PATH: '/bin', APPLE_SIGNING_IDENTITY: '', APPLE_CERTIFICATE: '', APPLE_CERTIFICATE_PASSWORD: '' };
@@ -20,4 +20,15 @@ test('configured certificate or identity is never replaced by ad-hoc', () => {
   const configured = macSigningEnvironment({ APPLE_SIGNING_IDENTITY: 'Developer ID Application: Fixture' });
   assert.equal(configured.signatureKind, 'certificate');
   assert.equal(configured.env.APPLE_SIGNING_IDENTITY, 'Developer ID Application: Fixture');
+});
+
+test('verified build selects a complete app and resolves explicit target and profile', () => {
+  assert.deepEqual(macBuildOptions([]).args, ['--bundles', 'app']);
+  const targeted = macBuildOptions(['--target', 'aarch64-apple-darwin', '--debug']);
+  assert.equal(targeted.target, 'aarch64-apple-darwin');
+  assert.equal(targeted.profile, 'debug');
+  assert.deepEqual(targeted.args, ['--bundles', 'app', '--target', 'aarch64-apple-darwin', '--debug']);
+  assert.throws(() => macBuildOptions(['--no-bundle']), /Unsupported/);
+  assert.throws(() => macBuildOptions(['--bundles', 'dmg']), /complete app/);
+  assert.throws(() => macBuildOptions(['--target', '../bad']), /Invalid/);
 });
