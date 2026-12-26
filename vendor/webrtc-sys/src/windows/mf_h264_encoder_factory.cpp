@@ -233,6 +233,7 @@ class MediaFoundationH264VideoEncoder final : public VideoEncoder {
     }
     pending_.clear();
     sequence_header_.clear();
+    encoded_buffer_.clear();
     need_input_ = 0;
     no_input_ticks_ = 0;
     input_id_ = output_id_ = 0;
@@ -492,7 +493,11 @@ class MediaFoundationH264VideoEncoder final : public VideoEncoder {
     DWORD current_length = 0;
     hr = out_buffer->Lock(&bytes, nullptr, &current_length);
     if (FAILED(hr)) return hr;
-    std::vector<uint8_t> encoded(bytes, bytes + current_length);
+    // EncodedImageBuffer::Create copies the payload before callback returns,
+    // so this storage is safe to reuse on the next output. Avoid a fresh heap
+    // allocation for every 4K frame while retaining MFT sample ownership.
+    encoded_buffer_.assign(bytes, bytes + current_length);
+    auto& encoded = encoded_buffer_;
     out_buffer->Unlock();
     if (encoded.empty()) return S_OK;
 
@@ -602,6 +607,7 @@ class MediaFoundationH264VideoEncoder final : public VideoEncoder {
   LONGLONG last_sample_time_ = -1;
   std::map<LONGLONG, FrameIdentity> pending_;
   std::vector<uint8_t> sequence_header_;
+  std::vector<uint8_t> encoded_buffer_;
   bool force_keyframe_ = false;
   const Environment& env_;
   const SdpVideoFormat format_;
