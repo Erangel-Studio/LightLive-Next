@@ -64,6 +64,21 @@ const CTRL_RELIABLE_MAX_BUFFER_BYTES: u64 = 32 * 1024;
 const CTRL_MOTION_MAX_BUFFER_BYTES: u64 = 512;
 const CTRL_REALTIME_MAX_BUFFER_BYTES: u64 = 4096;
 
+#[cfg(target_os = "windows")]
+fn configure_windows_hardware_encoder(factory: &PeerConnectionFactory, sender: &RtpSender) {
+    // The selector must be installed before SetTrack so replacement tracks do
+    // not keep the previous OpenH264 encoder. An unavailable MFT is handled by
+    // the native encoder factory's explicit fallback and reported by RTP stats.
+    let codecs = factory.video_encoder_codecs(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware);
+    if !codecs.contains(&libwebrtc::video_codec::VideoCodec::H264) {
+        warn!("Windows Media Foundation H.264 encoder is unavailable; using software fallback");
+    }
+    // Always install the preference, even when capability discovery is empty.
+    // The native factory attempts the MFT and performs its explicit software
+    // fallback, while RTP stats remain the source of truth for what actually ran.
+    sender.set_video_encoder_backend(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware);
+}
+
 fn control_buffer_has_capacity(buffered: u64, message_len: usize, limit: u64) -> bool {
     buffered.saturating_add(message_len as u64) <= limit
 }
@@ -996,6 +1011,8 @@ impl PeerSession {
                 .lock()
                 .map_err(|_| LlError::new(ErrorCode::Internal))?;
             if let Some(sender) = guard.as_ref() {
+                #[cfg(target_os = "windows")]
+                configure_windows_hardware_encoder(factory, sender);
                 sender
                     .set_track(Some(MediaStreamTrack::Video(track)))
                     .map_err(|e| {
@@ -1018,6 +1035,8 @@ impl PeerSession {
                 LlError::with_detail(ErrorCode::Internal, format!("add video track: {e}"))
             })?;
 
+        #[cfg(target_os = "windows")]
+        configure_windows_hardware_encoder(factory, &sender);
         self.prefer_h264_on_video_transceivers(factory);
         if let Ok(mut guard) = self.video_sender.lock() {
             *guard = Some(sender);

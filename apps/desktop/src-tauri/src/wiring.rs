@@ -31,7 +31,7 @@ fn poll_native_once<F: Future>(future: F) -> Option<F::Output> {
 }
 
 use async_trait::async_trait;
-use ll_audio::{AudioFrame10ms, AudioPipeline, ChannelLayout};
+use ll_audio::AudioPipeline;
 use ll_capture::{CaptureManager, NativeCaptureBackend, RawFrameFormat};
 use ll_input::{create_native_injector, GamepadSlotManager, GamepadWatchdog, MockInputInjector};
 use ll_media::{
@@ -2536,18 +2536,6 @@ impl AppRuntime {
                             .unwrap_or_default(),
                     );
                     let result = worker.process(&rt.voice_runtime, &mut frame, config);
-                    // Preserve the local native render-reference echo gate on
-                    // top of the remote voice runtime's AEC/NS/AGC processing.
-                    if let Some(pipeline) = rt.native_audio.as_ref() {
-                        if let Some(input) =
-                            AudioFrame10ms::from_i16_pcm(ChannelLayout::Mono, &frame.pcm)
-                        {
-                            let processed = pipeline.process_capture_mic(&input).to_i16_pcm();
-                            if processed.len() == frame.pcm.len() {
-                                frame.pcm.copy_from_slice(&processed);
-                            }
-                        }
-                    }
                     let telemetry = match rt.with_current_pcm_gate(
                         generation,
                         mic_generation,
