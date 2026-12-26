@@ -280,7 +280,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
     }
     const phaseChanged = prev.snapshot.phase !== next.phase;
-    const shareChanged = prev.snapshot.coord?.share.shareEpoch !== next.coord?.share.shareEpoch;
+    const previousShare = prev.snapshot.coord?.share;
+    const nextShare = next.coord?.share;
+    const shareChanged = previousShare?.shareEpoch !== nextShare?.shareEpoch;
+    // Expanding the mirror guard is consent for exactly this local source.
+    // In particular, switching from a window to a display must not carry it over.
+    const resetLocalPreview = shareEnded || roomChanged || phaseChanged || shareChanged
+      || next.phase !== "active"
+      || previousShare?.sharerPeerId !== nextShare?.sharerPeerId
+      || previousShare?.sourceKind !== nextShare?.sourceKind
+      || previousShare?.sourceDisplayId !== nextShare?.sourceDisplayId
+      || (!prev.snapshot.localShare.hideLocalMirror && next.localShare.hideLocalMirror);
     const clearStats = roomChanged || phaseChanged || shareChanged || next.phase !== "active";
     const controlEnded =
       next.coord?.control.status !== "active" && next.coord?.control.status !== "paused";
@@ -309,7 +319,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       isFullscreen: nextFullscreen,
       fullscreenChatOpen: nextFullscreenChat,
       fullscreenStatsOpen: nextFullscreenStats,
-      localPreviewExpanded: shareEnded ? false : prev.localPreviewExpanded,
+      localPreviewExpanded: resetLocalPreview ? false : prev.localPreviewExpanded,
       decoderStallNotice:
         controlEnded || enteredFocus || next.phase === "lobby"
           ? false

@@ -199,6 +199,11 @@ export function FullscreenStage() {
           <button type="button" className="ll-btn sm" onClick={() => setLocalPreviewExpanded(true)}>展开本机预览</button>
         </div>
       ) : <ControllerFocusOverlay shareEpoch={share?.shareEpoch ?? 0} inFullscreen />}
+      {isSharer && snapshot.localShare.hideLocalMirror && localPreviewExpanded && (
+        <button type="button" className="ll-btn sm"
+          style={{ position: "absolute", top: "12px", left: "12px", zIndex: "var(--ll-z-hud)" }}
+          onClick={() => setLocalPreviewExpanded(false)}>收起本机预览</button>
+      )}
 
       {/* Pointer-events-none active speaker pill */}
       {activeSpeakers.length > 0 && (

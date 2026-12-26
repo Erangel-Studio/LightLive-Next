@@ -268,6 +268,24 @@ describe("V1 Views smoke tests", () => {
     expect(screen.getByRole("button", { name: "共享期间已隐藏房间密钥" })).toBeDisabled();
   });
 
+  it("fullscreen mirror guard can be deliberately expanded and collapsed, and re-hides on source change", () => {
+    const snap = buildRoomSnapshot({ sharing: true, sharerIsSelf: true, hideLocalMirror: true });
+    useAppStore.getState().setSnapshot(snap);
+    render(<FullscreenStage />);
+    expect(screen.queryByTestId("local-preview")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "展开本机预览" }));
+    expect(screen.getByTestId("local-preview")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "收起本机预览" }));
+    expect(screen.queryByTestId("local-preview")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "展开本机预览" }));
+    const changed = structuredClone(snap);
+    changed.coord!.share.shareEpoch += 1;
+    changed.coord!.share.sourceDisplayId = "display-another";
+    act(() => useAppStore.getState().setSnapshot(changed));
+    expect(screen.queryByTestId("local-preview")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "展开本机预览" })).toBeInTheDocument();
+  });
+
   it("renders FullscreenStage with mandatory data-theme='dark', HUD, speaker pill, and dark chat drawer", () => {
     useAppStore.getState().setSnapshot(
       buildRoomSnapshot({

@@ -85,6 +85,44 @@ describe("useAppStore invariants", () => {
     expect(useAppStore.getState().audioLevels.selfSpeaking).toBe(false);
   });
 
+  it("resets mirror expansion exactly at source, owner, room, epoch and guard transitions", () => {
+    const store = useAppStore.getState();
+    const base = makeActiveSnapshot({ imgBaseUrl: "session-a" });
+    base.coord!.share.sharerPeerId = "peer-1";
+    base.localShare.hideLocalMirror = true;
+
+    const cases: Array<(snap: AppUiSnapshot) => void> = [
+      (s) => { s.coord!.share.shareEpoch += 1; },
+      (s) => { s.coord!.share.sharerPeerId = "peer-2"; },
+      (s) => { s.coord!.share.sourceDisplayId = "disp-2"; },
+      (s) => { s.coord!.share.sourceKind = "window"; },
+      (s) => { s.imgBaseUrl = "session-b"; },
+      (s) => { s.selfPeerId = "new-peer"; },
+      (s) => { s.phase = "reconnecting"; },
+      (s) => { s.coord!.share.status = "idle"; },
+    ];
+    for (const change of cases) {
+      store.setSnapshot(structuredClone(base));
+      store.setLocalPreviewExpanded(true);
+      const next = structuredClone(base);
+      change(next);
+      store.setSnapshot(next);
+      expect(useAppStore.getState().localPreviewExpanded).toBe(false);
+    }
+    const unguarded = structuredClone(base);
+    unguarded.localShare.hideLocalMirror = false;
+    store.setSnapshot(unguarded);
+    store.setLocalPreviewExpanded(true);
+    store.setSnapshot(base);
+    expect(useAppStore.getState().localPreviewExpanded).toBe(false);
+
+    store.setLocalPreviewExpanded(true);
+    const sameSource = structuredClone(base);
+    sameSource.coord!.stateEpoch += 1; // unrelated coordinator update
+    store.setSnapshot(sameSource);
+    expect(useAppStore.getState().localPreviewExpanded).toBe(true);
+  });
+
   it("does not enter native fullscreen if IPC rejects and reflects actual OS state", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
     const setFullscreen = vi.spyOn(ipcClient, "windowSetFullscreen").mockRejectedValueOnce(new Error("not permitted")).mockResolvedValueOnce(true);
