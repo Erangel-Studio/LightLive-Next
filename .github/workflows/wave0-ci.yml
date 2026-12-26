@@ -59,7 +59,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: wave0-cargo-windows
-          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          key: stable-v1
           workspaces: '. -> D:\t'
 
       - name: Cache Cargo registry & shared target (macOS)
@@ -67,7 +67,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: wave0-cargo-macos
-          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          key: stable-v1
           workspaces: ". -> target"
 
       - name: Setup cached official libwebrtc

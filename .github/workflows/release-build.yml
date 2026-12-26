@@ -67,6 +67,8 @@ jobs:
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     env:
+      CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
+      CARGO_BUILD_JOBS: "4"
       # The Intel macOS runner cross-builds the shipped arm64 artifact.
       # Keep libwebrtc aligned with the Cargo target, not the host CPU.
       LK_WEBRTC_CPU_TAG: ${{ matrix.platform_key == 'macos-aarch64' && 'arm64' || '' }}
@@ -100,7 +102,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-build-cargo-windows
-          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          key: stable-v1
           workspaces: '. -> D:\t'
 
       - name: Cache Cargo registry & shared target (macOS)
@@ -108,16 +110,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-build-cargo-macos
-          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          key: stable-v1
           workspaces: ". -> target"
 
       - name: Setup cached official libwebrtc
         uses: ./.github/actions/webrtc-cache
 
-      - name: Install JS dependencies & build frontend
-        run: |
-          pnpm install --frozen-lockfile --prefer-offline
-          pnpm --filter desktop build
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
 
       - name: Build Tauri bundle (Windows x64 NSIS)
         if: matrix.platform_key == 'windows-x64'
