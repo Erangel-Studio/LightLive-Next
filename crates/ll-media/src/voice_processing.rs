@@ -168,6 +168,19 @@ impl VoiceProcessor {
         success
     }
 
+    /// Fill a *known missing* reverse-stream slot with a DSP bookkeeping
+    /// quantum. It is not a recorded render frame, and may not advance
+    /// real-reference freshness or non-silent render statistics.
+    pub fn process_missing_render_quantum(&mut self) -> bool {
+        if !self.config.echo_cancellation {
+            return false;
+        }
+        let mut unknown = [0; VOICE_FRAME_SAMPLES];
+        self.apm
+            .as_mut()
+            .is_some_and(|apm| apm.process_render(&mut unknown))
+    }
+
     /// Applies user gain and the configured DSP. A malformed frame is not
     /// submitted to the underlying (length-asserting) API. On a DSP error the
     /// caller's original PCM is preserved, unless the user has set gain to 0,

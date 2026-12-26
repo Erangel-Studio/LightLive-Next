@@ -14,13 +14,24 @@ const MAX_REFERENCE_FRAMES: usize = 20;
 const MAX_REFERENCE_AGE: Duration = Duration::from_millis(200);
 // An isolated 10ms gap is not a reason to relearn the acoustic path. Only
 // rebuild on a substantial observed break in render continuity.
-const RESET_REFERENCE_GAP: Duration = Duration::from_millis(100);
+const RESET_REFERENCE_GAP: Duration = Duration::from_millis(38);
 const RESET_CAPTURE_GAP: Duration = Duration::from_millis(100);
 const RESET_REFERENCE_DROPS: u64 = 10;
 const MAX_MIC_QUEUE_AGE: Duration = Duration::from_millis(80);
 const MAX_STATUS_AGE: Duration = Duration::from_millis(500);
 
 type Frame = [i16; SAMPLES];
+
+/// A render quantum contains exactly 10ms of samples. Accept only the
+/// narrow 20/30ms windows as clear evidence of one/two missing quanta. Normal
+/// clock jitter and genuinely ambiguous timing are never filled by guessing.
+fn missing_short_render_quanta(gap: Duration) -> u64 {
+    match gap.as_micros() {
+        18_000..=22_000 => 1,
+        28_000..=32_000 => 2,
+        _ => 0,
+    }
+}
 
 struct RenderFrame {
     pcm: Frame,
@@ -347,18 +358,30 @@ impl VoiceWorker {
                 self.drops_since_render = self.drops_since_render.saturating_add(1);
                 continue;
             }
-            // Reset once on recovery, not every capture frame during a gap.
-            // A missing frame is never replaced with invented render audio.
-            let prolonged_gap = self
+            // Reset on a substantial observed break, but preserve sample
+            // alignment across a clear one/two-quantum gap. Calling capture
+            // while silently omitting reverse calls shifts AEC3's render
+            // timeline and can destroy ERLE even while AEC reports active.
+            let gap = self
                 .last_render
-                .is_some_and(|at| render.at.saturating_duration_since(at) >= RESET_REFERENCE_GAP);
-            if config.echo_cancellation
-                && (prolonged_gap || self.drops_since_render >= RESET_REFERENCE_DROPS)
-            {
-                self.processor = VoiceProcessor::new(config);
-                self.processor_resets = self.processor_resets.saturating_add(1);
-                self.last_render = None;
-                self.drops_since_render = 0;
+                .map(|at| render.at.saturating_duration_since(at));
+            let prolonged_gap = gap.is_some_and(|gap| gap >= RESET_REFERENCE_GAP);
+            let missing = gap.map_or(0, missing_short_render_quanta);
+            if config.echo_cancellation {
+                // Inferred native ring losses may not have reached the Rust
+                // queue's discontinuity counter; account only the new losses.
+                self.reference_dropped = self
+                    .reference_dropped
+                    .saturating_add(missing.saturating_sub(self.drops_since_render));
+                let reset = prolonged_gap || self.drops_since_render >= RESET_REFERENCE_DROPS;
+                let placeholder_failed = !reset
+                    && (0..missing).any(|_| !self.processor.process_missing_render_quantum());
+                if reset || placeholder_failed {
+                    self.processor = VoiceProcessor::new(config);
+                    self.processor_resets = self.processor_resets.saturating_add(1);
+                    self.last_render = None;
+                    self.drops_since_render = 0;
+                }
             }
             if self.processor.process_render_at(&render.pcm, render.at) {
                 self.last_render = Some(render.at);
@@ -476,6 +499,10 @@ mod tests {
         let recovered = capture(&mut worker, 20);
         assert!(recovered.aec_active);
         assert_eq!(recovered.processor_resets, initial_resets);
+        assert_eq!(
+            recovered.reference_dropped, 1,
+            "do not double count a known queue drop"
+        );
         // Long absence is marked stale; don't repeatedly reset on capture.
         for ms in (30..=180).step_by(10) {
             let stale = capture(&mut worker, ms);
@@ -494,6 +521,177 @@ mod tests {
             capture(&mut worker, 200).processor_resets,
             resumed.processor_resets
         );
+    }
+
+    #[test]
+    fn short_native_reference_gaps_preserve_aec_alignment_and_double_talk() {
+        // The native speaker-ring drop is not visible to RenderReference::push.
+        // Infer only an unequivocal 20/30ms timestamp gap. No fake playback
+        // signal is exposed to metrics; the zero quantum is DSP-only.
+        assert_eq!(missing_short_render_quanta(Duration::from_millis(13)), 0);
+        assert_eq!(missing_short_render_quanta(Duration::from_millis(20)), 1);
+        assert_eq!(missing_short_render_quanta(Duration::from_millis(25)), 0);
+        assert_eq!(missing_short_render_quanta(Duration::from_millis(30)), 2);
+        assert_eq!(missing_short_render_quanta(Duration::from_millis(40)), 0);
+
+        fn energy(frame: &[i16]) -> f64 {
+            frame.iter().map(|&s| f64::from(s).powi(2)).sum()
+        }
+        for strength in [0.18_f32, 0.65] {
+            let runtime = VoiceRuntime::default();
+            let reference = Arc::new(RenderReference::default());
+            runtime.replace_reference(Some(reference.clone()));
+            let config = VoiceProcessingConfig::default();
+            let mut worker = VoiceWorker::new(config);
+            let mut without_alignment = VoiceProcessor::new(config);
+            let mut intact = VoiceProcessor::new(config);
+            let mut near_only = VoiceProcessor::new(config);
+            let start = Instant::now();
+            let mut seed = 0x1234_abcd_u32;
+            let mut previous = 0.0_f32;
+            let mut near_phase = 0.0_f32;
+            let mut history = [[0_i16; SAMPLES]; 4];
+            let mut previous_echo = [0_i16; SAMPLES];
+            let mut raw = 0.0;
+            let mut aligned = 0.0;
+            let mut missing = 0.0;
+            let mut complete = 0.0;
+            let mut near_signal = Vec::new();
+            let mut aligned_signal = Vec::new();
+            let mut intact_signal = Vec::new();
+            let mut dropped = 0;
+            let mut initial_resets = 0;
+            for step in 0..900 {
+                let at = start + Duration::from_millis(step as u64 * 10);
+                let mut render = [0_i16; SAMPLES];
+                for (i, sample) in render.iter_mut().enumerate() {
+                    let t = (step * SAMPLES + i) as f32 / 48000.0;
+                    let env = 0.35 + 0.65 * (t * 6.3).sin().powi(2);
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    previous = 0.65 * previous + 0.35 * (((seed >> 16) as f32 / 32768.0) - 1.0);
+                    *sample = (previous * 30_000.0 * env).round() as i16;
+                }
+                let echo = history[step % 4];
+                history[step % 4] = render;
+                let gap = step % 79 == 40;
+                if !gap {
+                    reference.push(&render, at);
+                    assert!(without_alignment.process_render_at(&render, at));
+                }
+                assert!(intact.process_render_at(&render, at));
+                assert!(near_only.process_render_at(&[0; SAMPLES], at));
+
+                let mut near = [0_i16; SAMPLES];
+                let mut mic = [0_i16; SAMPLES];
+                for i in 0..SAMPLES {
+                    if step >= 700 {
+                        let t = (step * SAMPLES + i) as f32 / 48000.0;
+                        near_phase +=
+                            std::f32::consts::TAU * (170.0 + 25.0 * (t * 7.1).sin()) / 48000.0;
+                        let env = 0.25 + 0.75 * (t * 5.3).sin().powi(2);
+                        near[i] = (env
+                            * (near_phase.sin() * 6000.0
+                                + (2.0 * near_phase).sin() * 3000.0
+                                + (4.0 * near_phase).sin() * 2300.0))
+                            as i16;
+                    }
+                    // The 1ms delayed reflection crosses 10ms frame
+                    // boundaries; truncating it artificially creates a
+                    // time-varying path which limits even intact AEC's ERLE.
+                    let tail = if i >= 48 {
+                        f32::from(echo[i - 48])
+                    } else {
+                        f32::from(previous_echo[SAMPLES + i - 48])
+                    };
+                    mic[i] =
+                        (f32::from(echo[i]) * strength + tail * strength * 0.23) as i16 + near[i];
+                }
+                previous_echo = echo;
+                let mut unaligned = mic;
+                let mut ideal = mic;
+                let mut frame = MicFrame {
+                    at,
+                    enqueued_at: at,
+                    pcm: mic,
+                };
+                let result = worker.process(&runtime, &mut frame, config);
+                if step == 0 {
+                    initial_resets = result.processor_resets;
+                }
+                assert_eq!(
+                    result.processor_resets, initial_resets,
+                    "no reset for isolated gaps"
+                );
+                if gap {
+                    dropped += 1;
+                    assert_eq!(
+                        result.reference_gap_ms,
+                        Some(10),
+                        "missing reference remains visible"
+                    );
+                } else {
+                    assert_eq!(result.reference_dropped, dropped);
+                }
+                assert!(result.processed && result.aec_active);
+                assert!(
+                    without_alignment
+                        .process_capture_at(&mut unaligned, None, at)
+                        .processed
+                );
+                assert!(intact.process_capture_at(&mut ideal, None, at).processed);
+                assert!(near_only.process_capture_at(&mut near, None, at).processed);
+
+                if (500..700).contains(&step) {
+                    raw += energy(&mic);
+                    aligned += energy(&frame.pcm);
+                    missing += energy(&unaligned);
+                    complete += energy(&ideal);
+                }
+                if step >= 750 {
+                    near_signal.extend_from_slice(&near);
+                    aligned_signal.extend_from_slice(&frame.pcm);
+                    intact_signal.extend_from_slice(&ideal);
+                }
+            }
+            fn corr(reference: &[i16], output: &[i16]) -> f64 {
+                (0..=SAMPLES)
+                    .map(|lag| {
+                        let (dot, a, b) = reference[..reference.len() - lag]
+                            .iter()
+                            .zip(&output[lag..])
+                            .step_by(8)
+                            .fold((0., 0., 0.), |(dot, a, b), (&x, &y)| {
+                                let (x, y) = (f64::from(x), f64::from(y));
+                                (dot + x * y, a + x * x, b + y * y)
+                            });
+                        dot / (a * b).sqrt().max(1.0)
+                    })
+                    .fold(0.0_f64, f64::max)
+            }
+            let erle = |out: f64| 10.0 * (raw / out.max(1.0)).log10();
+            let (new, old, full) = (erle(aligned), erle(missing), erle(complete));
+            let aligned_corr = corr(&near_signal, &aligned_signal);
+            let intact_corr = corr(&near_signal, &intact_signal);
+            eprintln!("short reference gaps: strength={strength} ERLE aligned={new:.2}dB unaligned={old:.2}dB intact={full:.2}dB near corr aligned={aligned_corr:.3} intact={intact_corr:.3}");
+            // ERLE window (500..700) is far-end-only; double-talk starts
+            // afterward. Require measurable damage from omitted reference,
+            // then recover at least 70% of that same fixture's lost dB
+            // while approaching its intact path. A fixed +10dB threshold
+            // is not meaningful when omitted references cost <10dB.
+            assert!(
+                full - old > 3.0,
+                "fixture must exhibit reference loss damage"
+            );
+            assert!(
+                new - old > 3.0 && new - old >= (full - old) * 0.7,
+                "alignment must recover most of the lost cancellation"
+            );
+            assert!(new > full - 5.0, "must approach the no-gap path");
+            assert!(
+                aligned_corr > intact_corr - 0.1 && aligned_corr > 0.7,
+                "double-talk near-end voice must not be silenced"
+            );
+        }
     }
 
     #[test]
