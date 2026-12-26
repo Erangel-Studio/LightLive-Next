@@ -50,128 +50,10 @@ jobs:
           node scripts/release-quality.mjs check
           node --test scripts/release-quality.test.mjs
 
-  test-rust:
-    needs: release-preflight
-    name: Rust Check & Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'pnpm'
-
-      - name: Install JS workspace deps (for wrangler E2E smoke)
-        run: pnpm install --frozen-lockfile --prefer-offline
-
-      - name: Worker WebSocket integration (Windows / Node 22)
-        if: matrix.os == 'windows-latest'
-        run: pnpm --filter signaling exec vitest run --configLoader runner
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      # Keep the root workspace and the Tauri shell on one target directory per
-      # job, with separate keys for debug test-rust and release build-desktop so
-      # concurrent jobs do not overwrite each other's cache.
-      - name: Use short shared Cargo target (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '[System.IO.File]::AppendAllText($env:GITHUB_ENV, "CARGO_TARGET_DIR=D:\t`n")'
-
-      - name: Use shared Cargo target (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
-
-      - name: Cache Cargo registry & shared target (Windows)
-        if: runner.os == 'Windows'
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-test-cargo-windows
-          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
-          workspaces: '. -> D:\t'
-
-      - name: Cache Cargo registry & shared target (macOS)
-        if: runner.os == 'macOS'
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-test-cargo-macos
-          key: ${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
-          workspaces: ". -> target"
-
-      - name: Setup cached official libwebrtc
-        uses: ./.github/actions/webrtc-cache
-
-      - name: Clippy & Test workspace crates
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace -- --nocapture
-
-      - name: Install Chrome and verify the actual native probe frame
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm --filter desktop exec playwright install chrome
-          pnpm --filter desktop test:decode
-          pnpm --filter desktop build
-
-      - name: Check & Test Tauri desktop shell
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --nocapture
-
-  test-js:
-    needs: release-preflight
-    name: Frontend & Worker Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'pnpm'
-
-      - name: Install workspace JS dependencies
-        run: pnpm install --frozen-lockfile --prefer-offline
-
-      - name: Run Worker signaling tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm --filter signaling typecheck
-          pnpm --filter signaling test
-
-      - name: Run Desktop frontend typecheck & tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm --filter desktop typecheck
-          pnpm --filter desktop test
-          pnpm --filter desktop build
-          pnpm --filter desktop exec playwright install chrome
-          pnpm --filter desktop test:e2e
-
   build-desktop:
     name: Build Desktop (${{ matrix.platform_key }})
-    # Packaging is independent of the test jobs. Run it concurrently and let
-    # sign-and-publish-r2 gate publication on all tests plus both artifacts.
+    # Packaging runs immediately on a tag. The tag is created only after the
+    # same main SHA has passed Wave 0 CI, so do not duplicate the full test matrix here.
     needs: release-preflight
     strategy:
       fail-fast: false
@@ -321,7 +203,7 @@ jobs:
 
   sign-and-publish-r2:
     name: Sign latest.json & Upload to R2
-    needs: [release-preflight, test-rust, test-js, build-desktop]
+    needs: [release-preflight, build-desktop]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_r2 == true
     runs-on: ubuntu-latest
     steps:
