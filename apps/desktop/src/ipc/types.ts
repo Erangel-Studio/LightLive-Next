@@ -313,6 +313,32 @@ export interface AudioLevelsPayload {
   peerSpeaking: Record<string, boolean>;
 }
 
+export interface MediaIceRouteDetails {
+  protocol: "udp" | "tcp" | "tls" | "unknown";
+  localCandidateType: "host" | "srflx" | "prflx" | "relay" | "unknown";
+  remoteCandidateType: "host" | "srflx" | "prflx" | "relay" | "unknown";
+  relayProtocol: "udp" | "tcp" | "tls" | "unknown";
+  txKbps?: number | null;
+  rxKbps?: number | null;
+  availableOutgoingKbps?: number | null;
+}
+
+export interface MediaEncoderDetails {
+  encoderImplementation?: "video_toolbox" | "open_h264" | "other" | "unknown";
+  powerEfficientEncoder?: boolean;
+  qualityLimitationReason: "none" | "cpu" | "bandwidth" | "other";
+  sourceWidth?: number | null;
+  sourceHeight?: number | null;
+  sourceFps?: number | null;
+  encodedFps?: number | null;
+  meanEncodeMs?: number | null;
+  senderTargetFps?: number | null;
+  senderAllocationKbps?: number | null;
+  encoderTargetKbps?: number | null;
+  senderScaleDown?: number | null;
+  fpsBelowTarget?: boolean;
+}
+
 export interface MediaStatsPayload {
   roomSessionId?: string | null;
   shareEpoch?: number;
@@ -324,6 +350,8 @@ export interface MediaStatsPayload {
   fps: number;
   bitrateKbps: number;
   qualityState: "stable" | "degraded" | "recovered";
+  iceRouteDetails?: MediaIceRouteDetails | null;
+  encoderDetails?: MediaEncoderDetails | null;
 }
 
 export type UpdateChannel = "stable" | "beta";

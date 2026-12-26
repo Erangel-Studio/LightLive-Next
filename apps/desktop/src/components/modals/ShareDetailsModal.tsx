@@ -3,11 +3,19 @@ import { Activity, Copy, Download, RefreshCw, X } from "lucide-react";
 import { ipcClient } from "../../ipc/client";
 import { extractErrorMessage } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
+import { encoderName, formatLoss, formatRate } from "../LiveMediaMetrics";
+
+function Metric({ label, value }: { label: string; value: string }) {
+  return <div className="ll-stat-box"><span className="ll-stat-label">{label}</span><span className="ll-stat-value tabular-nums mono">{value}</span></div>;
+}
+
+const optionalNumber = (value: number | null | undefined, unit: string) => value == null || !Number.isFinite(value) ? "--" : `${value} ${unit}`;
+
 
 export function ShareDetailsModal() {
   const open = useAppStore((s) => s.activeModal === "details");
   const closeModal = useAppStore((s) => s.closeModal);
-  const mediaStats = useAppStore((s) => s.mediaStats);
+  const sampledStats = useAppStore((s) => s.mediaStats);
   const videoFrameAvailable = useAppStore((s) => s.videoFrameAvailable);
   const isSharing = useAppStore((s) => s.snapshot.coord?.share.status === "active");
   const isReconnecting = useAppStore((s) => s.snapshot.phase === "reconnecting");
@@ -15,6 +23,11 @@ export function ShareDetailsModal() {
   const isSharer = useAppStore((s) => s.snapshot.coord?.share.sharerPeerId === s.snapshot.selfPeerId);
   const noViewers = useAppStore((s) => (s.snapshot.coord?.peers.length ?? 0) <= 1);
   const showToast = useAppStore((s) => s.showToast);
+  const mediaStats = isReconnecting || noViewers ? null : sampledStats;
+  const route = mediaStats?.iceRouteDetails;
+  const encoder = isSharing && isSharer ? mediaStats?.encoderDetails : null;
+  const encoderLimitation = encoder ? ({ none: "无报告限制", cpu: "CPU", bandwidth: "带宽", other: "其他" }[encoder.qualityLimitationReason]) : "--";
+
 
   const handleResetReconnect = async () => {
     try {
@@ -53,7 +66,7 @@ export function ShareDetailsModal() {
     isSharer && noViewers ? "本机共享中 · 暂无观众（无发送统计）" :
     !hasVideo ? (isSharer && permissions.screen !== "granted" ? "等待有效画面（请检查录屏权限）" : "等待有效画面或采集异常") :
     isSharer ? "发送中（未验证对端出画）" : mediaStats?.qualityState === "degraded"
-      ? "弱网降档"
+      ? "画质受限"
       : mediaStats?.qualityState === "recovered"
         ? "已恢复"
         : "流畅稳定";
@@ -63,7 +76,7 @@ export function ShareDetailsModal() {
       <Dialog.Portal>
         <Dialog.Overlay className="ll-modal-overlay" />
         <Dialog.Content
-          className="ll-modal-content"
+          className="ll-modal-content wide"
           onEscapeKeyDown={(e) => {
             e.preventDefault();
             useAppStore.getState().handleEscapeKey();
@@ -87,46 +100,47 @@ export function ShareDetailsModal() {
           </div>
 
           <div className="ll-modal-body">
-            <div className="ll-stats-grid">
-              <div className="ll-stat-box">
-                <span className="ll-stat-label">连接路径</span>
-                <span className="ll-stat-value">{connLabel}</span>
+            <section aria-label="实时网络指标">
+              <h3 className="ll-diagnostic-heading">网络 · 当前 ICE 连接</h3>
+              <div className="ll-stats-grid">
+                <Metric label="连接路径" value={connLabel} />
+                <Metric label="往返延迟 (RTT)" value={mediaStats && mediaStats.rttMs > 0 ? `${mediaStats.rttMs} ms` : "--"} />
+                <Metric label="视频丢包率" value={formatLoss(mediaStats)} />
+                <Metric label="实时上传 ↑" value={formatRate(route?.txKbps)} />
+                <Metric label="实时下载 ↓" value={formatRate(route?.rxKbps)} />
+                <Metric label="估计可用上行" value={formatRate(route?.availableOutgoingKbps)} />
+                <Metric label="传输协议" value={route?.protocol && route.protocol !== "unknown" ? route.protocol.toUpperCase() : "--"} />
+                <Metric label="本端 → 对端候选" value={route ? `${route.localCandidateType} → ${route.remoteCandidateType}` : "--"} />
+                <Metric label="中继协议" value={route?.relayProtocol && route.relayProtocol !== "unknown" ? route.relayProtocol.toUpperCase() : "--"} />
               </div>
-              <div className="ll-stat-box">
-                <span className="ll-stat-label">往返延迟</span>
-                <span className="ll-stat-value tabular-nums mono">
-                  {mediaStats && mediaStats.rttMs > 0 ? `${mediaStats.rttMs} ms` : "--"}
-                </span>
+              <p className="ll-diagnostic-note">上下行为当前选定的对等连接速率，并非整台电脑的带宽测速；估计可用上行受 WebRTC 拥塞控制影响。</p>
+            </section>
+            <section aria-label="实时视频指标">
+              <h3 className="ll-diagnostic-heading">视频 · {isSharer ? "本端发送" : "本端接收"}</h3>
+              <div className="ll-stats-grid">
+                <Metric label="画面分辨率" value={mediaStats && mediaStats.width > 2 && mediaStats.height > 2 ? `${mediaStats.width}×${mediaStats.height}` : "--"} />
+                <Metric label="实时帧率" value={optionalNumber(mediaStats?.fps, "fps")} />
+                <Metric label="视频码率" value={formatRate(mediaStats?.bitrateKbps)} />
+                <Metric label="当前状态" value={qualityLabel} />
               </div>
-              <div className="ll-stat-box">
-                <span className="ll-stat-label">丢包率</span>
-                <span className="ll-stat-value tabular-nums mono">
-                  {mediaStats ? `${mediaStats.lossPct.toFixed(1)}%` : "--"}
-                </span>
+            </section>
+            {isSharing && isSharer && <section aria-label="实时编码指标">
+              <h3 className="ll-diagnostic-heading">编码 · 本端发送</h3>
+              <div className="ll-stats-grid">
+                <Metric label="编码器" value={encoderName(mediaStats)} />
+                <Metric label="性能限制" value={encoderLimitation} />
+                <Metric label="高效编码" value={encoder?.powerEfficientEncoder == null ? "--" : encoder.powerEfficientEncoder ? "是" : "否"} />
+                <Metric label="采集分辨率" value={encoder?.sourceWidth && encoder.sourceHeight ? `${encoder.sourceWidth}×${encoder.sourceHeight}` : "--"} />
+                <Metric label="采集帧率" value={optionalNumber(encoder?.sourceFps, "fps")} />
+                <Metric label="编码帧率" value={optionalNumber(encoder?.encodedFps, "fps")} />
+                <Metric label="目标帧率" value={optionalNumber(encoder?.senderTargetFps, "fps")} />
+                <Metric label="平均编码耗时" value={encoder?.meanEncodeMs != null && Number.isFinite(encoder.meanEncodeMs) ? `${encoder.meanEncodeMs.toFixed(2)} ms` : "--"} />
+                <Metric label="编码器目标码率" value={formatRate(encoder?.encoderTargetKbps)} />
+                <Metric label="发送码率上限" value={formatRate(encoder?.senderAllocationKbps)} />
+                <Metric label="主动缩放倍率" value={encoder?.senderScaleDown == null ? "--" : `${encoder.senderScaleDown.toFixed(2)}×`} />
               </div>
-              <div className="ll-stat-box">
-                <span className="ll-stat-label">画面分辨率</span>
-                <span className="ll-stat-value tabular-nums mono">
-                  {mediaStats && mediaStats.width > 0
-                    ? `${mediaStats.width}×${mediaStats.height}`
-                    : "--"}
-                </span>
-              </div>
-              <div className="ll-stat-box">
-                <span className="ll-stat-label">实时帧率</span>
-                <span className="ll-stat-value tabular-nums mono">
-                  {mediaStats ? `${mediaStats.fps} fps` : "--"}
-                </span>
-              </div>
-              <div className="ll-stat-box">
-                <span className="ll-stat-label">码率与状态</span>
-                <span className="ll-stat-value tabular-nums mono">
-                  {mediaStats
-                    ? `${(mediaStats.bitrateKbps / 1000).toFixed(1)} Mbps · ${qualityLabel}`
-                    : qualityLabel}
-                </span>
-              </div>
-            </div>
+              <p className="ll-diagnostic-note">静止画面可能自然减少帧数；对照采集、编码与目标帧率可判断是否掉帧。接收端不显示无法获取的远端编码器信息。</p>
+            </section>}
 
             <div
               style={{

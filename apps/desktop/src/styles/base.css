@@ -971,7 +971,25 @@ textarea {
   padding: 8px 12px;
   background: var(--ll-bg-surface);
   border-bottom: 1px solid var(--ll-border);
+  flex-wrap: wrap;
 }
+
+.ll-video-bar > div:first-child {
+  flex-wrap: wrap;
+}
+
+.ll-live-metrics {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 28px;
+  white-space: normal;
+  text-align: left;
+  gap: 6px;
+}
+
+.ll-live-metrics > span { white-space: nowrap; }
 
 .ll-video-viewport {
   flex: 1;
@@ -1371,8 +1389,11 @@ textarea {
   z-index: var(--ll-z-drawer);
   display: flex;
   align-items: center;
-  gap: var(--ll-space-4);
+  gap: var(--ll-space-3);
   font-size: var(--ll-text-sm);
+  max-width: calc(100% - 24px);
+  flex-wrap: wrap;
+  justify-content: center;
 }
 
 /* --- Popovers & Modals --- */
@@ -1549,6 +1570,13 @@ textarea {
   font-size: var(--ll-text-md);
   font-weight: var(--ll-weight-semibold);
   color: var(--ll-ink);
+}
+
+.ll-diagnostic-heading { margin: 0 0 8px; font-size: var(--ll-text-sm); }
+.ll-diagnostic-note { margin: 8px 0 0; color: var(--ll-ink-secondary); font-size: var(--ll-text-xs); line-height: 1.5; }
+.ll-stat-value { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .ll-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 /* Source picker grid */

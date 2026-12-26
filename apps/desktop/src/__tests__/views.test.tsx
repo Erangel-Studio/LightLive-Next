@@ -5,7 +5,7 @@ import { ipcClient } from "../ipc/client";
 import { ChatPanel } from "../components/ChatPanel";
 import { SourcePickerModal } from "../components/modals/SourcePickerModal";
 import { ShareDetailsModal } from "../components/modals/ShareDetailsModal";
-import { INITIAL_UI_SNAPSHOT, type AppUiSnapshot, type NativeV3Status, type PeerSummary } from "../ipc/types";
+import { INITIAL_UI_SNAPSHOT, type AppUiSnapshot, type NativeV3Status, type PeerSummary, type MediaStatsPayload } from "../ipc/types";
 import { useAppStore } from "../store/useAppStore";
 import { FullscreenStage } from "../views/FullscreenStage";
 import { LobbyView } from "../views/LobbyView";
@@ -216,6 +216,45 @@ describe("V1 Views smoke tests", () => {
     render(<ShareDetailsModal />);
     expect(screen.queryByText(/流畅稳定/)).not.toBeInTheDocument();
     expect(screen.getByText(/等待有效画面/)).toBeInTheDocument();
+  });
+
+  it("shows real ICE rates and sender metrics from the FPS-adjacent diagnostic button", () => {
+    const snapshot = buildRoomSnapshot({ sharing: true, sharerIsSelf: true, hideLocalMirror: true });
+    useAppStore.getState().setSnapshot(snapshot);
+    const stats: MediaStatsPayload = {
+      roomSessionId: snapshot.imgBaseUrl, shareEpoch: 3, connectionType: "direct", rttMs: 30, lossPct: 0.3,
+      width: 3456, height: 2232, fps: 57, bitrateKbps: 6320, qualityState: "stable",
+      iceRouteDetails: { protocol: "udp", localCandidateType: "srflx", remoteCandidateType: "srflx", relayProtocol: "unknown", txKbps: 6420, rxKbps: 0, availableOutgoingKbps: 12000 },
+      encoderDetails: { encoderImplementation: "video_toolbox", powerEfficientEncoder: true, qualityLimitationReason: "none", sourceWidth: 3456, sourceHeight: 2234, sourceFps: 60, encodedFps: 57, meanEncodeMs: 3.42, senderTargetFps: 60, senderAllocationKbps: 12000, encoderTargetKbps: 9800 },
+    };
+    useAppStore.getState().setMediaStats(stats);
+    render(<><RoomWorkbench /><ShareDetailsModal /></>);
+    const button = screen.getByRole("button", { name: "实时网络与编码诊断" });
+    expect(button).toHaveTextContent("↑ 6.42 Mbps");
+    expect(button).toHaveTextContent("↓ 0 kbps");
+    expect(button).toHaveTextContent("丢包 0.3%");
+    expect(button).toHaveTextContent("VideoToolbox · 硬编");
+    fireEvent.click(button);
+    expect(screen.getByRole("dialog", { name: "连接详情与排障" })).toBeVisible();
+    expect(screen.getByText("3.42 ms")).toBeVisible();
+    expect(screen.getByText("srflx → srflx")).toBeVisible();
+    expect(screen.getByText("9.80 Mbps")).toBeVisible();
+    act(() => useAppStore.getState().setMediaStats({ ...stats, iceRouteDetails: null, encoderDetails: null }));
+    expect(screen.queryByText("3.42 ms")).not.toBeInTheDocument();
+    expect(screen.queryByText("6.42 Mbps")).not.toBeInTheDocument();
+  });
+
+  it("keeps fullscreen network diagnostics available and does not invent remote encoder metrics", () => {
+    useAppStore.getState().setSnapshot(buildRoomSnapshot({ sharing: true }));
+    useAppStore.getState().setFullscreen(true);
+    useAppStore.getState().setFullscreenStatsOpen(true);
+    render(<><FullscreenStage /><ShareDetailsModal /></>);
+    const button = screen.getByRole("button", { name: "实时网络与编码诊断" });
+    expect(button).toHaveTextContent("↑ --");
+    expect(button).toHaveTextContent("↓ --");
+    fireEvent.click(button);
+    expect(screen.queryByRole("region", { name: "实时编码指标" })).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "实时网络指标" })).toBeVisible();
   });
 
   it("routes a solo self-share to local preview, never remote video or fake sending stats", async () => {

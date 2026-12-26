@@ -30,6 +30,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { moveDirectionalFocus } from "../components/keyboardNavigation";
 import { ChatPanel } from "../components/ChatPanel";
+import { LiveMediaMetrics } from "../components/LiveMediaMetrics";
 import { PeerCard } from "../components/PeerCard";
 import { ShareSwapBanner } from "../components/ShareSwapBanner";
 import {
@@ -603,6 +604,7 @@ export function RoomWorkbench() {
                     {isSharer ? "我正在共享屏幕" : `${sharerName} 正在共享屏幕`}
                   </span>
                   <span className="ll-pill tabular-nums mono">{resolutionText}</span>
+                  <LiveMediaMetrics stats={isReconnecting || peers.length <= 1 ? null : mediaStats} onDetails={() => openModal("details")} />
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>

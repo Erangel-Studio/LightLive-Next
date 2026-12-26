@@ -1768,14 +1768,19 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 if !in_room {
                     continue;
                 }
-                let identity = rt.ui_snapshot().img_base_url;
+                let snapshot = rt.ui_snapshot();
+                let identity = snapshot.img_base_url;
+                let share_epoch = snapshot.coord.as_ref().map(|coord| coord.share.share_epoch);
                 let generation = *rt.room_generation.borrow();
                 if let Some(stats) = rt.media.collect_stats().await {
-                    if *rt.room_generation.borrow()!=generation || rt.ui_snapshot().img_base_url != identity { continue; }
+                    let current = rt.ui_snapshot();
+                    if *rt.room_generation.borrow()!=generation || current.img_base_url != identity
+                        || current.coord.as_ref().map(|coord| coord.share.share_epoch) != share_epoch { continue; }
                     rt.emit_custom_event(
                         EVENT_MEDIA_STATS,
                         json!({
                             "roomSessionId": identity,
+                            "shareEpoch": share_epoch,
                             "connectionType": stats.connection_type,
                             "rttMs": stats.rtt_ms,
                             "lossPct": stats.loss_pct,
@@ -1784,6 +1789,8 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                             "fps": stats.fps,
                             "bitrateKbps": stats.bitrate_kbps,
                             "qualityState": stats.quality_state,
+                            "iceRouteDetails": stats.ice_route_details,
+                            "encoderDetails": stats.encoder_details,
                         }),
                     );
                 }

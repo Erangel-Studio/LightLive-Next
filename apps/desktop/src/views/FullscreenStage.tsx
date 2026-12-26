@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatPanel } from "../components/ChatPanel";
+import { LiveMediaMetrics, formatRate } from "../components/LiveMediaMetrics";
 import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
 import { EmergencyStillSharingBanner } from "../features/remote/EmergencyStillSharingBanner";
 import { ipcClient, isTauriRuntime } from "../ipc/client";
@@ -222,15 +223,11 @@ export function FullscreenStage() {
           <span className="tabular-nums mono">
             {mediaStats ? `${mediaStats.fps} fps` : "--"}
           </span>
-          <span className="tabular-nums mono">
-            {mediaStats ? `${(mediaStats.bitrateKbps / 1000).toFixed(1)} Mbps` : "--"}
-          </span>
+          <span className="tabular-nums mono">视频 {formatRate(mediaStats?.bitrateKbps)}</span>
           <span className="tabular-nums mono">
             {mediaStats && mediaStats.rttMs > 0 ? `延迟 ${mediaStats.rttMs} ms` : "延迟 --"}
           </span>
-          <span className="tabular-nums mono">
-            {mediaStats ? `丢包 ${mediaStats.lossPct.toFixed(1)}%` : "--"}
-          </span>
+          <LiveMediaMetrics stats={peers.length <= 1 ? null : mediaStats} onDetails={() => useAppStore.getState().openModal("details")} />
         </div>
       )}
 
