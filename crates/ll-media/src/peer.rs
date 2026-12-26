@@ -1412,13 +1412,7 @@ fn apply_allocation_to_sender(
     params.set_degradation_preference(map_degradation_preference(spec.degradation));
 
     let preset_scale = source_resolution
-        .and_then(|res| {
-            if res.width > spec.width && spec.width > 0 {
-                Some((res.width as f64 / spec.width as f64).max(1.0))
-            } else {
-                None
-            }
-        })
+        .map(|res| resolution_scale_for_preset(res, effective_preset))
         .unwrap_or(1.0);
     let combined_scale = preset_scale * alloc.scale_resolution_down_by.max(1.0);
     let scale_down = (combined_scale > 1.001).then_some(combined_scale);
@@ -1437,6 +1431,43 @@ fn apply_allocation_to_sender(
     }
 
     Ok(())
+}
+
+/// Honor both receiver dimensions unless the source was already admitted by
+/// the capture pipeline as a native-size frame within Ultra's 4K pixel budget.
+fn resolution_scale_for_preset(res: VideoResolution, preset: QualityPresetId) -> f64 {
+    if preset.allows_native_ultra_dimensions(res.width, res.height) {
+        return 1.0;
+    }
+    let spec = preset.spec();
+    (f64::from(res.width) / f64::from(spec.width))
+        .max(f64::from(res.height) / f64::from(spec.height))
+        .max(1.0)
+}
+
+#[cfg(test)]
+mod resolution_scale_tests {
+    use super::*;
+
+    #[test]
+    fn native_retina_full_quality_and_lower_viewer_caps() {
+        let native = VideoResolution { width: 3456, height: 2234 };
+        assert_eq!(resolution_scale_for_preset(native.clone(), QualityPresetId::Ultra4k60), 1.0);
+        let half = resolution_scale_for_preset(native.clone(), QualityPresetId::High1440p60);
+        assert!(f64::from(native.width) / half <= 2560.0);
+        assert!(f64::from(native.height) / half <= 1440.0);
+        assert!((f64::from(native.height) / half - 1440.0).abs() < 0.001);
+        let office = resolution_scale_for_preset(native.clone(), QualityPresetId::Office1080p30);
+        assert!(f64::from(native.width) / office <= 1920.0);
+        assert!(f64::from(native.height) / office <= 1080.0);
+
+        let regular = VideoResolution { width: 3840, height: 2160 };
+        assert_eq!(resolution_scale_for_preset(regular, QualityPresetId::Game1080p60), 2.0);
+        let excessive = VideoResolution { width: 3600, height: 2700 };
+        assert_eq!(resolution_scale_for_preset(excessive, QualityPresetId::Ultra4k60), 1.25);
+        let small = VideoResolution { width: 640, height: 480 };
+        assert_eq!(resolution_scale_for_preset(small, QualityPresetId::Ultra4k60), 1.0);
+    }
 }
 
 fn video_outbound(stats: &[RtcStats]) -> Option<&OutboundRtpStats> {

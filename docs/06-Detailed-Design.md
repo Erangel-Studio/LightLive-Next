@@ -292,6 +292,8 @@ type WsEnvelope = {
 | `ultra_4k60` | 超清 · 4K60 | `3840×2160` | `60` | `12000` | `2500` | `MaintainFramerate` |
 | `saver_720p30` | 弱网省流 · 720p30 | `1280×720` | `30` | `1200` | `350` | `Balanced` |
 
+- **Mac Retina 的超清原生尺寸**：`ultra_4k60` 保持屏幕原始宽高比，若实际 backing pixels 总数不超过 `3840×2160`、单轴不超过 `3840` 且编码尺寸向下对齐为偶数，则保留原生尺寸（例如 `3456×2234`）。超过任一上限仍按标准 4K 框等比缩小，不会上采样，也不是 5K/6K 预设。其他采集预设及 Windows 维持标准尺寸框；实际发送画质仍受接收者预设以及网络/编码器限制。
+
 - **固定媒体轨道 `mid` 规划**：
   - `voice`：Opus 48kHz 单声道、`48 kbps`、开启 `inbandfec=1`、External ADM 3A。
   - `share-audio`：Opus 48kHz 立体声、`128 kbps`、关闭 DTX、禁用语音侧 AGC/NS（保游戏/音乐原声保真）。

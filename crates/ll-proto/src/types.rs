@@ -81,6 +81,21 @@ pub struct QualityPresetSpec {
 }
 
 impl QualityPresetId {
+    /// A native Retina frame may be taller than 2160 without exceeding the
+    /// Ultra preset's 4K pixel budget. Keep both axes within the 3840px
+    /// encoder bound; this is not a 5K/6K preset.
+    pub fn allows_native_ultra_dimensions(self, width: u32, height: u32) -> bool {
+        if self != Self::Ultra4k60 || width < 2 || height < 2 {
+            return false;
+        }
+        let spec = self.spec();
+        let max_axis = spec.width.max(spec.height);
+        width <= max_axis
+            && height <= max_axis
+            && u64::from(width) * u64::from(height)
+                <= u64::from(spec.width) * u64::from(spec.height)
+    }
+
     pub const fn spec(self) -> QualityPresetSpec {
         use DegradationPreference::*;
         use QualityPresetId::*;
