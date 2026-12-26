@@ -111,6 +111,67 @@ describe("explicit macOS screen recording permission flow", () => {
     expect(useAppStore.getState().permissions.screen).toBe("denied");
   });
 
+  it("retains the exact previously selected window after focus refresh and reordered results", async () => {
+    const display: CaptureSourceInfo = { ...source, name: "完整显示器", kind: "display" };
+    vi.spyOn(ipcClient, "permCheckAll").mockResolvedValue(permissions("granted"));
+    const list = vi.spyOn(ipcClient, "shareListSources")
+      .mockResolvedValueOnce([source, display])
+      .mockResolvedValueOnce([display, source]);
+    const start = vi.spyOn(ipcClient, "shareStart").mockResolvedValue(undefined);
+    useAppStore.getState().openModal("source_picker");
+    render(<SourcePickerModal />);
+    fireEvent.click(await screen.findByRole("radio", { name: /测试画面/ }));
+    expect(screen.getByRole("radio", { name: /测试画面/ })).toHaveAttribute("aria-checked", "true");
+    act(() => window.dispatchEvent(new Event("focus")));
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("radio", { name: /测试画面/ })).toHaveAttribute("aria-checked", "true"));
+    expect(screen.getByRole("radio", { name: /完整显示器/ })).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(startButton());
+    await waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({ sourceId: source.id, sourceKind: "window" })));
+  });
+
+  it("requires explicit reselection if a selected window disappears even when a display has the same id", async () => {
+    const display: CaptureSourceInfo = { ...source, name: "完整显示器", kind: "display" };
+    vi.spyOn(ipcClient, "permCheckAll").mockResolvedValue(permissions("granted"));
+    const list = vi.spyOn(ipcClient, "shareListSources")
+      .mockResolvedValueOnce([display, source])
+      .mockResolvedValueOnce([display]);
+    const start = vi.spyOn(ipcClient, "shareStart").mockResolvedValue(undefined);
+    useAppStore.getState().openModal("source_picker");
+    render(<SourcePickerModal />);
+    fireEvent.click(await screen.findByRole("radio", { name: /测试画面/ }));
+    act(() => window.dispatchEvent(new Event("focus")));
+    await screen.findByText(/原选画面不可用/);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("radio", { name: /完整显示器/ })).toHaveAttribute("aria-checked", "false");
+    expect(startButton()).toBeDisabled();
+    fireEvent.click(startButton());
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("radio", { name: /完整显示器/ }));
+    fireEvent.click(startButton());
+    await waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({ sourceKind: "display" })));
+  });
+
+  it("requires explicit reselection after previously selected window loses and regains recording permission", async () => {
+    const display: CaptureSourceInfo = { ...source, name: "完整显示器", kind: "display" };
+    const check = vi.spyOn(ipcClient, "permCheckAll").mockResolvedValue(permissions("granted"));
+    vi.spyOn(ipcClient, "shareListSources").mockResolvedValue([display, source]);
+    const start = vi.spyOn(ipcClient, "shareStart").mockResolvedValue(undefined);
+    useAppStore.getState().openModal("source_picker");
+    render(<SourcePickerModal />);
+    fireEvent.click(await screen.findByRole("radio", { name: /测试画面/ }));
+    check.mockResolvedValue(permissions("denied"));
+    act(() => window.dispatchEvent(new Event("focus")));
+    await screen.findByText("当前运行的 LightLive 未获得屏幕录制权限");
+    check.mockResolvedValue(permissions("granted"));
+    fireEvent.click(refreshButton());
+    await screen.findByText(/原选画面不可用/);
+    expect(screen.queryByRole("radio", { checked: true })).not.toBeInTheDocument();
+    expect(startButton()).toBeDisabled();
+    fireEvent.click(startButton());
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it("rechecks Settings permission after explicit request and ignores a stale in-flight result", async () => {
     let finish!: (value: PermissionsState) => void;
     const check = vi.spyOn(ipcClient, "permCheckAll")

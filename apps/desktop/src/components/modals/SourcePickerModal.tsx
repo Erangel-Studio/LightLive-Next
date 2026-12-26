@@ -25,7 +25,14 @@ export function SourcePickerModal() {
   const setPermissions = useAppStore((s) => s.setPermissions);
 
   const [sources, setSources] = useState<CaptureSourceInfo[]>([]);
-  const [selectedId, setSelectedId] = useState<string>("");
+  type SourceIdentity = Pick<CaptureSourceInfo, "kind" | "id">;
+  const [selectedIdentity, setSelectedIdentity] = useState<SourceIdentity | null>(null);
+  // undefined = never selected in this picker session; null = require an
+  // explicit reselection after losing a prior source or permission.
+  const selectionIntent = useRef<SourceIdentity | null | undefined>(undefined);
+  useLayoutEffect(() => {
+    selectionIntent.current = undefined;
+  }, [open, mode, swapId]);
   const [withAudio, setWithAudio] = useState<boolean>(false);
   const [macApps, setMacApps] = useState<MacAppAudioSource[]>([]);
   const [macAppPid, setMacAppPid] = useState("");
@@ -58,7 +65,7 @@ export function SourcePickerModal() {
     if (!open) return;
     let active = true;
     setSources([]);
-    setSelectedId("");
+    setSelectedIdentity(null);
     setScreenPermission("unknown");
     setLoading(true);
     setWithAudio(false);
@@ -78,16 +85,30 @@ export function SourcePickerModal() {
           if (!active) return;
           setPermissions(next);
           setScreenPermission(next.screen);
-          if (next.screen !== "granted") return;
+          if (next.screen !== "granted") {
+            if (selectionIntent.current !== undefined) selectionIntent.current = null;
+            return;
+          }
           if (canShareAudio) void ipcClient.audioListDevices().then((list) => { if (active) setMacApps(list.macApps); }).catch(() => { if (active) setMacApps([]); });
         }
         const list = await ipcClient.shareListSources();
         if (!active) return;
         setSources(list);
-        setSelectedId(list[0]?.id ?? "");
+        const previous = selectionIntent.current;
+        const chosen = previous === undefined
+          ? list[0]
+          : previous === null
+            ? undefined
+            : list.find((source) => source.kind === previous.kind && source.id === previous.id);
+        // Never silently fall back to another source (especially a full
+        // display) after the intended window disappears or changes identity.
+        const identity = chosen ? { kind: chosen.kind, id: chosen.id } : null;
+        if (previous !== undefined || chosen) selectionIntent.current = identity;
+        setSelectedIdentity(identity);
       })().catch((err) => {
         if (!active) return;
         if (isMac && isScreenPermissionError(err)) {
+          if (selectionIntent.current !== undefined) selectionIntent.current = null;
           setScreenPermission("denied");
           setPermissions({ ...useAppStore.getState().permissions, screen: "denied" });
         } else {
@@ -101,13 +122,15 @@ export function SourcePickerModal() {
       active = false;
       if (isMac) window.removeEventListener("focus", refreshOnFocus);
       setSources([]);
-      setSelectedId("");
+      setSelectedIdentity(null);
       setLoading(true);
     };
   }, [open, refresh, mode, swapId, isMac, canShareAudio, requestingPermission, setPermissions]);
 
   const screenAllowed = !isMac || screenPermission === "granted";
-  const selectedSource = !screenAllowed || loading || loadError ? null : sources.find((s) => s.id === selectedId) ?? null;
+  const selectedSource = !screenAllowed || loading || loadError || !selectedIdentity
+    ? null
+    : sources.find((s) => s.kind === selectedIdentity.kind && s.id === selectedIdentity.id) ?? null;
   const audioAvailable = canShareAudio && (!isMac || macApps.length > 0);
   const audioSelected = withAudio && audioAvailable && (!isMac || macApps.some((app) => String(app.pid) === macAppPid));
   const presetSpec = getPresetSpec(selectedPreset);
@@ -149,10 +172,11 @@ export function SourcePickerModal() {
     } catch (err) {
       if (isMac && isScreenPermissionError(err)) {
         // Permission can be revoked between enumeration and actual capture.
+        selectionIntent.current = null;
         setScreenPermission("denied");
         setPermissions({ ...useAppStore.getState().permissions, screen: "denied" });
         setSources([]);
-        setSelectedId("");
+        setSelectedIdentity(null);
       } else {
         showToast(extractErrorMessage(err), "error");
       }
@@ -224,21 +248,27 @@ export function SourcePickerModal() {
             />}
             {loadError && <div role="alert" className="ll-field-error">无法获取共享画面：{loadError}</div>}
             {screenAllowed && !loading && !loadError && sources.length === 0 && <div role="status">暂无可共享画面，请检查录屏权限。</div>}
+            {screenAllowed && !loading && !loadError && sources.length > 0 && !selectedSource &&
+              <div role="status">原选画面不可用，请明确重新选择要共享的画面。</div>}
             {screenAllowed && !loading && <button className="ll-btn sm" type="button" disabled={submitting} onClick={() => setRefresh((n) => n + 1)}>重新获取画面列表</button>}
             {screenAllowed && <div className="ll-source-grid" role="radiogroup" aria-label="可共享的画面列表"
               onKeyDown={(e) => moveDirectionalFocus(e, '[role="radio"]', true)}>
-              {sources.map((src) => {
-                const selected = src.id === selectedSource?.id;
+              {sources.map((src, index) => {
+                const selected = src.kind === selectedSource?.kind && src.id === selectedSource?.id;
                 return (
                   <button
-                    key={src.id}
+                    key={`${src.kind}:${src.id}`}
                     type="button"
                     role="radio"
                     aria-checked={selected}
-                    tabIndex={selected ? 0 : -1}
+                    tabIndex={selected || (!selectedSource && index === 0) ? 0 : -1}
                     disabled={submitting}
                     className={`ll-source-item${selected ? " is-selected" : ""}`}
-                    onClick={() => setSelectedId(src.id)}
+                    onClick={() => {
+                      const identity = { kind: src.kind, id: src.id };
+                      selectionIntent.current = identity;
+                      setSelectedIdentity(identity);
+                    }}
                   >
                     <div className="ll-source-thumb">
                       {src.thumbDataUrl ? (
