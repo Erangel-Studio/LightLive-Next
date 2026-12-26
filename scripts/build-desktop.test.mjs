@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   isValidPrebuiltWebrtc,
   localBuildEnvironment,
@@ -71,7 +71,7 @@ test('local fast macOS build keeps complete bundle and only overrides frontend p
 test('local fast configuration isolates Cargo artifacts, enables release incremental and caches C++', () => {
   const input = { PATH: '/bin' };
   const env = localBuildEnvironment(input, macBuildOptions(['--local-fast']), '/opt/homebrew/bin/sccache');
-  assert.match(env.CARGO_TARGET_DIR, /target[\/]local-incremental$/);
+  assert.ok(env.CARGO_TARGET_DIR.endsWith(join('target', 'local-incremental')), env.CARGO_TARGET_DIR);
   assert.equal(env.CARGO_PROFILE_RELEASE_INCREMENTAL, 'true');
   assert.equal(env.CXX, '/opt/homebrew/bin/sccache /usr/bin/clang++');
   assert.equal(env.SCCACHE_BASEDIRS, env.CARGO_TARGET_DIR);
@@ -80,14 +80,18 @@ test('local fast configuration isolates Cargo artifacts, enables release increme
 
 test('local fast honors explicit overrides and falls back without optional sccache', () => {
   const options = macBuildOptions(['--local-fast']);
+  const explicitTarget = join(tmpdir(), 'explicit');
+  const customBase = join(tmpdir(), 'custom-base');
+  const customWebrtc = join(tmpdir(), 'custom-webrtc');
   const input = {
-    CARGO_TARGET_DIR: '/tmp/explicit',
+    CARGO_TARGET_DIR: explicitTarget,
     CARGO_PROFILE_RELEASE_INCREMENTAL: 'false',
     CXX: '/usr/bin/clang++',
-    SCCACHE_BASEDIRS: '/tmp/custom-base',
-    LK_CUSTOM_WEBRTC: '/tmp/custom-webrtc',
+    SCCACHE_BASEDIRS: customBase,
+    LK_CUSTOM_WEBRTC: customWebrtc,
   };
-  assert.deepEqual(localBuildEnvironment(input, options, '/opt/homebrew/bin/sccache'), input);
+  const local = localBuildEnvironment(input, options, '/opt/homebrew/bin/sccache');
+  assert.deepEqual(local, { ...input, CARGO_TARGET_DIR: resolve(explicitTarget) });
   assert.equal(localBuildEnvironment({}, options).CXX, undefined);
   assert.equal(localBuildEnvironment({}, options).SCCACHE_BASEDIRS, undefined);
   assert.equal(localBuildEnvironment({}, options, '/path with space/sccache').CXX, undefined);
