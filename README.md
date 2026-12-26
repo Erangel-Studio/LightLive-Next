@@ -84,3 +84,16 @@ AI 编码代理协作规范见 [AGENTS.md](AGENTS.md)。
 6. **核心模块与协议详细设计（AI 编码契约）**：[docs/06-Detailed-Design.md](docs/06-Detailed-Design.md)
 7. **迭代计划（AI 并发波次版）**：[docs/07-Iteration-Plan.md](docs/07-Iteration-Plan.md)
 8. **AI 并发施工任务单与 RC 验收标准**：[docs/08-Execution-and-Acceptance.md](docs/08-Execution-and-Acceptance.md)（合并原开发任务清单与验收标准，原静态测试计划/测试用例改为各 Agent 随代码强制交付的自动化活测试 + RC 真机打卡表）
+
+### macOS 本地打包与录屏权限
+
+请使用 `pnpm build:desktop` 构建并校验完整 macOS `.app`。如果没有配置
+Developer ID 证书/签名身份，本地构建会明确使用 ad-hoc 签名；如果配置了证书，则不会降级。
+必须将完整、通过签名校验的 `LightLive.app` 替换安装包，不要单独覆盖
+`Contents/MacOS/lightlive-desktop`（否则 Bundle 签名失效，macOS TCC 可能拒绝录屏，
+即使系统设置中仍显示旧记录已开启）。
+
+ad-hoc 签名的代码需求会随构建变化。若新版本无法录屏，先退出 LightLive，检查
+「系统设置 → 隐私与安全性 → 录屏与系统录音」中的实际应用记录，必要时由用户移除旧记录、
+添加新安装的 `/Applications/LightLive.app` 并授权，重开应用后再次验证。
+正式长期分发应使用稳定的 Developer ID 签名及公证；不要绕过 TCC。
