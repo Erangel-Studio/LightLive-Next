@@ -3463,6 +3463,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn share_start_and_source_switch_advertise_native_retina_or_safe_4k() {
+        let (mut rt, dir) = test_runtime("retina-native-share");
+        let make_source = |id: &str, width, height| CaptureSourceInfo {
+            id: id.into(),
+            name: id.into(),
+            kind: ShareSourceKind::Display,
+            is_primary: id == "display:retina",
+            bounds: ll_proto::DisplayBounds {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                coord_space: ll_proto::DisplayCoordSpace::MacGlobalPt,
+            },
+            scale_factor_pct: 200,
+            thumb_data_url: None,
+        };
+        let capture = Arc::new(ll_capture::CaptureManager::new_with_backend(
+            ll_capture::MockCaptureBackend::with_sources(vec![
+                make_source("display:retina", 1728, 1117),
+                make_source("display:5k", 2560, 1440),
+            ]),
+        ));
+        rt.capture = capture.clone();
+        room_join_impl(&rt, "RETINA-SHARE-TEST".into(), None).await.unwrap();
+        let started = share_start_impl(
+            &rt, QualityPresetId::Ultra4k60, ShareSourceKind::Display,
+            "display:retina".into(), false, None,
+        ).await.unwrap().coord.unwrap().share;
+        assert_eq!((started.display_width, started.display_height), (3456, 2234));
+        let frame = capture.backend().emit_synthetic_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (3456, 2234));
+        assert_eq!(capture.active_source().unwrap().bounds.width, 1728);
+
+        let switched = share_switch_source_impl(
+            &rt, ShareSourceKind::Display, "display:5k".into(), false, None,
+        ).await.unwrap().coord.unwrap().share;
+        assert_eq!((switched.display_width, switched.display_height), (3840, 2160));
+        let frame = capture.backend().emit_synthetic_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (3840, 2160));
+        room_leave_impl(&rt, false).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn room_lifecycle_key_reveal_share_and_sanitized_diag() {
         let (rt, dir) = test_runtime("lifecycle");
 
