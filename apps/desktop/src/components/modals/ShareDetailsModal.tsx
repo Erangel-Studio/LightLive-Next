@@ -9,6 +9,7 @@ function Metric({ label, value }: { label: string; value: string }) {
   return <div className="ll-stat-box"><span className="ll-stat-label">{label}</span><span className="ll-stat-value tabular-nums mono">{value}</span></div>;
 }
 
+const signaled = (value: boolean | null | undefined) => value == null ? "--" : value ? "开" : "关";
 const optionalNumber = (value: number | null | undefined, unit: string) => value == null || !Number.isFinite(value) ? "--" : `${value} ${unit}`;
 
 
@@ -25,6 +26,7 @@ export function ShareDetailsModal() {
   const showToast = useAppStore((s) => s.showToast);
   const mediaStats = isReconnecting || noViewers ? null : sampledStats;
   const route = mediaStats?.iceRouteDetails;
+  const voice = mediaStats?.voiceTransport;
   const encoder = isSharing && isSharer ? mediaStats?.encoderDetails : null;
   const encoderLimitation = encoder ? ({ none: "无报告限制", cpu: "CPU", bandwidth: "带宽", other: "其他" }[encoder.qualityLimitationReason]) : "--";
 
@@ -114,6 +116,23 @@ export function ShareDetailsModal() {
                 <Metric label="中继协议" value={route?.relayProtocol && route.relayProtocol !== "unknown" ? route.relayProtocol.toUpperCase() : "--"} />
               </div>
               <p className="ll-diagnostic-note">上下行为当前选定的对等连接速率，并非整台电脑的带宽测速；估计可用上行受 WebRTC 拥塞控制影响。</p>
+            </section>
+            <section aria-label="实时语音传输指标">
+              <h3 className="ll-diagnostic-heading">语音 · 当前选定对端连接</h3>
+              <div className="ll-stats-grid">
+                <Metric label="语音发送码率" value={formatRate(voice?.txKbps)} />
+                <Metric label="语音接收码率" value={formatRate(voice?.rxKbps)} />
+                <Metric label="语音往返延迟" value={optionalNumber(voice?.txRttMs, "ms")} />
+                <Metric label="发送端语音丢包" value={voice?.txLossPct != null && Number.isFinite(voice.txLossPct) ? `${voice.txLossPct.toFixed(1)}%` : "--"} />
+                <Metric label="接收端语音丢包" value={voice?.rxLossPct != null && Number.isFinite(voice.rxLossPct) ? `${voice.rxLossPct.toFixed(1)}%` : "--"} />
+                <Metric label="接收抖动" value={optionalNumber(voice?.rxJitterMs, "ms")} />
+                <Metric label="接收抖动缓冲" value={optionalNumber(voice?.rxJitterBufferMs, "ms")} />
+                <Metric label="接收丢包补偿（区间采样）" value={optionalNumber(voice?.rxConcealedSamples, "samples")} />
+                <Metric label="收发编码" value={`${voice?.txCodec ?? "--"} / ${voice?.rxCodec ?? "--"}`} />
+                <Metric label="Opus FEC（收发协商）" value={`${signaled(voice?.rxOpusFecSignaled)} / ${signaled(voice?.txOpusFecSignaled)}`} />
+                <Metric label="Opus DTX（收发协商）" value={`${signaled(voice?.rxOpusDtxSignaled)} / ${signaled(voice?.txOpusDtxSignaled)}`} />
+              </div>
+              <p className="ll-diagnostic-note">仅当前对端的麦克风语音流，不含共享系统/应用声音，也不是多人语音总和。不可用指标显示 --。</p>
             </section>
             <section aria-label="实时视频指标">
               <h3 className="ll-diagnostic-heading">视频 · {isSharer ? "本端发送" : "本端接收"}</h3>

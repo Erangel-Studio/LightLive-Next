@@ -6,6 +6,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ll_proto::ports::MacAppAudioSource;
 use ll_proto::MicPermState;
@@ -28,8 +29,19 @@ extern "C" {
         cap: usize,
     ) -> *mut c_void;
     fn ll_mac_mic_stop(handle: *mut c_void);
-    fn ll_mac_spk_start(device: u32, error: *mut c_char, cap: usize) -> *mut c_void;
+    fn ll_mac_spk_start(
+        device: u32,
+        reference_enabled: c_int,
+        error: *mut c_char,
+        cap: usize,
+    ) -> *mut c_void;
     fn ll_mac_spk_push(handle: *mut c_void, samples: *const i16, count: usize);
+    fn ll_mac_spk_pop_reference(
+        handle: *mut c_void,
+        samples: *mut i16,
+        count: usize,
+        age_ns: *mut u64,
+    ) -> c_int;
     fn ll_mac_spk_stop(handle: *mut c_void);
     fn ll_mac_running_apps(token: usize, cb: RawApp);
     fn ll_mac_share_start(
@@ -172,9 +184,22 @@ pub struct MacSpeakerPlayback {
 unsafe impl Send for MacSpeakerPlayback {}
 impl MacSpeakerPlayback {
     pub fn start(device_id: Option<&str>) -> Result<Self, String> {
+        Self::start_inner(device_id, false)
+    }
+    pub(crate) fn start_with_render_reference(device_id: Option<&str>) -> Result<Self, String> {
+        Self::start_inner(device_id, true)
+    }
+    fn start_inner(device_id: Option<&str>, reference_enabled: bool) -> Result<Self, String> {
         let device = crate::mac_audio::resolve_coreaudio_device(device_id, false)?;
         let mut err = [0; 512];
-        let raw = unsafe { ll_mac_spk_start(device, err.as_mut_ptr(), err.len()) };
+        let raw = unsafe {
+            ll_mac_spk_start(
+                device,
+                c_int::from(reference_enabled),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
         Ok(Self {
             handle: NonNull::new(raw).ok_or_else(|| error_text(&err))?,
         })
@@ -182,6 +207,36 @@ impl MacSpeakerPlayback {
     pub fn play_pcm(&self, pcm: &[i16]) {
         if pcm.len() == crate::MONO_SAMPLES_10MS {
             unsafe { ll_mac_spk_push(self.handle.as_ptr(), pcm.as_ptr(), pcm.len()) };
+        }
+    }
+    /// Drain the bounded native source-render ring on the non-RT mixer worker.
+    /// The timestamp marks source render, not the physical speaker's sound.
+    pub(crate) fn drain_render_reference(
+        &self,
+        callback: &mut crate::pcm_playout::RenderReferenceCallback,
+    ) {
+        let mut pcm = [0; crate::MONO_SAMPLES_10MS];
+        // Native ring has at most eight frames; do not drain forever if a
+        // render callback arrives during collection.
+        for _ in 0..8 {
+            let mut age_ns = 0;
+            let ok = unsafe {
+                ll_mac_spk_pop_reference(
+                    self.handle.as_ptr(),
+                    pcm.as_mut_ptr(),
+                    pcm.len(),
+                    &mut age_ns,
+                )
+            };
+            if ok == 0 {
+                break;
+            }
+            // SAFETY: native function initialized all samples and returns a
+            // locally measured age using a monotonic uptime clock.
+            let now = Instant::now();
+            if let Some(rendered_at) = now.checked_sub(Duration::from_nanos(age_ns)) {
+                crate::pcm_playout::dispatch_render_reference(callback, &pcm, rendered_at);
+            }
         }
     }
 }

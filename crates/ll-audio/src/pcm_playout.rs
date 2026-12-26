@@ -14,6 +14,23 @@ const MAX_SOURCES: usize = 8; // 3-person room: voice plus independent share tra
 const IDLE_TICKS: usize = 100;
 type Frame = [i16; FRAME];
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) type RenderReferenceCallback = Box<dyn FnMut(&[i16], Instant) + Send + 'static>;
+
+/// Deliver only complete 10 ms render frames from a native playback worker.
+/// The callback must be nonblocking; panics never unwind into the audio path.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn dispatch_render_reference(
+    callback: &mut RenderReferenceCallback,
+    pcm: &[i16],
+    at: Instant,
+) {
+    if pcm.len() != FRAME {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(pcm, at)));
+}
+
 #[derive(Default)]
 struct Source {
     frames: VecDeque<Frame>,
@@ -165,6 +182,60 @@ mod tests {
         mixer.clear_source("a");
         assert_eq!(mixer.tick(), [0; FRAME]);
         assert!(!mixer.push("a", &[1; FRAME * 2]));
+    }
+
+    #[test]
+    fn clocked_sink_reference_matches_mixed_pcm_and_rendered_silence() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::sync_channel::<(Frame, Frame, Instant)>(8);
+        let mut captured: Option<(Frame, Instant)> = None;
+        // A synthetic device accepts complete mixed frames, just like the
+        // platform workers. The reference observer records its accepted PCM.
+        let (reference_tx, reference_rx) = mpsc::sync_channel::<(Frame, Instant)>(1);
+        let mut reference: RenderReferenceCallback = Box::new(move |pcm, at| {
+            let Ok(frame) = Frame::try_from(pcm) else {
+                return;
+            };
+            let _ = reference_tx.try_send((frame, at));
+        });
+        let mut last_at = Instant::now();
+        let output = ClockedPcmOutput::start(move |pcm| {
+            let rendered = Frame::try_from(pcm).expect("fixed native frame size");
+            // Same boundary used by native playback, not the RTP enqueue path.
+            dispatch_render_reference(&mut reference, &rendered, Instant::now());
+            if let Ok(value) = reference_rx.try_recv() {
+                captured.replace(value);
+            }
+            if let Some((observed, at)) = captured.take() {
+                let _ = tx.try_send((rendered, observed, at));
+            }
+        })
+        .expect("spawn synthetic playout device");
+        assert!(output.push("peer", &[9000; FRAME]));
+        let mut heard_voice = false;
+        let mut heard_silence_after_voice = false;
+        for _ in 0..15 {
+            let (rendered, observed, at) = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("render callback");
+            assert_eq!(rendered, observed);
+            assert!(at >= last_at);
+            last_at = at;
+            if rendered.iter().all(|&s| (s - 9000).abs() <= 2) {
+                heard_voice = true;
+            }
+            if heard_voice && rendered == [0; FRAME] {
+                heard_silence_after_voice = true;
+                break;
+            }
+        }
+        assert!(heard_voice);
+        assert!(heard_silence_after_voice);
+        drop(output);
+        // Drop joins the worker, so its closure and sender are destroyed;
+        // drain any already-published frames, then ensure disconnect.
+        while rx.try_recv().is_ok() {}
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]

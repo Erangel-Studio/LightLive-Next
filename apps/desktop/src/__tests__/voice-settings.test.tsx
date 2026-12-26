@@ -1,0 +1,170 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AudioDeviceModal } from "../components/modals/AudioDeviceModal";
+import { ShareDetailsModal } from "../components/modals/ShareDetailsModal";
+import { ipcClient } from "../ipc/client";
+import { LobbyView } from "../views/LobbyView";
+import { DEFAULT_LOCAL_SETTINGS, INITIAL_UI_SNAPSHOT } from "../ipc/types";
+import { useAppStore } from "../store/useAppStore";
+
+function openAudio(muted = true) {
+  const snapshot = structuredClone(INITIAL_UI_SNAPSHOT);
+  snapshot.phase = "active";
+  snapshot.imgBaseUrl = "test-room-a";
+  snapshot.localVoice.muted = muted;
+  useAppStore.getState().setSnapshot(snapshot);
+  useAppStore.getState().openModal("audio");
+}
+
+const emptyTest = { running: false, rms: 0, peak: 0, samples: 0 };
+
+describe("voice preferences and local microphone test", () => {
+  beforeEach(() => useAppStore.getState().resetForTests());
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+  it("offers a microphone test before joining, only after explicit user action", async () => {
+    const start = vi.spyOn(ipcClient, "audioMicTestStart").mockResolvedValue({...emptyTest, running:true});
+    const stop = vi.spyOn(ipcClient, "audioMicTestStop").mockResolvedValue(emptyTest);
+    render(<><LobbyView /><AudioDeviceModal /></>);
+    fireEvent.click(screen.getByRole("button", {name:"音频设备与麦克风自测"}));
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", {name:"开始本地自测"}));
+    await screen.findByRole("button", {name:"停止本地自测"});
+    expect(start).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", {name:"关闭弹窗"}));
+    await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+    expect(useAppStore.getState().snapshot.phase).toBe("lobby");
+  });
+
+  it("persists only microphone preferences and retains the current share preset", async () => {
+    openAudio();
+    useAppStore.getState().setSelectedPreset("ultra_4k60");
+    const update = vi.spyOn(ipcClient, "settingsUpdate").mockImplementation(async (patch) => ({
+      ...useAppStore.getState().settings,
+      audio: { ...useAppStore.getState().settings.audio, ...patch.audio },
+    }));
+    render(<AudioDeviceModal />);
+    expect(screen.getByRole("checkbox", { name: "背景降噪（NS）" })).toBeChecked();
+    const gain = screen.getByLabelText("手动麦克风增益（自动增益关闭时使用）");
+    expect(gain).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "自动增益（AGC）" }));
+    await waitFor(() => expect(gain).not.toBeDisabled());
+    expect(update).toHaveBeenLastCalledWith({ audio: { voiceProcessing: {
+      echoCancellation: true, noiseSuppression: true, automaticGain: false, inputGainPercent: 100,
+    } } });
+    fireEvent.change(gain, { target: { value: "150" } });
+    await waitFor(() => expect(useAppStore.getState().settings.audio.voiceProcessing.inputGainPercent).toBe(150));
+    expect(useAppStore.getState().selectedPreset).toBe("ultra_4k60");
+    expect(useAppStore.getState().settings.audio.defaultSharePreset).toBe(DEFAULT_LOCAL_SETTINGS.audio.defaultSharePreset);
+  });
+
+  it("does not claim requested processing is active before real telemetry and hides old telemetry on mute", async () => {
+    openAudio(false);
+    render(<AudioDeviceModal />);
+    await waitFor(() => expect(screen.queryByText("正在获取音频设备…")).not.toBeInTheDocument());
+    expect(screen.getAllByText("等待实际状态")).toHaveLength(3);
+    act(() => useAppStore.getState().setAudioLevels({
+      roomSessionId: "test-room-a", selfRms: .05, selfSpeaking: true, peerSpeaking: {},
+      voiceProcessing: { aecActive: true, nsActive: false, agcActive: true, rawRms: 0.1, processedRms: 0.05, processingMs: 1.24, degraded: true },
+    }));
+    expect(screen.getAllByText("运行中")).toHaveLength(2);
+    expect(screen.getByText("未运行（已请求开启）")).toBeInTheDocument();
+    expect(screen.getByText("-20.0 dBFS")).toBeInTheDocument();
+    expect(screen.getByText("-26.0 dBFS")).toBeInTheDocument();
+    expect(screen.getByText("1.24 ms")).toBeInTheDocument();
+    const snapshot = structuredClone(useAppStore.getState().snapshot);
+    snapshot.localVoice.muted = true;
+    act(() => useAppStore.getState().setSnapshot(snapshot));
+    expect(screen.queryByText("运行中")).not.toBeInTheDocument();
+    expect(screen.queryByText("1.24 ms")).not.toBeInTheDocument();
+  });
+
+  it("expires microphone processing telemetry when the capture path stops emitting", async () => {
+    openAudio(false);
+    render(<AudioDeviceModal />);
+    await waitFor(() => expect(screen.queryByText("正在获取音频设备…")).not.toBeInTheDocument());
+    vi.useFakeTimers();
+    try {
+      act(() => useAppStore.getState().setAudioLevels({
+        roomSessionId: "test-room-a", selfRms: .05, selfSpeaking: true, peerSpeaking: {},
+        voiceProcessing: { aecActive: true, nsActive: true, agcActive: true, rawRms: 0.1, processedRms: 0.05, processingMs: 1.24 },
+      }));
+      expect(screen.getAllByText("运行中")).toHaveLength(3);
+      act(() => { vi.advanceTimersByTime(2001); });
+      expect(screen.getAllByText("等待实际状态")).toHaveLength(3);
+      expect(screen.queryByText("1.24 ms")).not.toBeInTheDocument();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("starts only after clicking, polls actual meter and stops on close", async () => {
+    openAudio();
+    const start = vi.spyOn(ipcClient, "audioMicTestStart").mockResolvedValue({ ...emptyTest, running: true });
+    const poll = vi.spyOn(ipcClient, "audioMicTestStatus").mockResolvedValue({ running: true, rms: .1, peak: .2, samples: 480 });
+    const stop = vi.spyOn(ipcClient, "audioMicTestStop").mockResolvedValue(emptyTest);
+    const mute = vi.spyOn(ipcClient, "audioSetMuted");
+    render(<AudioDeviceModal />);
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "开始本地自测" }));
+    await screen.findByRole("button", { name: "停止本地自测" });
+    expect(start).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(poll).toHaveBeenCalled());
+    await screen.findByText(/正在本地拾音 · -20.0 dBFS/);
+    expect(mute).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "关闭弹窗" }));
+    await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+    expect(useAppStore.getState().snapshot.localVoice.muted).toBe(true);
+  });
+
+  it("cancels a delayed device open after modal close without leaving the microphone test running", async () => {
+    openAudio();
+    let complete!: (status: typeof emptyTest) => void;
+    const start = vi.spyOn(ipcClient, "audioMicTestStart").mockImplementation(() => new Promise((resolve) => { complete = resolve; }));
+    const stop = vi.spyOn(ipcClient, "audioMicTestStop").mockResolvedValue(emptyTest);
+    render(<AudioDeviceModal />);
+    fireEvent.click(screen.getByRole("button", { name: "开始本地自测" }));
+    expect(start).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "关闭弹窗" }));
+    await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+    await act(async () => { complete({ ...emptyTest, running: true }); });
+    await waitFor(() => expect(stop).toHaveBeenCalledTimes(2));
+  });
+
+  it("only plays the local speaker test after explicit action and blocks it while the mic is open", async () => {
+    openAudio();
+    const speaker = vi.spyOn(ipcClient, "audioSpeakerTest").mockResolvedValue();
+    render(<AudioDeviceModal />);
+    const button = screen.getByRole("button", { name: "测试扬声器 / 耳机" });
+    expect(speaker).not.toHaveBeenCalled();
+    await waitFor(() => expect(button).not.toBeDisabled());
+    fireEvent.click(button);
+    await waitFor(() => expect(speaker).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(button).not.toBeDisabled());
+    const snapshot = structuredClone(useAppStore.getState().snapshot);
+    snapshot.localVoice.muted = false;
+    act(() => useAppStore.getState().setSnapshot(snapshot));
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(speaker).toHaveBeenCalledTimes(1);
+  });
+
+  it("displays separate voice RTP statistics and treats unavailable values as unknown", () => {
+    const snapshot = structuredClone(INITIAL_UI_SNAPSHOT);
+    snapshot.phase = "active";
+    snapshot.imgBaseUrl = "test-room-a";
+    // Minimal fixture with a second member so details do not hide stats for solo rooms.
+    snapshot.coord = {
+      protoVersion: 1, stateEpoch: 1, coordinatorPeerId: "a", peers: ["a", "b"].map((peerId) => ({ peerId, avatarSlot: 0, nickname: peerId, platform: "macos", capabilities: { canShareAudio: true, canBeControlledKm: true, canBeControlledGamepad: false, canDecodeHevc: true, appVersion: "1" }, voiceMuted: true, joinedAtMs: 1 })),
+      share: { status: "idle", shareEpoch: 0, sharerPeerId: null, presetId: "office_1080p30", sourceKind: null, sourceDisplayId: null, displayWidth: 0, displayHeight: 0, hasAudio: false, pendingSwap: null },
+      control: { status: "none", controlEpoch: 0, hostPeerId: null, controllerPeerId: null, grantedScope: 0, gamepadSlots: [], pendingRequest: null },
+    };
+    useAppStore.getState().setSnapshot(snapshot);
+    useAppStore.getState().setMediaStats({ roomSessionId: "test-room-a", connectionType: "direct", rttMs: 30, lossPct: 0, width: 0, height: 0, fps: 0, bitrateKbps: 0, qualityState: "stable", voiceTransport: { txKbps: 47, rxJitterMs: 0, txLossPct: 1.5, txCodec: "opus" } });
+    useAppStore.getState().openModal("details");
+    render(<ShareDetailsModal />);
+    const voice = within(screen.getByRole("region", { name: "实时语音传输指标" }));
+    expect(voice.getByText("47 kbps")).toBeInTheDocument();
+    expect(voice.getByText("0 ms")).toBeInTheDocument();
+    expect(voice.getByText("1.5%")).toBeInTheDocument();
+    expect(voice.getAllByText("--").length).toBeGreaterThan(0);
+  });
+});

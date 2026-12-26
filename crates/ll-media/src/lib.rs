@@ -17,6 +17,7 @@ pub mod peer;
 pub mod ping_probe;
 pub mod signaling_client;
 pub mod video;
+pub mod voice_processing;
 
 pub use bitrate::{
     allocate_fair_uplink, BitrateControlConfig, MultiViewerBitrateController,

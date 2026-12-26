@@ -306,11 +306,34 @@ export interface AppUiSnapshot {
   updater: UpdaterUiState;
 }
 
+/** Optional telemetry: a preference is not evidence that a processing stage ran. */
+export interface VoiceProcessingDiagnostics {
+  aecActive?: boolean;
+  nsActive?: boolean;
+  agcActive?: boolean;
+  rawRms?: number;
+  processedRms?: number;
+  processingMs?: number;
+  clippedSamples?: number;
+  renderReference?: boolean;
+  delayKnown?: boolean;
+  captureDropped?: number;
+  degraded?: boolean;
+}
+
+export interface MicTestStatus {
+  running: boolean;
+  rms: number;
+  peak: number;
+  samples: number;
+}
+
 export interface AudioLevelsPayload {
   roomSessionId?: string | null;
   selfRms: number;
   selfSpeaking: boolean;
   peerSpeaking: Record<string, boolean>;
+  voiceProcessing?: VoiceProcessingDiagnostics;
 }
 
 export interface MediaIceRouteDetails {
@@ -339,6 +362,24 @@ export interface MediaEncoderDetails {
   fpsBelowTarget?: boolean;
 }
 
+/** Metrics for one selected peer's microphone voice track, never a screen-audio total. */
+export interface VoiceTransportDetails {
+  txKbps?: number | null;
+  rxKbps?: number | null;
+  txLossPct?: number | null;
+  rxLossPct?: number | null;
+  rxJitterMs?: number | null;
+  rxJitterBufferMs?: number | null;
+  rxConcealedSamples?: number | null;
+  txCodec?: "opus" | "other" | null;
+  rxCodec?: "opus" | "other" | null;
+  txRttMs?: number | null;
+  txOpusFecSignaled?: boolean | null;
+  rxOpusFecSignaled?: boolean | null;
+  txOpusDtxSignaled?: boolean | null;
+  rxOpusDtxSignaled?: boolean | null;
+}
+
 export interface MediaStatsPayload {
   roomSessionId?: string | null;
   shareEpoch?: number;
@@ -352,6 +393,7 @@ export interface MediaStatsPayload {
   qualityState: "stable" | "degraded" | "recovered";
   iceRouteDetails?: MediaIceRouteDetails | null;
   encoderDetails?: MediaEncoderDetails | null;
+  voiceTransport?: VoiceTransportDetails | null;
 }
 
 export type UpdateChannel = "stable" | "beta";
@@ -364,6 +406,13 @@ export interface WindowBoundsSetting {
   monitorName: string;
 }
 
+export interface VoiceProcessingSettings {
+  echoCancellation: boolean;
+  noiseSuppression: boolean;
+  automaticGain: boolean;
+  inputGainPercent: number;
+}
+
 export interface LocalSettings {
   schemaVersion: number;
   theme: ThemeMode;
@@ -373,6 +422,7 @@ export interface LocalSettings {
     preferredInputId: string | null;
     preferredOutputId: string | null;
     defaultSharePreset: QualityPresetId;
+    voiceProcessing: VoiceProcessingSettings;
   };
   advanced: {
     customSignalingUrl: string | null;
@@ -384,6 +434,13 @@ export interface LocalSettings {
     snoozeUntilMs: number;
   };
 }
+
+/** Update only the intended nested fields; unrelated device/share settings must not be overwritten. */
+export type LocalSettingsPatch = Omit<Partial<LocalSettings>, "audio" | "advanced" | "updater"> & {
+  audio?: Partial<LocalSettings["audio"]>;
+  advanced?: Partial<LocalSettings["advanced"]>;
+  updater?: Partial<LocalSettings["updater"]>;
+};
 
 export interface PermissionsState {
   mic: MicPermState;
@@ -516,6 +573,12 @@ export const DEFAULT_LOCAL_SETTINGS: LocalSettings = {
     preferredInputId: null,
     preferredOutputId: null,
     defaultSharePreset: "office_1080p30",
+    voiceProcessing: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      automaticGain: true,
+      inputGainPercent: 100,
+    },
   },
   advanced: {
     customSignalingUrl: null,

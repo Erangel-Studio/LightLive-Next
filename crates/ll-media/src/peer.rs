@@ -24,7 +24,7 @@ use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::stats::{
     IceCandidatePairState, IceCandidateType, IceServerTransportProtocol, IceTransportState,
-    OutboundRtpStats, QualityLimitationReason, RtcStats,
+    InboundRtpStats, OutboundRtpStats, QualityLimitationReason, RtcStats,
 };
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
@@ -32,7 +32,8 @@ use libwebrtc::MediaType;
 use ll_proto::{
     CtrlRealtimePacket, CtrlReliableMsg, EncoderImplementationKind, EncoderLimitation, ErrorCode, IceAddressKind,
     IceCandidateKind, IcePortKind, IceRouteProtocol, LlError, MediaEncoderDetails, MediaEpoch,
-    MediaIceRouteDetails, MediaStatsSummary, PeerId, QualityPresetId,
+    MediaIceRouteDetails, MediaStatsSummary, PeerId, QualityPresetId, VoiceCodecKind,
+    VoiceTransportStats,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -254,6 +255,108 @@ struct EncoderRate {
     rate: (Option<u32>, Option<f64>),
 }
 
+/// A separate sample window for microphone voice RTP. It is not affected by
+/// screen source/epoch changes, and never derives rates from transport totals.
+#[derive(Default)]
+struct VoiceRate {
+    tx: VoiceLaneRate,
+    rx: VoiceLaneRate,
+}
+
+#[derive(Default)]
+struct VoiceLaneRate {
+    previous: Option<VoiceCounterSample>,
+    measured: VoiceMeasurements,
+}
+
+struct VoiceCounterSample {
+    id: String,
+    ssrc: u32,
+    timestamp: i64,
+    at: Instant,
+    bytes: u64,
+    received: Option<(u64, i64)>,
+    jitter_buffer: Option<(u64, f64)>,
+    concealment: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct VoiceMeasurements {
+    kbps: Option<u32>,
+    loss_pct: Option<f64>,
+    jitter_buffer_ms: Option<f64>,
+    concealed_samples: Option<u64>,
+}
+
+impl VoiceLaneRate {
+    fn sample(&mut self, current: VoiceCounterSample) -> VoiceMeasurements {
+        // A missing/unnegotiated source cannot bridge a prior stream's sample.
+        if current.id.is_empty() || current.ssrc == 0 {
+            *self = Self::default();
+            return self.measured;
+        }
+        self.measured = match self.previous.as_ref() {
+            Some(before) if before.id == current.id && before.ssrc == current.ssrc => {
+                // Native collection may be requested by both the UI ticker and
+                // a diagnostic export. Ignore a delayed older report entirely.
+                if before.timestamp > 0 && current.timestamp > 0
+                    && current.timestamp < before.timestamp {
+                    return VoiceMeasurements::default();
+                }
+                let elapsed = current.at.saturating_duration_since(before.at);
+                if before.timestamp > 0 && current.timestamp == before.timestamp {
+                    // A cached copy is not a new sample. Keep the last rate
+                    // only within the same bounded sampling age.
+                    return if elapsed <= Duration::from_secs(5) {
+                        self.measured
+                    } else {
+                        VoiceMeasurements::default()
+                    };
+                }
+                if current.bytes < before.bytes || elapsed > Duration::from_secs(5) {
+                    VoiceMeasurements::default()
+                } else if elapsed < Duration::from_millis(100) {
+                    return self.measured;
+                } else {
+                    let kbps = (before.bytes > 0 || current.bytes > 0)
+                        .then(|| ((current.bytes - before.bytes) as f64 * 8.0
+                            / elapsed.as_secs_f64() / 1000.0).round() as u32);
+                    let loss_pct = before.received.zip(current.received).and_then(|((old_rx, old_lost), (rx, lost))| {
+                        if old_lost < 0 || lost < 0 { return None; }
+                        let received = rx.checked_sub(old_rx)?;
+                        let lost = lost.checked_sub(old_lost)?;
+                        // RTP cumulative loss can decrease with late arrivals.
+                        // That interval isn't a reliable percentage.
+                        if lost < 0 { return None; }
+                        let total = received as f64 + lost as f64;
+                        (total > 0.0).then(|| lost as f64 * 100.0 / total)
+                    });
+                    let jitter_buffer_ms = before.jitter_buffer.zip(current.jitter_buffer).and_then(|((old_count, old_delay), (count, delay))| {
+                        let n = count.checked_sub(old_count)?;
+                        let d = delay - old_delay;
+                        let ms = d / n as f64 * 1000.0;
+                        (n > 0 && ms.is_finite() && ms > 0.0).then_some(ms)
+                    });
+                    let concealed_samples = before.concealment.zip(current.concealment).and_then(|((old_total, old_concealed), (total, concealed))| {
+                        // The wrapper defaults missing counters to zero. A
+                        // reported nonzero value is evidence that concealment
+                        // is available; don't assert healthy zero otherwise.
+                        if total <= old_total || old_concealed > old_total || concealed > total
+                            || (old_concealed == 0 && concealed == 0) {
+                            return None;
+                        }
+                        concealed.checked_sub(old_concealed)
+                    });
+                    VoiceMeasurements { kbps, loss_pct, jitter_buffer_ms, concealed_samples }
+                }
+            }
+            _ => VoiceMeasurements::default(),
+        };
+        self.previous = Some(current);
+        self.measured
+    }
+}
+
 impl EncoderRate {
     fn sample(&mut self, epoch: u32, id: &str, at: Instant, count: u32, seconds: f64) -> (Option<u32>, Option<f64>) {
         self.rate = match self.last.as_ref() {
@@ -317,6 +420,7 @@ pub struct PeerSession {
     last_allocation: Arc<Mutex<Option<ViewerBitrateAllocation>>>,
     share_epoch: Arc<AtomicU32>,
     sent_video_rate: Arc<Mutex<SentVideoRate>>,
+    voice_rate: Arc<Mutex<VoiceRate>>,
     remote_description_set: bool,
     making_offer: bool,
     pending_remote_ice: Vec<IceCandidatePayload>,
@@ -427,6 +531,10 @@ impl PeerSession {
                             continue;
                         }
                         let cb_opt = cb_for_task.read().ok().and_then(|g| g.clone());
+                        // A disconnected track may have been preempted while
+                        // looking up the global callback. Never feed an old
+                        // source into a callback installed by a new transport.
+                        if closed_for_task.load(Ordering::Acquire) { break; }
                         if let Some(cb) = cb_opt {
                             cb(
                                 &peer_for_task,
@@ -546,6 +654,7 @@ impl PeerSession {
             last_allocation,
             share_epoch,
             sent_video_rate: Arc::new(Mutex::new(SentVideoRate::default())),
+            voice_rate: Arc::new(Mutex::new(VoiceRate::default())),
             remote_description_set: false,
             making_offer: false,
             pending_remote_ice: Vec::new(),
@@ -1366,6 +1475,8 @@ impl PeerSession {
         let allocation = self.last_allocation();
         let viewer_preset = self.viewer_max_preset();
         let sent_rate = Arc::clone(&self.sent_video_rate);
+        let voice_rate = Arc::clone(&self.voice_rate);
+        let closed = Arc::clone(&self.closed);
         let share_epoch = Arc::clone(&self.share_epoch);
         let epoch = share_epoch.load(Ordering::Acquire);
         let generation = sent_rate.lock().ok().map(|rate| rate.generation);
@@ -1374,6 +1485,11 @@ impl PeerSession {
                 .await
                 .ok()?
                 .ok()?;
+            if closed.load(Ordering::Acquire) { return None; }
+            let mids = voice_mids(&pc);
+            let voice_transport = voice_rate.lock().ok().and_then(|mut rate| {
+                voice_transport_details(&stats, &mids, &mut rate, Instant::now())
+            });
             let outbound = video_outbound(&stats);
             let mut selected = selected_ice_route_details(&stats);
             let connection_type = selected.connection_type.to_owned();
@@ -1474,6 +1590,7 @@ impl PeerSession {
                 quality_state,
                 ice_route_details: selected.details,
                 encoder_details,
+                voice_transport,
             })
         }
     }
@@ -1669,6 +1786,167 @@ mod resolution_scale_tests {
         let small = VideoResolution { width: 640, height: 480 };
         assert_eq!(resolution_scale_for_preset(small, QualityPresetId::Ultra4k60), 1.0);
     }
+}
+
+/// MID fallback is permitted only for native transceivers whose actual
+/// sender/receiver track identity proved the lane. Never infer by m-line order.
+#[derive(Default)]
+struct VoiceMids {
+    tx: Option<String>,
+    rx: Option<(String, String)>,
+}
+
+fn one<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn voice_mids(pc: &PeerConnection) -> VoiceMids {
+    let transceivers = pc.transceivers();
+    let tx = one(transceivers.iter().filter_map(|tr| {
+        let MediaStreamTrack::Audio(track) = tr.sender().track()? else { return None; };
+        (track.id() == "voice").then(|| tr.mid()).flatten()
+    }));
+    let rx = one(transceivers.iter().filter_map(|tr| {
+        let receiver = tr.receiver();
+        let MediaStreamTrack::Audio(track) = receiver.track()? else { return None; };
+        let track_id = track.id();
+        let streams = receiver.stream_ids();
+        let share = track_id == "share-audio" || streams.iter().any(|id| id == "share-audio-stream");
+        let voice = track_id == "voice" || streams.iter().any(|id| id == "voice-stream");
+        (voice && !share).then(|| tr.mid().map(|mid| (mid, track_id))).flatten()
+    }));
+    VoiceMids { tx, rx }
+}
+
+fn voice_outbound<'a>(stats: &'a [RtcStats], mids: &VoiceMids) -> Option<&'a OutboundRtpStats> {
+    one(stats.iter().filter_map(|s| {
+        let RtcStats::OutboundRtp(ob) = s else { return None; };
+        if ob.stream.kind != "audio" { return None; }
+        let source = stats.iter().find_map(|s| match s {
+            RtcStats::MediaSource(src) if !ob.outbound.media_source_id.is_empty()
+                && src.rtc.id == ob.outbound.media_source_id && src.source.kind == "audio"
+                && !src.source.track_identifier.is_empty() => Some(src.source.track_identifier.as_str()),
+            _ => None,
+        });
+        let known_mid = mids.tx.as_deref().filter(|_| !ob.outbound.mid.is_empty());
+        // A contradictory known MID is ambiguous, not voice.
+        if known_mid.is_some_and(|mid| mid != ob.outbound.mid) { return None; }
+        match source {
+            Some("voice") => Some(ob),
+            Some(_) => None,
+            None if known_mid.is_some() => Some(ob),
+            None => None,
+        }
+    }))
+}
+
+fn voice_inbound<'a>(stats: &'a [RtcStats], mids: &VoiceMids) -> Option<&'a InboundRtpStats> {
+    one(stats.iter().filter_map(|s| {
+        let RtcStats::InboundRtp(ib) = s else { return None; };
+        if ib.stream.kind != "audio" || ib.inbound.track_identifier == "share-audio" { return None; }
+        let known_mid = mids.rx.as_ref().filter(|_| !ib.inbound.mid.is_empty());
+        if known_mid.is_some_and(|(mid, track)| mid != &ib.inbound.mid
+            || (!ib.inbound.track_identifier.is_empty() && track != &ib.inbound.track_identifier)) {
+            return None;
+        }
+        (ib.inbound.track_identifier == "voice" || known_mid.is_some()).then_some(ib)
+    }))
+}
+
+/// The only codec text allowed to leave this collector is a fixed enum.
+/// Missing fmtp/parameters in the SDK are unknown, not disabled.
+fn voice_codec(stats: &[RtcStats], codec_id: &str) -> (Option<VoiceCodecKind>, Option<bool>, Option<bool>) {
+    let codec = one(stats.iter().filter_map(|s| match s {
+        RtcStats::Codec(c) if !codec_id.is_empty() && c.rtc.id == codec_id => Some(&c.codec),
+        _ => None,
+    }));
+    let Some(codec) = codec else { return (None, None, None); };
+    let mime = codec.mime_type.to_ascii_lowercase();
+    if mime == "audio/opus" {
+        let flag = |name: &str| one(codec.sdp_fmtp_line.split(';').filter_map(|part| {
+            let (key, value) = part.trim().split_once('=')?;
+            key.trim().eq_ignore_ascii_case(name).then_some(match value.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            })
+        })).flatten();
+        (Some(VoiceCodecKind::Opus), flag("useinbandfec"), flag("usedtx"))
+    } else if mime.starts_with("audio/") && mime.len() > "audio/".len() {
+        (Some(VoiceCodecKind::Other), None, None)
+    } else {
+        (None, None, None)
+    }
+}
+
+fn voice_transport_details(stats: &[RtcStats], mids: &VoiceMids, rate: &mut VoiceRate, at: Instant) -> Option<VoiceTransportStats> {
+    let outbound = voice_outbound(stats, mids);
+    let inbound = voice_inbound(stats, mids);
+    let tx = if let Some(ob) = outbound {
+        rate.tx.sample(VoiceCounterSample {
+            id: ob.rtc.id.clone(), ssrc: ob.stream.ssrc, timestamp: ob.rtc.timestamp, at,
+            bytes: ob.sent.bytes_sent, received: None, jitter_buffer: None, concealment: None,
+        })
+    } else {
+        rate.tx = VoiceLaneRate::default();
+        VoiceMeasurements::default()
+    };
+    let rx = if let Some(ib) = inbound {
+        rate.rx.sample(VoiceCounterSample {
+            id: ib.rtc.id.clone(), ssrc: ib.stream.ssrc, timestamp: ib.rtc.timestamp, at,
+            bytes: ib.inbound.bytes_received,
+            // packetsLost is required for a live inbound RTP stream. Only use
+            // counter deltas after at least one packet was actually observed.
+            received: (ib.received.packets_received > 0).then_some((ib.received.packets_received, ib.received.packets_lost)),
+            jitter_buffer: (ib.inbound.jitter_buffer_emitted_count > 0
+                && ib.inbound.jitter_buffer_delay.is_finite() && ib.inbound.jitter_buffer_delay > 0.0)
+                .then_some((ib.inbound.jitter_buffer_emitted_count, ib.inbound.jitter_buffer_delay)),
+            concealment: (ib.inbound.total_samples_received > 0)
+                .then_some((ib.inbound.total_samples_received, ib.inbound.concealed_samples)),
+        })
+    } else {
+        rate.rx = VoiceLaneRate::default();
+        VoiceMeasurements::default()
+    };
+    if outbound.is_none() && inbound.is_none() { return None; }
+
+    // Audio sender's remote-inbound RTCP report must refer to that exact RTP
+    // stat ID (and SSRC if reported); never use a shared audio/video Rx report.
+    let remote = outbound.and_then(|ob| one(stats.iter().filter_map(|s| match s {
+        RtcStats::RemoteInboundRtp(r) if r.stream.kind == "audio"
+            && !ob.rtc.id.is_empty() && r.remote_inbound.local_id == ob.rtc.id
+            && (ob.outbound.remote_id.is_empty() || r.rtc.id == ob.outbound.remote_id)
+            && (r.stream.ssrc == 0 || ob.stream.ssrc == 0 || r.stream.ssrc == ob.stream.ssrc) => Some(&r.remote_inbound),
+        _ => None,
+    })));
+    let (tx_codec, tx_fec, tx_dtx) = outbound.map(|ob| voice_codec(stats, &ob.stream.codec_id)).unwrap_or_default();
+    let (rx_codec, rx_fec, rx_dtx) = inbound.map(|ib| voice_codec(stats, &ib.stream.codec_id)).unwrap_or_default();
+    let positive_ms = |seconds: f64| {
+        let ms = seconds * 1000.0;
+        (ms.is_finite() && ms > 0.0).then_some(ms)
+    };
+    Some(VoiceTransportStats {
+        tx_kbps: tx.kbps,
+        rx_kbps: rx.kbps,
+        // Zero optional RTCP fractionLost is indistinguishable from an absent
+        // field in this SDK. Do not label it as measured zero packet loss.
+        tx_loss_pct: remote.and_then(|r| (r.fraction_lost.is_finite()
+            && r.fraction_lost > 0.0 && r.fraction_lost <= 1.0).then_some(r.fraction_lost * 100.0)),
+        rx_loss_pct: rx.loss_pct,
+        tx_rtt_ms: remote.filter(|r| r.round_trip_time_measurements > 0)
+            .and_then(|r| positive_ms(r.round_trip_time)),
+        rx_jitter_ms: inbound.filter(|ib| ib.received.packets_received > 0)
+            .and_then(|ib| positive_ms(ib.received.jitter)),
+        rx_jitter_buffer_ms: rx.jitter_buffer_ms,
+        rx_concealed_samples: rx.concealed_samples,
+        tx_codec,
+        rx_codec,
+        tx_opus_fec_signaled: tx_fec,
+        rx_opus_fec_signaled: rx_fec,
+        tx_opus_dtx_signaled: tx_dtx,
+        rx_opus_dtx_signaled: rx_dtx,
+    })
 }
 
 fn video_outbound(stats: &[RtcStats]) -> Option<&OutboundRtpStats> {
@@ -1881,6 +2159,107 @@ fn selected_ice_route(stats: &[RtcStats]) -> (&'static str, u32) {
 mod stats_tests {
     use super::*;
 
+    fn voice_stats_fixture(second: bool) -> Vec<RtcStats> {
+        serde_json::from_value(serde_json::json!([
+            {"type":"codec","id":"opus-secret-fmtp","mimeType":"audio/opus","sdpFmtpLine":"minptime=10;useinbandfec=1;usedtx=0;x-private=secret-value"},
+            {"type":"media-source","id":"local-voice-secret","kind":"audio","trackIdentifier":"voice"},
+            {"type":"media-source","id":"local-share-secret","kind":"audio","trackIdentifier":"share-audio"},
+            {"type":"outbound-rtp","id":"tx-voice-secret","kind":"audio","ssrc":42,"mid":"voice-mid-secret","codecId":"opus-secret-fmtp","mediaSourceId":"local-voice-secret","remoteId":"remote-voice-secret","bytesSent":if second {8000} else {2000}},
+            {"type":"outbound-rtp","id":"tx-share","kind":"audio","ssrc":45,"mid":"share-mid","codecId":"opus-secret-fmtp","mediaSourceId":"local-share-secret","bytesSent":999999},
+            {"type":"inbound-rtp","id":"rx-voice-secret","kind":"audio","ssrc":44,"mid":"remote-voice-mid-secret","codecId":"opus-secret-fmtp","trackIdentifier":"voice","bytesReceived":if second {7000} else {2000},"packetsReceived":if second {197} else {100},"packetsLost":if second {5} else {2},"jitter":0.009,"jitterBufferDelay":if second {4.0} else {2.0},"jitterBufferEmittedCount":if second {200} else {100},"totalSamplesReceived":if second {2000} else {1000},"concealedSamples":if second {120} else {20}},
+            {"type":"inbound-rtp","id":"rx-share","kind":"audio","ssrc":46,"mid":"share-mid","trackIdentifier":"share-audio","bytesReceived":999999,"jitter":0.8,"packetsLost":1000},
+            {"type":"remote-inbound-rtp","id":"remote-voice-secret","kind":"audio","ssrc":42,"localId":"tx-voice-secret","roundTripTime":0.025,"roundTripTimeMeasurements":1,"fractionLost":0.015},
+            {"type":"remote-inbound-rtp","id":"other-remote","kind":"audio","ssrc":45,"localId":"tx-share","roundTripTime":0.6,"roundTripTimeMeasurements":1,"fractionLost":0.5},
+            {"type":"outbound-rtp","id":"video","kind":"video","ssrc":45,"bytesSent":999999}
+        ])).unwrap()
+    }
+
+    #[test]
+    fn voice_stats_use_exact_audio_lane_and_interval_not_share_or_transport() {
+        let t = Instant::now();
+        let mut rate = VoiceRate::default();
+        let mids = VoiceMids { tx: Some("voice-mid-secret".to_owned()), rx: Some(("remote-voice-mid-secret".to_owned(), "voice".to_owned())) };
+        let first = voice_transport_details(&voice_stats_fixture(false), &mids, &mut rate, t).unwrap();
+        assert_eq!(first.tx_kbps, None);
+        assert_eq!(first.rx_kbps, None);
+        assert_eq!(first.rx_loss_pct, None);
+        assert_eq!(first.rx_jitter_buffer_ms, None);
+        assert_eq!(first.tx_codec, Some(VoiceCodecKind::Opus));
+        assert_eq!(first.rx_codec, Some(VoiceCodecKind::Opus));
+        assert_eq!(first.tx_opus_fec_signaled, Some(true));
+        assert_eq!(first.rx_opus_dtx_signaled, Some(false));
+        let measured = voice_transport_details(&voice_stats_fixture(true), &mids, &mut rate, t + Duration::from_secs(1)).unwrap();
+        assert_eq!(measured.tx_kbps, Some(48));
+        assert_eq!(measured.rx_kbps, Some(40));
+        assert!((measured.tx_loss_pct.unwrap() - 1.5).abs() < 0.001);
+        assert_eq!(measured.rx_loss_pct, Some(3.0));
+        assert_eq!(measured.tx_rtt_ms, Some(25.0));
+        assert!((measured.rx_jitter_ms.unwrap() - 9.0).abs() < 0.001);
+        assert_eq!(measured.rx_jitter_buffer_ms, Some(20.0));
+        assert_eq!(measured.rx_concealed_samples, Some(100));
+        let serialized = serde_json::to_string(&measured).unwrap();
+        assert!(!serialized.contains("secret"), "voice diagnostic leaked identifier or raw fmtp");
+        assert!(serialized.contains("\"txCodec\":\"opus\""));
+        // A new SSRC/stat identity invalidates the interval even if bytes grow.
+        let mut changed = voice_stats_fixture(true);
+        if let RtcStats::OutboundRtp(ob) = &mut changed[3] { ob.stream.ssrc = 77; }
+        if let RtcStats::InboundRtp(ib) = &mut changed[5] { ib.stream.ssrc = 78; }
+        let reset = voice_transport_details(&changed, &mids, &mut rate, t + Duration::from_secs(2)).unwrap();
+        assert_eq!(reset.tx_kbps, None);
+        assert_eq!(reset.rx_jitter_buffer_ms, None);
+        assert_eq!(reset.rx_concealed_samples, None);
+        assert_eq!(reset.tx_loss_pct, None);
+    }
+
+    #[test]
+    fn voice_stats_use_validated_mid_only_if_track_metadata_does_not_conflict() {
+        let t = Instant::now();
+        let mut rate = VoiceRate::default();
+        let original: Vec<RtcStats> = serde_json::from_value(serde_json::json!([
+            {"type":"outbound-rtp","id":"tx","kind":"audio","ssrc":1,"mid":"1","bytesSent":100},
+            {"type":"inbound-rtp","id":"rx","kind":"audio","ssrc":2,"mid":"1"},
+            {"type":"outbound-rtp","id":"other","kind":"audio","ssrc":3,"mid":"2","bytesSent":999},
+            {"type":"inbound-rtp","id":"other-rx","kind":"audio","ssrc":4,"mid":"2"}
+        ])).unwrap();
+        assert!(voice_transport_details(&original, &VoiceMids::default(), &mut rate, t).is_none());
+        let mids = VoiceMids { tx: Some("1".to_owned()), rx: Some(("1".to_owned(), "remote-track".to_owned())) };
+        let selected = voice_transport_details(&original, &mids, &mut rate, t).unwrap();
+        assert_eq!(selected.tx_codec, None);
+        assert_eq!(selected.rx_jitter_ms, None);
+        assert_eq!(selected.rx_loss_pct, None);
+        let mut contradictory = original.clone();
+        if let RtcStats::OutboundRtp(ob) = &mut contradictory[0] { ob.outbound.media_source_id = "s".to_owned(); }
+        if let RtcStats::InboundRtp(ib) = &mut contradictory[1] { ib.inbound.track_identifier = "share-audio".to_owned(); }
+        contradictory.push(serde_json::from_value(serde_json::json!({"type":"media-source","id":"s","kind":"audio","trackIdentifier":"share-audio"})).unwrap());
+        assert!(voice_transport_details(&contradictory, &mids, &mut rate, t + Duration::from_secs(1)).is_none());
+        // Missing/contradictory window discarded earlier samples.
+        let again = voice_transport_details(&original, &mids, &mut rate, t + Duration::from_secs(2)).unwrap();
+        assert_eq!(again.tx_kbps, None);
+    }
+
+    #[test]
+    fn voice_rate_rejects_stale_cached_reports_and_counter_discontinuities() {
+        let t = Instant::now();
+        let mut lane = VoiceLaneRate::default();
+        let sample = |timestamp, seconds, bytes, received, lost| VoiceCounterSample {
+            id: "voice".to_owned(), ssrc: 1, timestamp, at: t + Duration::from_secs(seconds), bytes,
+            received: Some((received, lost)), jitter_buffer: None, concealment: None,
+        };
+        assert_eq!(lane.sample(sample(10, 0, 1000, 100, 2)).kbps, None);
+        assert_eq!(lane.sample(sample(11, 1, 2000, 200, 2)).kbps, Some(8));
+        // Same native timestamp is cached, not a fresh 0 kbps observation.
+        assert_eq!(lane.sample(sample(11, 2, 2000, 200, 2)).kbps, Some(8));
+        assert_eq!(lane.sample(sample(10, 2, 1000, 100, 2)).kbps, None);
+        // Late arrivals reduce cumulative RTP loss; avoid invented negative loss.
+        let late = lane.sample(sample(12, 3, 4000, 400, 1));
+        assert_eq!(late.kbps, Some(8));
+        assert_eq!(late.loss_pct, None);
+        assert_eq!(lane.sample(sample(12, 9, 4000, 400, 1)).kbps, None);
+        assert_eq!(lane.sample(sample(13, 10, 5000, 500, 1)).kbps, None);
+        // Counter reset on a still-identical stat must also rebaseline.
+        assert_eq!(lane.sample(sample(14, 11, 50, 1, 0)).kbps, None);
+    }
+
     #[test]
     fn ice_route_uses_selected_pair_not_succeeded_relay_probe() {
         let fixtures = serde_json::json!([
@@ -1954,6 +2333,7 @@ mod stats_tests {
         let summary: MediaStatsSummary = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(summary.ice_route_details, None);
         assert_eq!(summary.encoder_details, None);
+        assert_eq!(summary.voice_transport, None);
         assert_eq!(serde_json::to_value(summary).unwrap(), value);
     }
 

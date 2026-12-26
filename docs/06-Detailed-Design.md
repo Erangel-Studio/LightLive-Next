@@ -295,7 +295,7 @@ type WsEnvelope = {
 - **macOS / Windows 的超清原生尺寸**：`ultra_4k60` 保持屏幕原始宽高比，若实际 backing pixels 总数不超过 `3840×2160`、单轴不超过 `3840` 且编码尺寸向下对齐为偶数，则保留原生尺寸（例如 `3456×2234`）。超过任一上限仍按标准 4K 框等比缩小，不会上采样，也不是 5K/6K 预设。其他采集预设维持标准尺寸框；实际发送画质仍受接收者预设以及网络/编码器限制。 超清档优先保留原生尺寸和 60 FPS 目标：仍遵守码率上限及 WebRTC 拥塞控制，网络或编码器不足时可能丢帧或提高压缩率，不保证始终满帧或清晰无损；接收端更低的预设和明确的带宽限制优先。
 
 - **固定媒体轨道 `mid` 规划**：
-  - `voice`：Opus 48kHz 单声道、`48 kbps`、开启 `inbandfec=1`、External ADM 3A。
+  - `voice`：Opus 48kHz 单声道，目标参考 `48 kbps`（实际 Opus VBR 按内容和网络变化，不强制固定码率），协商 `inbandfec=1`。显式 WebRTC APM 在本机每个麦克风 10ms PCM 帧处理 AEC3 / NS / AGC2，并以实际原生播放混音作为 reverse reference；在设备真实声学延迟未测得时使用 AEC3 内部估计，不以 RTT 代替。共享声音独立轨道不经过麦克风 APM，设备切换/静音/离房重置处理状态。Mac 本机语音 I/O 走 AVAudioEngine，Windows 走 WinMM waveIn/waveOut；WASAPI Process Loopback 用于共享声音。
   - `share-audio`：Opus 48kHz 立体声、`128 kbps`、关闭 DTX、禁用语音侧 AGC/NS（保游戏/音乐原声保真）。
   - `screen`：优先硬件 H.264（Constrained Baseline / High 无 B 帧），双方均 `canDecodeHevc=true` 且选择 `high_1440p60` / `ultra_4k60` 时允许协商 HEVC；SDP 强制注入 RTP 扩展 `http://www.webrtc.org/experiments/rtp-hdrext/playout-delay` 且每帧附带 `min=0, max=0`。
 - **多观看者独立画质与公平预算（M5）**：

@@ -69,6 +69,7 @@ export interface AppStoreState {
   // Authoritative read-only projections from Rust core
   snapshot: AppUiSnapshot;
   audioLevels: AudioLevelsPayload;
+  audioLevelsReceivedAt: number | null;
   mediaStats: MediaStatsPayload | null;
 
   // App metadata & settings
@@ -179,6 +180,7 @@ const DEFAULT_PERMISSIONS: PermissionsState = {
 export const useAppStore = create<AppStoreState>((set, get) => ({
   snapshot: structuredClone(INITIAL_UI_SNAPSHOT),
   audioLevels: { ...DEFAULT_AUDIO_LEVELS, peerSpeaking: {} },
+  audioLevelsReceivedAt: null,
   mediaStats: null,
 
   appVersion: "1.0.0",
@@ -292,6 +294,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       || previousShare?.sourceDisplayId !== nextShare?.sourceDisplayId
       || (!prev.snapshot.localShare.hideLocalMirror && next.localShare.hideLocalMirror);
     const clearStats = roomChanged || phaseChanged || shareChanged || next.phase !== "active";
+    const micChanged = prev.snapshot.localVoice.muted !== next.localVoice.muted;
     const controlEnded =
       next.coord?.control.status !== "active" && next.coord?.control.status !== "paused";
     const enteredFocus = next.localControl.viewMode === "l3b_active";
@@ -311,7 +314,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       snapshot: next,
       waitingEntry: next.phase === "connecting" ? prev.waitingEntry : null,
       entryRequests: next.phase === "active" && !roomChanged ? prev.entryRequests : [],
-      audioLevels: clearStats ? { ...DEFAULT_AUDIO_LEVELS, peerSpeaking: {} } : prev.audioLevels,
+      audioLevels: clearStats ? { ...DEFAULT_AUDIO_LEVELS, peerSpeaking: {} }
+        : micChanged ? { ...DEFAULT_AUDIO_LEVELS, peerSpeaking: prev.audioLevels.peerSpeaking }
+        : prev.audioLevels,
+      audioLevelsReceivedAt: clearStats || micChanged ? null : prev.audioLevelsReceivedAt,
       mediaStats: clearStats ? null : prev.mediaStats,
       videoFrameAvailable: clearStats ? false : prev.videoFrameAvailable,
       revealedKey: shouldClearKey ? null : prev.revealedKey,
@@ -335,7 +341,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const snap = get().snapshot;
     if (snap.phase !== "active") return;
     if ((isTauriRuntime() || levels.roomSessionId !== undefined) && levels.roomSessionId !== snap.imgBaseUrl) return;
-    set({ audioLevels: levels });
+    set({ audioLevels: levels, audioLevelsReceivedAt: Date.now() });
   },
   setMediaStats: (stats) => {
     if (stats === null) { set({ mediaStats: null }); return; }
@@ -346,10 +352,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({ mediaStats: stats });
   },
   setSettings: (settings) =>
-    set({
+    set((state) => ({
       settings,
-      selectedPreset: settings.audio.defaultSharePreset,
-    }),
+      selectedPreset: state.settings.audio.defaultSharePreset === settings.audio.defaultSharePreset
+        ? state.selectedPreset
+        : settings.audio.defaultSharePreset,
+    })),
   setPermissions: (permissions) => set({ permissions }),
 
   setTheme: async (theme) => {
@@ -541,6 +549,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({
       snapshot: structuredClone(INITIAL_UI_SNAPSHOT),
       audioLevels: { selfRms: 0, selfSpeaking: false, peerSpeaking: {} },
+      audioLevelsReceivedAt: null,
       mediaStats: null,
       appVersion: "1.0.0",
       platform: "macos",

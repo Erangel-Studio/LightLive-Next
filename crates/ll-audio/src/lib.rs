@@ -51,6 +51,35 @@ impl NativeSpeakerPlayback {
         let mixer = pcm_playout::ClockedPcmOutput::start(move |pcm| output.play_pcm(pcm))?;
         Ok(Self { mixer })
     }
+
+    /// Observes final mixed, device-rendered/submitted 48 kHz mono PCM including
+    /// silence, only after it reaches the actual native playback path. The
+    /// callback runs on a playback worker, not a CoreAudio RT callback. It must
+    /// be nonblocking (e.g. bounded `try_send`) and is stopped/joined on drop.
+    /// The monotonic timestamp is source render on macOS, driver submission on
+    /// Windows. Neither is an acoustic render or complete stream delay estimate.
+    pub fn start_with_render_reference(
+        device_id: Option<&str>,
+        reference: impl FnMut(&[i16], std::time::Instant) + Send + 'static,
+    ) -> Result<Self, String> {
+        let reference: pcm_playout::RenderReferenceCallback = Box::new(reference);
+        #[cfg(target_os = "macos")]
+        let mixer = {
+            let output = mac_io::MacSpeakerPlayback::start_with_render_reference(device_id)?;
+            let mut reference = reference;
+            pcm_playout::ClockedPcmOutput::start(move |pcm| {
+                output.play_pcm(pcm);
+                output.drain_render_reference(&mut reference);
+            })?
+        };
+        #[cfg(target_os = "windows")]
+        let mixer = {
+            let output =
+                win_io::WinSpeakerPlayback::start_with_render_reference(device_id, reference)?;
+            pcm_playout::ClockedPcmOutput::start(move |pcm| output.play_pcm(pcm))?
+        };
+        Ok(Self { mixer })
+    }
     pub fn play_peer_pcm(&self, peer_id: &str, samples: &[i16]) -> bool {
         self.mixer.push(peer_id, samples)
     }

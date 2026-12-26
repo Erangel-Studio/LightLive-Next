@@ -36,7 +36,7 @@
 | **1. 桌面应用壳** | **Tauri v2**（Rust 单核心 + 系统 WebView2 / WKWebView 纯 UI 壳） | 安装包 ~25–35 MB、冷启 < 450 ms、关窗全毁；WebView 不碰麦克风/录屏/指针锁，双端零核心能力分裂 |
 | **2. 前端 UI 层** | **React 19 + TypeScript + Vite + Zustand + Radix UI Primitives + `lucide-react` + `tokens.css`** | 零损耗直连阶段 4 AI-Native 设计规范；Radix 无样式原语开箱实现 WCAG 2.2 AA 焦点与键盘导航 |
 | **3. 音视频与 P2P 唯一内核** | **预编译原生 `libwebrtc`**（Rust `libwebrtc` crate，自动拉取 Win x64 / Mac arm64 静态库，纯 P2P 不绑第三方服务端） | 免本地编译 C++；开箱复用 Google 十年打磨的 3A、ICE/TURN 穿透、N/A/I/Apple 硬编硬解、GCC 拥塞控制与双观看者独立码控；配 `playout_delay=0` 实现游戏级低延迟；单连接承载全业务 |
-| **4. 防回声音频采集与路由** | **Win WASAPI（Process Loopback 排自身）** + **Mac CoreAudio / SCK 15.2+ 单应用音** + Rust 10ms 混音 → `libwebrtc` External ADM 3A | 硬件级排除轻播自身队友语音防回声；每成员 0–200% 独立调音、共享音分路控音、热插拔 `<20ms` 原子切输出 |
+| **4. 防回声音频采集与路由** | **Win WinMM 语音 I/O / WASAPI Process Loopback** + **Mac CoreAudio / SCK 单应用音** + Rust 10ms 混音 → 显式 `libwebrtc` APM（AEC3/NS/AGC2） | 硬件级排除轻播自身队友语音防回声；每成员 0–200% 独立调音、共享音分路控音、热插拔 `<20ms` 原子切输出 |
 | **5. 屏幕采集与窗口内渲染** | **采集**：Win `WGC/DXGI` · Mac `ScreenCaptureKit`（含预览缩略图与多屏坐标）<br>**渲染**：**WebView 内 `WebCodecs VideoDecoder → <canvas>` 硬件解码**（Rust 仅传压缩后 H.264/HEVC 帧 ≤ 1.5 MB/s） | **最省事且最稳**：无需折腾透明窗与原生图形层，缩放/全屏/白黑肤/320px 抽屉/弹窗 100% DOM 严丝合缝零闪烁，4K60 硬解上屏仅 4–8 ms |
 | **6. 安全远控与原生输入** | **急停热键**：复用 **`tauri-plugin-global-shortcut`**（Fail-Closed）<br>**控制端鼠标锁**：复用 **Tauri `set_cursor_grab`** + 原生 `dx/dy` 增量<br>**被控端键鼠注入**：**~400 行 Rust 薄封装直调 `SendInput` / `CGEventPost`**（借鉴 RustDesk 键码表与旧版实践，不用 `enigo` 黑盒）<br>**安全守卫**：移植旧版验证过的纯 Rust **`RemoteGuard`** + Tauri 34px 非抢焦置顶胶囊<br>**V3 手柄**：复用 **`gilrs`**（采集）+ **`vigem-client`**（Win 被控注入） | 标准件 100% 复用成熟 Rust crate，核心注入层保持 ~400 行透明可控，彻底规避黑盒库在双屏负坐标、游戏 Scancode 与零卡键追踪上的暗坑 |
 | **7. 云端信令与 NAT 穿透** | **唯一 1 套 Cloudflare 免费全家桶**：Workers Free + **Durable Objects（WebSocket Hibernation）** + **Realtime TURN（1 TB/月免费）** | **¥0 / 月、零运维**；国内家用宽带 80%–90% 走国内 P2P 直连（15–40 ms），少数打洞失败由免费 1 TB TURN 兜底；客户端高级设置留自定义信令/TURN 扩展口 |
@@ -99,7 +99,7 @@ flowchart TB
             RoomCtrl["房间状态机与安全底座<br/>Argon2id+HKDF 密钥派生 / WSS 信令客户端 / 聊天内存管控 / 脱敏诊断"]
             AudioIO["原生音频与防回声路由<br/>Win WASAPI(排自身环回) · Mac CoreAudio/SCK 15.2+ 单应用音 / 10ms 混音 / 电平环"]
             ScreenCap["屏幕 / 窗口采集器<br/>Win WGC/DXGI · Mac ScreenCaptureKit（缩略图预览 / 单屏坐标 / 防套娃检测）"]
-            WebRTC["预编译原生 libwebrtc 引擎（进程内统一媒体与传输栈）<br/>External ADM 3A · Opus · 硬编硬解 · GCC/NACK/FEC · playout_delay=0<br/>每队友唯一 P2P 连接：语音 RTP + 共享音 RTP + 视频 RTP + 聊天/远控/文件 SCTP"]
+            WebRTC["预编译原生 libwebrtc 引擎（进程内统一媒体与传输栈）<br/>显式 WebRTC APM 3A · Opus · 硬编硬解 · GCC/NACK/FEC · playout_delay=0<br/>每队友唯一 P2P 连接：语音 RTP + 共享音 RTP + 视频 RTP + 聊天/远控/文件 SCTP"]
             RemoteGuard["RemoteGuard 安全守卫与原生输入<br/>原生 Raw Input 相对鼠标 / 急停 Fail-Closed / 2s 看门狗 / 锁屏监听 / 单屏钳制 / 零卡键注入"]
         end
 

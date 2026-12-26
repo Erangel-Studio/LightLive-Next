@@ -582,12 +582,35 @@ impl WindowBoundsSetting {
     }
 }
 
+/// Local microphone preferences, not a claim that the DSP is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VoiceProcessingSettings {
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
+    pub automatic_gain: bool,
+    pub input_gain_percent: u16,
+}
+
+impl Default for VoiceProcessingSettings {
+    fn default() -> Self {
+        Self {
+            echo_cancellation: true,
+            noise_suppression: true,
+            automatic_gain: true,
+            input_gain_percent: 100,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioSettings {
     pub preferred_input_id: Option<String>,
     pub preferred_output_id: Option<String>,
     pub default_share_preset: QualityPresetId,
+    #[serde(default)]
+    pub voice_processing: VoiceProcessingSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -774,6 +797,39 @@ pub struct MediaEncoderDetails {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VoiceTransportStats {
+    /// Voice RTP for the selected peer, not the room aggregate, video or shared
+    /// application audio. None means unavailable/unproven (not zero).
+    pub tx_kbps: Option<u32>,
+    pub rx_kbps: Option<u32>,
+    pub tx_loss_pct: Option<f64>,
+    pub rx_loss_pct: Option<f64>,
+    pub tx_rtt_ms: Option<f64>,
+    pub rx_jitter_ms: Option<f64>,
+    /// Average playout-buffer delay over the most recent measured interval.
+    pub rx_jitter_buffer_ms: Option<f64>,
+    /// Samples concealed by the receiving decoder in the measured interval.
+    pub rx_concealed_samples: Option<u64>,
+    pub tx_codec: Option<VoiceCodecKind>,
+    pub rx_codec: Option<VoiceCodecKind>,
+    /// Explicit values in selected Opus codec's negotiated fmtp. This is
+    /// signaling evidence, not proof that every RTP packet uses FEC/DTX.
+    pub tx_opus_fec_signaled: Option<bool>,
+    pub rx_opus_fec_signaled: Option<bool>,
+    pub tx_opus_dtx_signaled: Option<bool>,
+    pub rx_opus_dtx_signaled: Option<bool>,
+}
+
+/// Allowlisted codec family only; never export arbitrary SDP/codec strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCodecKind {
+    Opus,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MediaStatsSummary {
     pub preset: QualityPresetId,
     pub connection_type: String,
@@ -788,6 +844,8 @@ pub struct MediaStatsSummary {
     pub ice_route_details: Option<MediaIceRouteDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_details: Option<MediaEncoderDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_transport: Option<VoiceTransportStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -797,6 +855,23 @@ pub struct DiagTimelineEntry {
     pub level: String,
     pub event: String,
     pub code: Option<String>,
+}
+
+/// Only numeric/boolean local DSP telemetry; never raw PCM or a device identifier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDspSummary {
+    pub aec_active: bool,
+    pub ns_active: bool,
+    pub agc_active: bool,
+    pub raw_rms: f32,
+    pub processed_rms: f32,
+    pub processing_ms: f64,
+    pub clipped_samples: u16,
+    pub render_reference: bool,
+    pub delay_known: bool,
+    pub capture_dropped: u64,
+    pub degraded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -818,6 +893,8 @@ pub struct DiagnosticReport {
     pub aec_active: bool,
     pub ns_active: bool,
     pub agc_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_processing: Option<VoiceDspSummary>,
     pub output_switched_count: u32,
     pub media: Option<MediaStatsSummary>,
     pub timeline: Vec<DiagTimelineEntry>,

@@ -68,10 +68,7 @@ export function SettingsHelpModal() {
   const handleDefaultPresetChange = async (preset: QualityPresetId) => {
     try {
       const next = await ipcClient.settingsUpdate({
-        audio: {
-          ...settings.audio,
-          defaultSharePreset: preset,
-        },
+        audio: { defaultSharePreset: preset },
       });
       setSettings(next);
       showToast("默认共享画质已保存", "success");

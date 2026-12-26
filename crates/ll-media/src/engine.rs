@@ -92,9 +92,12 @@ impl MediaEngine {
         let factory = PeerConnectionFactory::with_zero_playout_delay();
         let audio_source = NativeAudioSource::new(
             AudioSourceOptions {
-                echo_cancellation: true,
-                noise_suppression: true,
-                auto_gain_control: true,
+                // Native microphone PCM already passes the explicit, shared
+                // APM with its real render reference before reaching this source.
+                // Disable channel-side options to avoid duplicate processing.
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
             },
             48_000,
             1,
@@ -1785,6 +1788,30 @@ mod tests {
         }
         let v = voice.load(Ordering::Acquire);
         let s = share.load(Ordering::Acquire);
+        // Inspect real negotiated RTP, not just SDP strings or synthetic
+        // stats. Voice and share audio use simultaneous independent tracks.
+        let initial_a = engine_a.collect_stats().await.unwrap().voice_transport.unwrap();
+        let initial_b = engine_b.collect_stats().await.unwrap().voice_transport.unwrap();
+        assert_eq!(initial_a.tx_codec, Some(ll_proto::VoiceCodecKind::Opus));
+        assert_eq!(initial_b.rx_codec, Some(ll_proto::VoiceCodecKind::Opus));
+        assert_eq!(initial_a.tx_opus_fec_signaled, Some(true));
+        assert_eq!(initial_b.rx_opus_fec_signaled, Some(true));
+        eprintln!("voice Opus signaling: tx FEC={:?} DTX={:?}, rx FEC={:?} DTX={:?}",
+            initial_a.tx_opus_fec_signaled, initial_a.tx_opus_dtx_signaled,
+            initial_b.rx_opus_fec_signaled, initial_b.rx_opus_dtx_signaled);
+        for seq in 0..60 {
+            let frame: Vec<i16> = (0..480).map(|i| {
+                (f64::sin((seq * 480 + i) as f64 * 700.0 * std::f64::consts::TAU / 48000.0) * 10000.0) as i16
+            }).collect();
+            engine_a.push_mic_audio_frame(&frame).await;
+            engine_a.push_share_audio_frame(&frame).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats_a = engine_a.collect_stats().await.unwrap().voice_transport.unwrap();
+        let stats_b = engine_b.collect_stats().await.unwrap().voice_transport.unwrap();
+        assert!(stats_a.tx_kbps.is_some_and(|kbps| kbps > 0), "voice send rate unavailable: {stats_a:?}");
+        assert!(stats_b.rx_kbps.is_some_and(|kbps| kbps > 0), "voice receive rate unavailable: {stats_b:?}");
+        eprintln!("voice RTP measured send={:?} kbps receive={:?} kbps", stats_a.tx_kbps, stats_b.rx_kbps);
         engine_a.shutdown_all().await;
         engine_b.shutdown_all().await;
         h1.abort();

@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use ll_proto::ports::AudioDeviceInfo;
 
@@ -388,17 +389,29 @@ impl Drop for WinMicCapture {
 
 /// Live Windows speaker playback stream (`waveOut`, 48 kHz mono 16-bit 10ms frames).
 pub struct WinSpeakerPlayback {
-    tx: Option<mpsc::SyncSender<Vec<i16>>>,
+    tx: Option<mpsc::SyncSender<[i16; AUDIO_FRAME_SAMPLES]>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WinSpeakerPlayback {
     pub fn start(device_id: Option<&str>) -> Result<Self, String> {
+        Self::start_inner(device_id, None)
+    }
+    pub(crate) fn start_with_render_reference(
+        device_id: Option<&str>,
+        callback: crate::pcm_playout::RenderReferenceCallback,
+    ) -> Result<Self, String> {
+        Self::start_inner(device_id, Some(callback))
+    }
+    fn start_inner(
+        device_id: Option<&str>,
+        mut reference: Option<crate::pcm_playout::RenderReferenceCallback>,
+    ) -> Result<Self, String> {
         let dev_idx = parse_device_id(device_id, "winmm-out-", "wasapi-default-render")?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
-        let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(16);
+        let (tx, rx) = mpsc::sync_channel::<[i16; AUDIO_FRAME_SAMPLES]>(16);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let handle = thread::Builder::new()
@@ -478,19 +491,26 @@ impl WinSpeakerPlayback {
                             prepared[i] = false;
                         }
 
-                        let copy_len = pcm.len().min(AUDIO_FRAME_SAMPLES);
-                        buffers[i][..copy_len].copy_from_slice(&pcm[..copy_len]);
-                        if copy_len < AUDIO_FRAME_SAMPLES {
-                            buffers[i][copy_len..].fill(0);
-                        }
+                        buffers[i].copy_from_slice(&pcm);
                         headers[i].lp_data = buffers[i].as_mut_ptr() as *mut u8;
-                        headers[i].dw_buffer_length = (copy_len * 2) as u32;
+                        headers[i].dw_buffer_length = byte_len;
                         headers[i].dw_flags = 0;
 
                         if waveOutPrepareHeader(hwo, &mut headers[i], hdr_size) == MMSYSERR_NOERROR
                         {
                             prepared[i] = true;
-                            let _ = waveOutWrite(hwo, &mut headers[i], hdr_size);
+                            if waveOutWrite(hwo, &mut headers[i], hdr_size) == MMSYSERR_NOERROR {
+                                if let Some(callback) = reference.as_mut() {
+                                    // Reference only driver-accepted PCM (not
+                                    // pending or dropped Rust queue frames).
+                                    // Timestamp is submission, not acoustic render.
+                                    crate::pcm_playout::dispatch_render_reference(
+                                        callback,
+                                        &pcm,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -526,11 +546,11 @@ impl WinSpeakerPlayback {
 
     /// Enqueues a 10ms mono 48 kHz PCM frame for non-blocking speaker playback.
     pub fn play_pcm(&self, samples: &[i16]) {
-        if samples.is_empty() {
+        let Ok(frame) = <[i16; AUDIO_FRAME_SAMPLES]>::try_from(samples) else {
             return;
-        }
+        };
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(samples.to_vec());
+            let _ = tx.try_send(frame);
         }
     }
 }

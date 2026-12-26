@@ -811,6 +811,7 @@ pub async fn audio_set_muted(
     muted: bool,
 ) -> Result<AppUiSnapshot, LlError> {
     let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    runtime.stop_mic_test();
     if runtime.real_media.is_some() && !muted {
         if runtime.ui_snapshot().phase != RoomPhase::Active {
             return Err(LlError::new(ErrorCode::InvalidState));
@@ -849,6 +850,102 @@ pub async fn audio_list_devices(
     runtime.audio.list_devices().await
 }
 
+/// Explicit, local-only microphone meter, never connected to the media engine.
+#[tauri::command]
+pub async fn audio_mic_test_start(runtime: State<'_, Arc<AppRuntime>>) -> Result<crate::mic_test::MicTestSnapshot, LlError> {
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    if !runtime.mic_muted.load(Ordering::Acquire)
+        || !matches!(runtime.ui_snapshot().phase, RoomPhase::Active | RoomPhase::Lobby) {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    let native = runtime.native_audio.as_ref().filter(|_| runtime.real_media.is_some())
+        .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    let request = runtime.mic_test_request_generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    // Do not call audio.set_muted(false) or ever create a network sender here.
+    use ll_audio::AudioOsBackend;
+    native.backend().ensure_mic_permission()?;
+    if runtime.mic_test_request_generation.load(Ordering::Acquire) != request
+        || !runtime.mic_muted.load(Ordering::Acquire)
+        || !matches!(runtime.ui_snapshot().phase, RoomPhase::Active | RoomPhase::Lobby) {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    let input_id = runtime.settings.read().map_err(|_| LlError::new(ErrorCode::Internal))?.audio.preferred_input_id.clone();
+    runtime.mic_test.start(input_id.as_deref())?;
+    // A close/leave while native startup ran must not leave the microphone open.
+    if runtime.mic_test_request_generation.load(Ordering::Acquire) != request {
+        runtime.mic_test.stop();
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    Ok(runtime.mic_test.snapshot())
+}
+
+#[tauri::command]
+pub fn audio_mic_test_stop(runtime: State<'_, Arc<AppRuntime>>) -> crate::mic_test::MicTestSnapshot {
+    runtime.stop_mic_test();
+    runtime.mic_test.snapshot()
+}
+
+#[tauri::command]
+pub fn audio_mic_test_status(runtime: State<'_, Arc<AppRuntime>>) -> crate::mic_test::MicTestSnapshot {
+    runtime.mic_test.snapshot()
+}
+
+/// Quiet, short synthetic output check, local only. No microphone or media track.
+#[tauri::command]
+pub async fn audio_speaker_test(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), LlError> {
+    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    let snap = runtime.ui_snapshot();
+    if runtime.real_media.is_none() || !runtime.mic_muted.load(Ordering::Acquire)
+        || runtime.mic_test.snapshot().running || !matches!(snap.phase, RoomPhase::Active | RoomPhase::Lobby)
+        || snap.coord.as_ref().is_some_and(|coord| coord.share.status == ShareCoordStatus::Active) {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let room = *runtime.room_generation.borrow();
+        let device = runtime.settings.read().map_err(|_| LlError::new(ErrorCode::Internal))?.audio.preferred_output_id.clone();
+        let temporary = if snap.phase == RoomPhase::Lobby {
+            Some(ll_audio::NativeSpeakerPlayback::start(device.as_deref())
+                .map_err(|_| LlError::new(ErrorCode::AudioOutSwitchFail))?)
+        } else { None };
+        let source = "local-speaker-test";
+        let mut result = Ok(());
+        for frame_index in 0..30 {
+            if *runtime.room_generation.borrow() != room || !runtime.mic_muted.load(Ordering::Acquire) {
+                result = Err(LlError::new(ErrorCode::InvalidState));
+                break;
+            }
+            let frame = speaker_test_frame(frame_index);
+            let queued = if let Some(output) = temporary.as_ref() {
+                output.play_peer_pcm(source, &frame)
+            } else {
+                runtime.native_speaker.lock().ok().and_then(|output| output.as_ref().map(|output| output.play_peer_pcm(source, &frame))).unwrap_or(false)
+            };
+            if !queued { result = Err(LlError::new(ErrorCode::AudioOutSwitchFail)); break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if result.is_ok() { tokio::time::sleep(std::time::Duration::from_millis(80)).await; }
+        if let Some(output) = temporary.as_ref() { output.clear_peer(source); }
+        else if let Ok(output) = runtime.native_speaker.lock() {
+            if let Some(output) = output.as_ref() { output.clear_peer(source); }
+        }
+        result
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    Err(LlError::new(ErrorCode::InvalidState))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn speaker_test_frame(frame_index: usize) -> [i16; 480] {
+    let mut pcm = [0; 480];
+    for (i, sample) in pcm.iter_mut().enumerate() {
+        let n = frame_index * 480 + i;
+        let envelope = (n as f32 / 480.0).min((14_399usize.saturating_sub(n)) as f32 / 480.0).clamp(0.0, 1.0);
+        *sample = ((n as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * envelope * 3_900.0).round() as i16;
+    }
+    pcm
+}
+
 #[tauri::command]
 pub async fn audio_set_devices(
     runtime: State<'_, Arc<AppRuntime>>,
@@ -857,6 +954,7 @@ pub async fn audio_set_devices(
     mac_app_pid: Option<u32>,
 ) -> Result<(), LlError> {
     let _operation=runtime.room_op.try_lock().map_err(|_|LlError::new(ErrorCode::InvalidState))?;
+    runtime.stop_mic_test();
     if let Some(id)=input_id {
         let candidate=if id.is_empty(){None}else{Some(id)};
         let old=runtime.settings.read().map(|s|s.audio.preferred_input_id.clone()).map_err(|_|LlError::new(ErrorCode::Internal))?;

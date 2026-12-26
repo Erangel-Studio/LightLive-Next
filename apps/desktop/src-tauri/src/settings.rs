@@ -22,6 +22,16 @@ pub struct PartialAudioSettings {
     pub preferred_input_id: Option<Option<String>>,
     pub preferred_output_id: Option<Option<String>>,
     pub default_share_preset: Option<QualityPresetId>,
+    pub voice_processing: Option<PartialVoiceProcessingSettings>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialVoiceProcessingSettings {
+    pub echo_cancellation: Option<bool>,
+    pub noise_suppression: Option<bool>,
+    pub automatic_gain: Option<bool>,
+    pub input_gain_percent: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -151,6 +161,13 @@ pub fn apply_partial_settings(target: &mut LocalSettings, patch: PartialLocalSet
         if let Some(preset) = audio.default_share_preset {
             target.audio.default_share_preset = preset;
         }
+        if let Some(voice) = audio.voice_processing {
+            let current = &mut target.audio.voice_processing;
+            if let Some(value) = voice.echo_cancellation { current.echo_cancellation = value; }
+            if let Some(value) = voice.noise_suppression { current.noise_suppression = value; }
+            if let Some(value) = voice.automatic_gain { current.automatic_gain = value; }
+            if let Some(value) = voice.input_gain_percent { current.input_gain_percent = value; }
+        }
     }
     if let Some(adv) = patch.advanced {
         if let Some(sig) = adv.custom_signaling_url {
@@ -176,6 +193,8 @@ pub fn apply_partial_settings(target: &mut LocalSettings, patch: PartialLocalSet
 
 fn sanitize_settings(settings: &mut LocalSettings) {
     settings.schema_version = 1;
+    settings.audio.voice_processing.input_gain_percent =
+        settings.audio.voice_processing.input_gain_percent.min(200);
     let trimmed = settings.self_nickname.trim();
     settings.self_nickname = trimmed.chars().take(MAX_NICKNAME_CHARS).collect();
     if let Some(ref mut url) = settings.advanced.custom_signaling_url {
@@ -309,6 +328,45 @@ mod tests {
         assert_eq!(reloaded.updater.skipped_version.as_deref(), Some("1.0.1"));
         assert_eq!(reloaded.updater.snooze_until_ms, 123456);
 
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_audio_preferences_and_voice_processing_patch_roundtrip() {
+        let path = tmp_settings_path("voice");
+        let mut legacy = serde_json::to_value(LocalSettings::default()).unwrap();
+        let audio = legacy["audio"].as_object_mut().unwrap();
+        audio.remove("voiceProcessing");
+        audio.insert("preferredInputId".into(), serde_json::json!("selected-mic"));
+        audio.insert("preferredOutputId".into(), serde_json::json!("selected-speaker"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut loaded = load_settings(&path);
+        assert_eq!(loaded.audio.preferred_input_id.as_deref(), Some("selected-mic"));
+        assert_eq!(loaded.audio.preferred_output_id.as_deref(), Some("selected-speaker"));
+        assert_eq!(loaded.audio.voice_processing, ll_proto::VoiceProcessingSettings::default());
+
+        let patch: PartialLocalSettings = serde_json::from_value(serde_json::json!({
+            "audio": {"voiceProcessing": {"echoCancellation": false,
+                "noiseSuppression": true, "automaticGain": false, "inputGainPercent": 350}}
+        })).unwrap();
+        let share_preset = loaded.audio.default_share_preset;
+        apply_partial_settings(&mut loaded, patch);
+        assert_eq!(loaded.audio.voice_processing, ll_proto::VoiceProcessingSettings {
+            echo_cancellation: false, noise_suppression: true,
+            automatic_gain: false, input_gain_percent: 200,
+        });
+        assert_eq!(loaded.audio.default_share_preset, share_preset);
+        assert_eq!(loaded.audio.preferred_input_id.as_deref(), Some("selected-mic"));
+        assert_eq!(loaded.audio.preferred_output_id.as_deref(), Some("selected-speaker"));
+        let partial = serde_json::from_value(serde_json::json!({"audio":{"voiceProcessing":{"noiseSuppression":false}}})).unwrap();
+        apply_partial_settings(&mut loaded, partial);
+        assert_eq!(loaded.audio.voice_processing, ll_proto::VoiceProcessingSettings {
+            echo_cancellation: false, noise_suppression: false,
+            automatic_gain: false, input_gain_percent: 200,
+        });
+        save_settings_atomic(&path, &loaded).unwrap();
+        assert_eq!(load_settings(&path), loaded);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

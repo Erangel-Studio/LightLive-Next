@@ -8,12 +8,13 @@
 #import <pthread.h>
 #include <stdint.h>
 #include <math.h>
+#include <time.h>
 
 typedef void (*LLPCMCallback)(uintptr_t, const int16_t *, size_t);
 typedef void (*LLEndCallback)(uintptr_t);
 typedef void (*LLAppCallback)(uintptr_t, uint32_t, const char *);
 
-enum { LL_FRAME = 480, LL_RING = 8 * LL_FRAME };
+enum { LL_FRAME = 480, LL_RING = 8 * LL_FRAME, LL_REFERENCE_FRAMES = 8 };
 
 static void ll_error(char *dst, size_t cap, NSString *message) {
     if (!dst || !cap) return;
@@ -177,17 +178,51 @@ void ll_mac_mic_stop(void *handle) {
     os_unfair_lock _lock;
     float _ring[LL_RING];
     size_t _readIndex, _count;
+    BOOL _referenceEnabled;
+    // Only the source render callback writes the partial frame. Completed frames
+    // are published under a separate try-lock; never wait on the audio thread.
+    int16_t _referencePartial[LL_FRAME];
+    size_t _referenceUsed;
+    os_unfair_lock _referenceLock;
+    int16_t _referenceFrames[LL_REFERENCE_FRAMES][LL_FRAME];
+    uint64_t _referenceTimes[LL_REFERENCE_FRAMES];
+    size_t _referenceRead, _referenceCount;
 }
 @property(nonatomic,strong) AVAudioEngine *engine;
 @end
 @implementation LLSpeaker
 @end
 
-void *ll_mac_spk_start(uint32_t device, char *error, size_t cap) {
+// Source-render timestamp, not acoustic output timestamp. It is measured when
+// the final mixed PCM leaves our source node, before downstream OS/hardware I/O.
+static void ll_record_render_reference(LLSpeaker *speaker, const float *samples, size_t count) {
+    if (!speaker || !speaker->_referenceEnabled) return;
+    for (size_t i = 0; i < count; ++i) {
+        // Every source sample is exact i16 / 32768 or zero. Conversion restores
+        // the original PCM and includes underrun/lock-contention silence.
+        speaker->_referencePartial[speaker->_referenceUsed++] = (int16_t)(samples[i] * 32768.0f);
+        if (speaker->_referenceUsed != LL_FRAME) continue;
+        speaker->_referenceUsed = 0;
+        if (!os_unfair_lock_trylock(&speaker->_referenceLock)) continue;
+        if (speaker->_referenceCount == LL_REFERENCE_FRAMES) {
+            speaker->_referenceRead = (speaker->_referenceRead + 1) % LL_REFERENCE_FRAMES;
+            speaker->_referenceCount--;
+        }
+        size_t index = (speaker->_referenceRead + speaker->_referenceCount) % LL_REFERENCE_FRAMES;
+        memcpy(speaker->_referenceFrames[index], speaker->_referencePartial, sizeof(speaker->_referencePartial));
+        speaker->_referenceTimes[index] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        speaker->_referenceCount++;
+        os_unfair_lock_unlock(&speaker->_referenceLock);
+    }
+}
+
+void *ll_mac_spk_start(uint32_t device, int referenceEnabled, char *error, size_t cap) {
     @autoreleasepool {
         @try {
             LLSpeaker *speaker = [LLSpeaker new];
             speaker->_lock = OS_UNFAIR_LOCK_INIT;
+            speaker->_referenceLock = OS_UNFAIR_LOCK_INIT;
+            speaker->_referenceEnabled = referenceEnabled != 0;
             speaker.engine = [AVAudioEngine new];
             if (!ll_set_device(speaker.engine.outputNode, device, error, cap)) return NULL;
             AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
@@ -206,6 +241,9 @@ void *ll_mac_spk_start(uint32_t device, char *error, size_t cap) {
                     memset(samples, 0, n * sizeof(float));
                     if (!spk || !os_unfair_lock_trylock(&spk->_lock)) {
                         *isSilence = YES;
+                        // The source actually rendered zeros; do not report the
+                        // originally queued PCM as played on an underrun.
+                        ll_record_render_reference(spk, samples, n);
                         return noErr;
                     }
                     size_t available = MIN(n, spk->_count);
@@ -216,6 +254,7 @@ void *ll_mac_spk_start(uint32_t device, char *error, size_t cap) {
                     spk->_count -= available;
                     os_unfair_lock_unlock(&spk->_lock);
                     *isSilence = available == 0;
+                    ll_record_render_reference(spk, samples, n);
                     return noErr;
                 }];
             [speaker.engine attachNode:source];
@@ -250,6 +289,28 @@ void ll_mac_spk_push(void *handle, const int16_t *samples, size_t count) {
     speaker->_count += count;
     os_unfair_lock_unlock(&speaker->_lock);
 }
+// Called only by the playout worker. Returns at most one frame with the age
+// of its source-render timestamp, without touching the actual audio queue.
+int ll_mac_spk_pop_reference(void *handle, int16_t *samples, size_t count, uint64_t *ageNs) {
+    if (!handle || !samples || count != LL_FRAME || !ageNs) return 0;
+    LLSpeaker *speaker = (__bridge LLSpeaker *)handle;
+    if (!speaker->_referenceEnabled) return 0;
+    os_unfair_lock_lock(&speaker->_referenceLock);
+    if (!speaker->_referenceCount) {
+        os_unfair_lock_unlock(&speaker->_referenceLock);
+        return 0;
+    }
+    size_t index = speaker->_referenceRead;
+    uint64_t timestamp = speaker->_referenceTimes[index];
+    memcpy(samples, speaker->_referenceFrames[index], sizeof(speaker->_referenceFrames[index]));
+    speaker->_referenceRead = (index + 1) % LL_REFERENCE_FRAMES;
+    speaker->_referenceCount--;
+    os_unfair_lock_unlock(&speaker->_referenceLock);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    *ageNs = now >= timestamp ? now - timestamp : 0;
+    return 1;
+}
+
 void ll_mac_spk_stop(void *handle) {
     if (!handle) return;
     @autoreleasepool {

@@ -13,6 +13,9 @@ pub mod remote_pill;
 pub mod remote_safety;
 pub mod settings;
 pub mod wiring;
+mod mic_test;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod voice_runtime;
 mod v3;
 
 use std::sync::Arc;
@@ -256,6 +259,10 @@ pub fn run() {
             commands::room_reveal_key,
             commands::audio_set_muted,
             commands::audio_list_devices,
+            commands::audio_mic_test_start,
+            commands::audio_mic_test_stop,
+            commands::audio_mic_test_status,
+            commands::audio_speaker_test,
             commands::audio_set_devices,
             commands::audio_set_gains,
             commands::chat_send_text,

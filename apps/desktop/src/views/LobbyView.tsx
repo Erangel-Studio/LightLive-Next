@@ -6,6 +6,7 @@ import {
   HelpCircle,
   KeyRound,
   RefreshCw,
+  SlidersHorizontal,
 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { WaitingLobbyView } from "../features/invites/WaitingLobbyView";
@@ -148,6 +149,11 @@ export function LobbyView() {
 
         <div className="ll-topbar-group">
           <ThemeSwitcher />
+          <button type="button" className="ll-btn sm ghost" disabled={isConnecting}
+            onClick={() => openModal("audio")} aria-label="音频设备与麦克风自测">
+            <SlidersHorizontal size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>音频</span>
+          </button>
           <button
             type="button"
             className="ll-btn sm ghost"

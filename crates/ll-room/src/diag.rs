@@ -181,6 +181,7 @@ mod tests {
             aec_active: true,
             ns_active: true,
             agc_active: true,
+            voice_processing: None,
             output_switched_count: 1,
             media: None,
             timeline: vec![DiagTimelineEntry {

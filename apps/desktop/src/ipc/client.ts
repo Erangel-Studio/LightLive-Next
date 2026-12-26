@@ -22,7 +22,9 @@ import {
   type NativeV3Status,
   type LlError,
   type LocalSettings,
+  type LocalSettingsPatch,
   type MediaStatsPayload,
+  type MicTestStatus,
   type PermissionsState,
   type QualityPresetId,
   type ShareSourceKind,
@@ -137,11 +139,20 @@ class MockDesktopBackend {
     };
   }
 
-  async updateSettings(patch: Partial<LocalSettings>): Promise<LocalSettings> {
+  async updateSettings(patch: LocalSettingsPatch): Promise<LocalSettings> {
     this.settings = {
       ...this.settings,
       ...patch,
-      audio: { ...this.settings.audio, ...(patch.audio ?? {}) },
+      audio: {
+        ...this.settings.audio,
+        ...(patch.audio ?? {}),
+        voiceProcessing: patch.audio?.voiceProcessing
+          ? {
+              ...patch.audio.voiceProcessing,
+              inputGainPercent: Math.min(200, Math.max(0, Math.round(patch.audio.voiceProcessing.inputGainPercent))),
+            }
+          : this.settings.audio.voiceProcessing,
+      },
       advanced: { ...this.settings.advanced, ...(patch.advanced ?? {}) },
       updater: { ...this.settings.updater, ...(patch.updater ?? {}) },
     };
@@ -836,7 +847,7 @@ export const ipcClient = {
     return invoke<BootstrapPayload>("app_get_bootstrap");
   },
 
-  async settingsUpdate(patch: Partial<LocalSettings>): Promise<LocalSettings> {
+  async settingsUpdate(patch: LocalSettingsPatch): Promise<LocalSettings> {
     if (!isTauriRuntime()) return mockBackend.updateSettings(patch);
     return invoke<LocalSettings>("settings_update", { patch });
   },
@@ -899,6 +910,26 @@ export const ipcClient = {
   async audioListDevices(): Promise<AudioDeviceList> {
     if (!isTauriRuntime()) return mockBackend.listAudioDevices();
     return invoke<AudioDeviceList>("audio_list_devices");
+  },
+
+  async audioSpeakerTest(): Promise<void> {
+    if (!isTauriRuntime()) throw new Error("扬声器本地测试需要原生桌面应用");
+    await invoke("audio_speaker_test");
+  },
+
+  async audioMicTestStart(): Promise<MicTestStatus> {
+    if (!isTauriRuntime()) throw new Error("麦克风本地自测需要原生桌面应用");
+    return invoke<MicTestStatus>("audio_mic_test_start");
+  },
+
+  async audioMicTestStop(): Promise<MicTestStatus> {
+    if (!isTauriRuntime()) return { running: false, rms: 0, peak: 0, samples: 0 };
+    return invoke<MicTestStatus>("audio_mic_test_stop");
+  },
+
+  async audioMicTestStatus(): Promise<MicTestStatus> {
+    if (!isTauriRuntime()) return { running: false, rms: 0, peak: 0, samples: 0 };
+    return invoke<MicTestStatus>("audio_mic_test_status");
   },
 
   async audioSetDevices(params: {

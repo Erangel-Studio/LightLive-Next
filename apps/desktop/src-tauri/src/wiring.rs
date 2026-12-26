@@ -470,6 +470,11 @@ pub struct AppRuntime {
     pub share_audio_generation: AtomicU64,
     pub share_pcm_sender: Mutex<Option<mpsc::Sender<SharePcmFrame>>>,
     pub mic_generation: AtomicU64,
+    pub mic_test: crate::mic_test::MicTestState,
+    pub mic_test_request_generation: AtomicU64,
+    pub audio_playout_generation: AtomicU64,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    voice_runtime: crate::voice_runtime::VoiceRuntime,
 
 
     pub media: Arc<dyn MediaEnginePort>,
@@ -688,6 +693,11 @@ impl AppRuntime {
             share_audio_generation: AtomicU64::new(0),
             share_pcm_sender: Mutex::new(None),
             mic_generation: AtomicU64::new(0),
+            mic_test: crate::mic_test::MicTestState::default(),
+            mic_test_request_generation: AtomicU64::new(0),
+            audio_playout_generation: AtomicU64::new(0),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            voice_runtime: crate::voice_runtime::VoiceRuntime::default(),
 
             media,
             real_media: None,
@@ -903,6 +913,7 @@ impl AppRuntime {
     }
 
     pub fn begin_room_operation(&self) -> u64 {
+        self.stop_mic_test();
         let _sync = self.room_sync_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
         gate.1 = false;
@@ -916,6 +927,7 @@ impl AppRuntime {
     }
 
     pub fn invalidate_room_operation(&self) {
+        self.stop_mic_test();
         let _sync = self.room_sync_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut gate = self.local_sender_gate.lock().unwrap_or_else(|e|e.into_inner());
         gate.1=true;
@@ -1444,15 +1456,29 @@ impl AppRuntime {
                             });
                         }
                     }
-                    ll_audio::AudioBackendEvent::DevicesChanged(devices) => { rt.emit_custom_event("ll://audio_devices", devices); }
+                    ll_audio::AudioBackendEvent::DevicesChanged(devices) => {
+                        rt.stop_mic_test();
+                        rt.emit_custom_event("ll://audio_devices", devices);
+                    }
                     ll_audio::AudioBackendEvent::DeviceRecovered { is_output, new_device_id } => {
+                        let generation = *rt.room_generation.borrow();
                         tauri::async_runtime::spawn(async move {
                             let _op = rt.room_op.lock().await;
-                            if rt.ui_snapshot().phase != RoomPhase::Active { return; }
+                            if *rt.room_generation.borrow() != generation || rt.ui_snapshot().phase != RoomPhase::Active { return; }
+                            rt.stop_mic_test();
                             let result = if is_output { rt.restart_live_audio_output(new_device_id.as_deref()) }
                                 else if !rt.mic_muted.load(Ordering::Acquire) { rt.restart_live_audio_input(new_device_id.as_deref()) }
                                 else { Ok(()) };
-                            if let Err(err) = result { rt.emit_custom_event("ll://signaling_error", err); }
+                            if let Err(err) = result {
+                                if !is_output && *rt.room_generation.borrow() == generation {
+                                    rt.stop_live_mic();
+                                    let _ = rt.audio.set_muted(true).await;
+                                    if let Ok(mut session) = rt.session.write() { let _ = session.set_muted(true); }
+                                    let _ = rt.send_signaling_checked("voice_state", json!({"muted":true}));
+                                    rt.emit_current_snapshot();
+                                }
+                                rt.emit_custom_event("ll://signaling_error", err);
+                            }
                         });
 
                     }
@@ -1637,13 +1663,15 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let Some(engine) = self.real_media.clone() else { return Ok(()); };
-            let output = self.settings.read().ok().and_then(|s| s.audio.preferred_output_id.clone());
-            self.restart_live_audio_output(output.as_deref())?;
-            let weak = Arc::downgrade(self);
             let generation = *self.room_generation.borrow();
+            let output = self.settings.read().ok().and_then(|s| s.audio.preferred_output_id.clone());
+            self.restart_live_audio_output_for_room(output.as_deref(), generation)?;
+            self.with_current_room_sync(generation, || {
+            let audio_generation = self.audio_playout_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let weak = Arc::downgrade(self);
             engine.set_remote_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
                 let Some(rt) = weak.upgrade() else { return; };
-                if *rt.room_generation.borrow() != generation { return; }
+                if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
                 let (gain, muted) = rt.session.read().ok().map(|s| (
                     s.local_voice.peer_volumes.get(peer_id).copied().unwrap_or(1.0),
                     s.local_voice.peer_muted.get(peer_id).copied().unwrap_or(false)
@@ -1652,27 +1680,28 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 let scaled: Vec<i16> = samples.iter().map(|&s| {
                     (ll_audio::soft_clip((f32::from(s)/32768.0)*gain)*32767.0).round() as i16
                 }).collect();
-                if Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
-                    if let Ok(mut map) = rt.peer_speaking_until_ms.lock() {
-                        map.insert(peer_id.clone(), Self::now_ms().saturating_add(300));
-                    }
-                }
                 if let Ok(guard) = rt.native_speaker.lock() {
-                    if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(peer_id, &scaled); }
+                    if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
+                    if let Some(spk) = guard.as_ref() {
+                        if spk.play_peer_pcm(peer_id, &scaled) && Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
+                            if let Ok(mut map) = rt.peer_speaking_until_ms.lock() { map.insert(peer_id.clone(), Self::now_ms().saturating_add(300)); }
+                        }
+                    }
                 };
             })));
             let weak = Arc::downgrade(self);
             engine.set_remote_share_audio_callback(Some(Arc::new(move |peer_id, samples, _sr, _ch| {
                 let Some(rt) = weak.upgrade() else { return; };
-                if *rt.room_generation.borrow() != generation { return; }
+                if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
                 let gain = rt.session.read().map(|s| s.local_voice.recv_share_gain).unwrap_or(0.0);
                 if gain <= 0.001 { return; }
                 let scaled: Vec<i16> = samples.iter().map(|s| (f32::from(*s)*gain).clamp(-32768.0,32767.0) as i16).collect();
                 if let Ok(guard) = rt.native_speaker.lock() {
+                    if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
                     if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(&format!("screen:{peer_id}"),&scaled); }
                 };
             })));
-
+            }).ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
         }
         Ok(())
     }
@@ -1681,38 +1710,63 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let Some(engine) = self.real_media.clone() else { return Ok(()); };
-            let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(8);
+            use crate::voice_runtime::{voice_config, MicFrame, VoiceWorker};
+            let (mic_tx, mut mic_rx) = mpsc::channel::<MicFrame>(8);
             let generation = *self.room_generation.borrow();
+            let identity = self.ui_snapshot().img_base_url;
             let mic_generation=self.mic_generation.load(Ordering::Acquire).wrapping_add(1);
             let weak = Arc::downgrade(self);
             let weak_send = weak.clone();
+            let initial_config = voice_config(self.settings.read().map(|s| s.audio.voice_processing).unwrap_or_default());
             tauri::async_runtime::spawn(async move {
-                while let Some(pcm) = mic_rx.recv().await {
+                let mut worker = VoiceWorker::new(initial_config);
+                let mut last_emit_ms = 0u64;
+                while let Some(mut frame) = mic_rx.recv().await {
                     let Some(rt) = weak_send.upgrade() else { break; };
-                    if rt.with_current_pcm_gate(generation,mic_generation,PcmGateKind::Mic,|_| {
-                        poll_native_once(engine.push_mic_audio_frame(&pcm))
-                    }).is_err() {break;}
+                    if frame.expired() { rt.voice_runtime.capture_dropped(); continue; }
+                    // DSP work is outside the sender authorization lock. Validate
+                    // again at the actual send point after processing completes.
+                    match rt.with_current_pcm_gate(generation, mic_generation, PcmGateKind::Mic, |_| ()) {
+                        Err(()) => break,
+                        Ok(None) => continue,
+                        Ok(Some(())) => {}
+                    }
+                    let config = voice_config(rt.settings.read().map(|s|s.audio.voice_processing).unwrap_or_default());
+                    let result = worker.process(&rt.voice_runtime, &mut frame, config);
+                    let telemetry = match rt.with_current_pcm_gate(generation, mic_generation, PcmGateKind::Mic, |_| {
+                        let delivered = poll_native_once(engine.push_mic_audio_frame(&frame.pcm));
+                        if delivered != Some(true) { rt.voice_runtime.capture_dropped(); }
+                        rt.voice_runtime.publish(generation, mic_generation, config, result)
+                    }) {
+                        Err(()) => break,
+                        Ok(None) => continue,
+                        Ok(Some(sample)) => sample,
+                    };
+                    let now = Self::now_ms();
+                    if now.saturating_sub(last_emit_ms) >= 66 && *rt.room_generation.borrow() == generation
+                        && rt.mic_generation.load(Ordering::Acquire) == mic_generation && !rt.mic_muted.load(Ordering::Acquire) {
+                        last_emit_ms = now;
+                        let rms = result.processed_rms;
+                        let peers: BTreeMap<String, bool> = rt.peer_speaking_until_ms.lock().ok()
+                            .map(|m| m.iter().map(|(k,until)| (k.clone(), *until >= now)).collect()).unwrap_or_default();
+                        rt.emit_custom_event(EVENT_AUDIO_LEVELS, json!({"roomSessionId":identity,"selfRms":rms,"selfSpeaking":rms>=0.004,"peerSpeaking":peers,"voiceProcessing":telemetry.summary()}));
+                    }
                 }
             });
-            let last_emit_ms = AtomicU64::new(0);
             let cap = ll_audio::NativeMicCapture::start(device_id, Arc::new(move |pcm| {
                 let Some(rt) = weak.upgrade() else { return; };
                 if *rt.room_generation.borrow()!=generation || rt.mic_generation.load(Ordering::Acquire)!=mic_generation || rt.mic_muted.load(Ordering::Acquire){return;}
-                let _ = mic_tx.try_send(pcm.to_vec());
-                let now = Self::now_ms();
-                if now.saturating_sub(last_emit_ms.load(Ordering::Relaxed)) >= 66 {
-                    last_emit_ms.store(now, Ordering::Relaxed);
-                    let rms = Self::compute_pcm_i16_rms(pcm);
-                    let peers: BTreeMap<String, bool> = rt.peer_speaking_until_ms.lock().ok()
-                        .map(|m| m.iter().map(|(k,until)| (k.clone(), *until >= now)).collect()).unwrap_or_default();
-                    rt.emit_custom_event(EVENT_AUDIO_LEVELS, json!({"selfRms":rms,"selfSpeaking":rms>=0.004,"peerSpeaking":peers}));
-                }
+                if let Some(frame) = MicFrame::new(pcm) {
+                    if mic_tx.try_send(frame).is_err() { rt.voice_runtime.capture_dropped(); }
+                } else { rt.voice_runtime.capture_dropped(); }
             })).map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("mic start: {e}")))?;
             let previous={
                 let gate=self.local_sender_gate.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
                 if gate.1 || *self.room_generation.borrow()!=generation || self.mic_generation.load(Ordering::Acquire).wrapping_add(1)!=mic_generation {return Err(LlError::new(ErrorCode::InvalidState));}
                 let mut slot=self.native_mic.lock().map_err(|_|LlError::new(ErrorCode::Internal))?;
                 self.mic_generation.store(mic_generation,Ordering::Release);
+                self.voice_runtime.clear_status();
+                self.voice_runtime.reset_capture_drops();
                 slot.replace(cap)
             };
             drop(previous);
@@ -1723,12 +1777,34 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     pub fn restart_live_audio_output(&self, device_id: Option<&str>) -> Result<(), LlError> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            if self.real_media.is_none() { return Ok(()); }
-            let playback = ll_audio::NativeSpeakerPlayback::start(device_id)
-                .map_err(|e| LlError::with_detail(ErrorCode::AudioOutSwitchFail, format!("speaker start: {e}")))?;
-            *self.native_speaker.lock().map_err(|_| LlError::new(ErrorCode::Internal))? = Some(playback);
+            let generation = *self.room_generation.borrow();
+            self.restart_live_audio_output_for_room(device_id, generation)
         }
-        Ok(())
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        { let _ = device_id; Ok(()) }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn restart_live_audio_output_for_room(&self, device_id: Option<&str>, generation: u64) -> Result<(), LlError> {
+            if self.real_media.is_none() { return Ok(()); }
+            if *self.room_generation.borrow() != generation { return Err(LlError::new(ErrorCode::InvalidState)); }
+            let reference = Arc::new(crate::voice_runtime::RenderReference::default());
+            let callback_ref = Arc::clone(&reference);
+            let playback = ll_audio::NativeSpeakerPlayback::start_with_render_reference(device_id, move |pcm, at| callback_ref.push(pcm, at))
+                .map_err(|e| LlError::with_detail(ErrorCode::AudioOutSwitchFail, format!("speaker start: {e}")))?;
+            let previous = self.with_current_room_sync(generation, || {
+                let mut slot = self.native_speaker.lock().map_err(|_| LlError::new(ErrorCode::Internal))?;
+                let old = slot.replace(playback);
+                self.voice_runtime.replace_reference(Some(reference));
+                Ok::<_, LlError>(old)
+            }).ok_or_else(|| LlError::new(ErrorCode::InvalidState))??;
+            drop(previous);
+            Ok(())
+    }
+
+    pub fn stop_mic_test(&self) {
+        self.mic_test_request_generation.fetch_add(1, Ordering::SeqCst);
+        self.mic_test.stop();
     }
 
     pub fn stop_live_mic(&self) {
@@ -1737,15 +1813,23 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
             self.mic_generation.fetch_add(1,Ordering::SeqCst);
             self.mic_muted.store(true, Ordering::Release);
         }
+        self.stop_mic_test();
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Ok(mut slot) = self.native_mic.lock() { *slot = None; }
+        {
+            self.voice_runtime.clear_status();
+            if let Ok(mut slot) = self.native_mic.lock() { *slot = None; }
+        }
     }
 
     pub fn stop_live_audio_io(&self) {
+        self.audio_playout_generation.fetch_add(1, Ordering::AcqRel);
         self.stop_live_mic();
         if let Some(engine) = &self.real_media { engine.set_remote_audio_callback(None); engine.set_remote_share_audio_callback(None); }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Ok(mut slot) = self.native_speaker.lock() { *slot = None; }
+        {
+            if let Ok(mut slot) = self.native_speaker.lock() { *slot = None; }
+            self.voice_runtime.replace_reference(None);
+        }
         if let Ok(mut peers) = self.peer_speaking_until_ms.lock() { peers.clear(); }
     }
 
@@ -1791,6 +1875,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                             "qualityState": stats.quality_state,
                             "iceRouteDetails": stats.ice_route_details,
                             "encoderDetails": stats.encoder_details,
+                            "voiceTransport": stats.voice_transport,
                         }),
                     );
                 }
@@ -1801,12 +1886,14 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
     /// Generates an allowlisted + second-layer regex-audited diagnostic JSON string.
     pub async fn build_sanitized_diagnostic_json(&self) -> String {
         let media = self.media.collect_stats().await;
-        // An empty degradation list is not proof of working processing.
-        // Query the backend's explicit reported status without opening a device;
-        // a mock-only or unsupported runtime has no verified processing.
-        let processing = if cfg!(any(target_os = "macos", target_os = "windows")) {
-            self.native_audio.as_ref().map(|pipeline| pipeline.processing_status())
-        } else { None };
+        // A recent frame from the current authorized live mic is required.
+        // No mock/configuration inference and no device open for diagnostics.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let processing = if self.mic_muted.load(Ordering::Acquire) { None } else {
+            self.voice_runtime.latest(*self.room_generation.borrow(), self.mic_generation.load(Ordering::Acquire)).map(|sample| sample.summary())
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let processing: Option<ll_proto::VoiceDspSummary> = None;
         let (report, secrets) = {
             let sess = self.session.read().expect("session lock");
             let peer_count = sess.coord.as_ref().map_or(0, |c| c.peers.len());
@@ -1877,6 +1964,7 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 aec_active: processing.as_ref().is_some_and(|p| p.aec_active),
                 ns_active: processing.as_ref().is_some_and(|p| p.ns_active),
                 agc_active: processing.as_ref().is_some_and(|p| p.agc_active),
+                voice_processing: processing,
                 output_switched_count: self.output_switched_count.load(Ordering::SeqCst),
                 media,
                 timeline,
