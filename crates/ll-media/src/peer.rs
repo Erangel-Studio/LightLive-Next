@@ -1304,23 +1304,19 @@ impl PeerSession {
             let connection_type = selected.connection_type.to_owned();
             let rtt_ms = selected.rtt_ms;
             let encoder_details = outbound.map(|ob| encoder_details(&stats, ob, allocation.as_ref()));
-            let mut width = 0u32;
-            let mut height = 0u32;
-            let mut fps = 0u32;
+            let mut width = outbound.map_or(0, |ob| ob.outbound.frame_width);
+            let mut height = outbound.map_or(0, |ob| ob.outbound.frame_height);
+            let mut fps = outbound.map_or(0, |ob| ob.outbound.frames_per_second.round() as u32);
             let mut video_bytes_sent = 0u64;
             let mut loss_pct = 0.0f32;
             let mut limited = false;
 
             for st in &stats {
                 match st {
-                    RtcStats::OutboundRtp(ob) if ob.stream.kind == "video" => {
-                        if ob.outbound.frame_width > 0 {
-                            width = ob.outbound.frame_width;
-                            height = ob.outbound.frame_height;
-                        }
-                        if ob.outbound.frames_per_second > 0.0 {
-                            fps = ob.outbound.frames_per_second.round() as u32;
-                        }
+                    RtcStats::OutboundRtp(ob) if ob.stream.kind == "video" && outbound.is_none_or(|selected|
+                        selected.stream.transport_id == ob.stream.transport_id) => {
+                        // Sum same-transport video payload (including other encodings). The
+                        // dimensions above and selected ICE route refer to the same primary video.
                         video_bytes_sent = video_bytes_sent.saturating_add(ob.sent.bytes_sent);
                         if ob.outbound.quality_limitation_reason != QualityLimitationReason::None {
                             limited = true;
@@ -1449,7 +1445,7 @@ fn video_outbound(stats: &[RtcStats]) -> Option<&OutboundRtpStats> {
         RtcStats::OutboundRtp(ob) if ob.stream.kind == "video"
             && (ob.outbound.frame_width > 0 || !ob.outbound.media_source_id.is_empty()) => Some(ob),
         _ => None,
-    }).max_by_key(|ob| ob.sent.bytes_sent)
+    }).max_by_key(|ob| (ob.outbound.active, ob.sent.bytes_sent))
 }
 
 fn encoder_details(
@@ -1674,7 +1670,8 @@ mod stats_tests {
             {"type":"local-candidate","id":"local-host","candidateType":"host","address":"192.168.10.77","protocol":"udp"},
             {"type":"local-candidate","id":"local-turn","candidateType":"relay","address":"203.0.113.42","protocol":"udp","relayProtocol":"udp","url":"turn:private.example:3478","usernameFragment":"secret-ufrag"},
             {"type":"remote-candidate","id":"remote-host","candidateType":"srflx","address":"198.18.6.18","port":3478,"protocol":"udp","foundation":"secret-foundation"},
-            {"type":"outbound-rtp","id":"video-track","transportId":"video","kind":"video","frameWidth":1152,"frameHeight":744,"bytesSent":1000,"targetBitrate":2500000,"qualityLimitationReason":"bandwidth","mediaSourceId":"screen-source"},
+            {"type":"outbound-rtp","id":"old-video-track","transportId":"audio","kind":"video","active":false,"frameWidth":1920,"frameHeight":1080,"bytesSent":100000},
+            {"type":"outbound-rtp","id":"video-track","transportId":"video","kind":"video","active":true,"frameWidth":1152,"frameHeight":744,"bytesSent":1000,"targetBitrate":2500000,"qualityLimitationReason":"bandwidth","mediaSourceId":"screen-source"},
             {"type":"media-source","id":"screen-source","kind":"video","width":3456,"height":2234}
         ]);
         let stats: Vec<RtcStats> = serde_json::from_value(fixtures).unwrap();
