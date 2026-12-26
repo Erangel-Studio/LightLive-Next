@@ -2,6 +2,75 @@
 
 本仓库用于从零重构 **轻播（LightLive）**——面向 2–3 人熟人小圈子的轻量级桌面实时语音、屏幕共享与安全远程控制协作工具。
 
+## 环境要求
+
+- **Node.js**：`^22.19.0 || >=24.0.0`（信令 Worker 与 Vitest 池要求，见 [workers/signaling/README.md](workers/signaling/README.md)）
+- **pnpm**：`12.30.1`（见 [package.json](package.json) `packageManager`）
+- **Rust**：stable（含 `clippy`、`rustfmt`）
+- **E2E / 解码测试**：Playwright Chrome（`pnpm --filter desktop exec playwright install chrome`）
+
+## 目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `apps/desktop/` | React + Vite + TypeScript 桌面端前端 |
+| `apps/desktop/src-tauri/` | Tauri v2 桌面壳（独立 Cargo `[workspace]`） |
+| `crates/ll-*` | Rust 核心 workspace crates（协议、加密、房间状态机、音视频、采集、输入、更新、端到端冒烟） |
+| `workers/signaling/` | Cloudflare Workers + Durable Objects 信令服务 |
+| `probes/webrtc-annexb/` | Annex-B 原生探针（`publish = false`，独立版本号） |
+| `vendor/webrtc-sys/` | 本地 patch 的 `webrtc-sys` C++/cxx-bridge（见 [vendor/webrtc-sys/AGENTS.md](vendor/webrtc-sys/AGENTS.md)） |
+| `scripts/` | 版本升级与发布校验脚本（`bump-version.mjs`、`release-quality.mjs`） |
+
+## 常用命令
+
+安装依赖后在仓库根目录执行：
+
+```bash
+pnpm install --frozen-lockfile
+```
+
+| 分类 | 命令 | 说明 |
+| --- | --- | --- |
+| 开发 | `pnpm dev` | 启动 Tauri 桌面端开发环境 |
+| 开发 | `pnpm dev:pilot` | 启用 `--features pilot` 启动桌面端（调试用） |
+| 开发 | `pnpm dev:ui` | 仅启动 Vite 前端（端口 `1420`） |
+| 开发 | `pnpm dev:signaling` | 启动本地信令 Worker（`wrangler dev`） |
+| 构建 | `pnpm build` | 前端类型检查与 Vite 构建 |
+| 构建 | `pnpm build:desktop` | 构建 Tauri 桌面安装包 |
+| 检查 | `pnpm typecheck` | 运行所有子包 `typecheck` |
+| 检查 | `pnpm clippy` | 对根 workspace 与 Tauri 壳执行 `-D warnings` 检查 |
+| 检查 | `pnpm check` | 依次执行 `typecheck`、`test`、`test:release`、`clippy` |
+| 测试 | `pnpm test` | 运行所有 JS 子包单元测试 |
+| 测试 | `pnpm test:desktop` | 运行桌面前端 Vitest 测试 |
+| 测试 | `pnpm test:signaling` | 运行信令 Worker Miniflare 测试 |
+| 测试 | `pnpm test:e2e` | 运行 Playwright 浏览器 UI 测试 |
+| 测试 | `pnpm test:decode` | 运行 Playwright WebCodecs 原生帧解码测试 |
+| 测试 | `pnpm test:release` | 运行版本升级与发布校验脚本测试 |
+| 测试 | `pnpm test:rust` | 运行根 Rust workspace 测试 |
+| 测试 | `pnpm test:tauri` | 运行 Tauri 桌面壳 Rust 测试 |
+| 版本 | `pnpm version:check` | 校验受跟踪版本清单与可选 tag 是否一致 |
+| 版本 | `pnpm version:bump <spec>` | 升级版本并同步两份 `Cargo.lock`（支持 `--dry-run`、`--no-lock`） |
+
+## 版本升级与发布
+
+```bash
+pnpm version:bump patch --dry-run   # 预览补丁版本升级
+pnpm version:bump patch             # 或 minor / major / 0.2.0-beta.1
+pnpm version:check                  # 校验版本一致性与发布通道（stable / beta）
+```
+
+`version:bump` 会同步以下清单与锁文件（`probes/webrtc-annexb/Cargo.toml` 独立维护，不随主版本联动）：
+
+- `Cargo.toml`（`[workspace.package].version`）与 `Cargo.lock`
+- `apps/desktop/src-tauri/Cargo.toml` 与 `apps/desktop/src-tauri/Cargo.lock`
+- `apps/desktop/src-tauri/tauri.conf.json`
+- `apps/desktop/package.json`
+- `workers/signaling/package.json`
+
+准备发版时手动创建并推送 tag（例如 `git tag -a v0.1.2 -m "LightLive v0.1.2"`），由 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 执行多平台构建、签名校验与发布。CI 与信令部署详见 [.github/workflows/wave0-ci.yml](.github/workflows/wave0-ci.yml) 和 [.github/workflows/deploy-signaling.yml](.github/workflows/deploy-signaling.yml)。
+
+AI 编码代理协作规范见 [AGENTS.md](AGENTS.md)。
+
 ## 项目推进流程与文档目录
 
 本项目按标准软件工程流程分阶段产出并评审：
