@@ -1819,6 +1819,107 @@ mod tests {
         engine.shutdown_all().await;
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn late_share_after_legacy_peer_uses_hardware_encoder_for_both_roles() {
+        use ll_proto::EncoderImplementationKind;
+        let pa = "peer_a".to_owned();
+        let pb = "peer_b".to_owned();
+        let preset = QualityPresetId::Game720p60;
+        for a_polite in [false, true] {
+            let a = Arc::new(MediaEngine::new(MediaEngineConfig {
+                auth: Some(make_auth("LateShareLoopback7", &pa)),
+                share_preset: preset,
+                ..Default::default()
+            }));
+            let b = Arc::new(MediaEngine::new(MediaEngineConfig {
+                auth: Some(make_auth("LateShareLoopback7", &pb)),
+                share_preset: preset,
+                ..Default::default()
+            }));
+            let a_rx = a.take_outbound_signals().unwrap();
+            let b_rx = b.take_outbound_signals().unwrap();
+            if a_polite {
+                a.connect_peer(&pb, true).await.unwrap();
+                b.connect_peer(&pa, false).await.unwrap();
+            } else {
+                b.connect_peer(&pa, true).await.unwrap();
+                a.connect_peer(&pb, false).await.unwrap();
+            }
+            // Simulate the prior client only on B; A exercises production behavior.
+            b.peers.lock().await.get_mut(&pa).unwrap().emulate_legacy_h264_order();
+            let (h1, h2) = spawn_signal_bridge(a.clone(), b.clone(), a_rx, b_rx, pa.clone(), pb.clone());
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if a.is_data_channel_open(&pb, "ctrl-reliable").await
+                        && b.is_data_channel_open(&pa, "ctrl-reliable").await { break; }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.unwrap();
+
+            let (w, h) = (640, 360);
+            let mut i420 = I420Buffer::new(w, h);
+            let (y, u, v) = i420.data_mut();
+            y.fill(140); u.fill(100); v.fill(160);
+            let frame_count = Arc::new(AtomicU32::new(0));
+            let counter = frame_count.clone();
+            a.set_encoded_video_callback(Some(Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })));
+            a.set_share_owner(1, Some(&pb));
+            b.set_share_owner(1, Some(&pb));
+            b.set_local_share_allowed(true);
+            b.start_screen_video(w, h, preset).await.unwrap();
+            for step in 0..100i64 {
+                let frame = VideoFrame {
+                    rotation: VideoRotation::VideoRotation0,
+                    timestamp_us: (step + 1) * 33333,
+                    buffer: &i420,
+                    frame_metadata: None,
+                };
+                b.push_video_frame(&frame);
+                tokio::time::sleep(Duration::from_millis(33)).await;
+                if frame_count.load(Ordering::Relaxed) > 2 { break; }
+            }
+            assert!(frame_count.load(Ordering::Relaxed) > 2, "legacy first share did not arrive");
+            let old_encoder = b.collect_stats().await.unwrap().encoder_details.unwrap();
+            assert_eq!(old_encoder.encoder_implementation, Some(EncoderImplementationKind::OpenH264));
+            b.stop_screen_video().await.unwrap();
+            a.set_share_owner(2, None);
+            b.set_share_owner(2, None);
+
+            frame_count.store(0, Ordering::Relaxed);
+            let counter = frame_count.clone();
+            b.set_encoded_video_callback(Some(Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })));
+            a.set_share_owner(3, Some(&pa));
+            b.set_share_owner(3, Some(&pa));
+            a.set_local_share_allowed(true);
+            a.start_screen_video(w, h, preset).await.unwrap();
+            for step in 0..100i64 {
+                let frame = VideoFrame {
+                    rotation: VideoRotation::VideoRotation0,
+                    timestamp_us: (step + 1) * 33333,
+                    buffer: &i420,
+                    frame_metadata: None,
+                };
+                a.push_video_frame(&frame);
+                tokio::time::sleep(Duration::from_millis(33)).await;
+                if frame_count.load(Ordering::Relaxed) > 2 { break; }
+            }
+            let stats = a.collect_stats().await.unwrap();
+            assert!(frame_count.load(Ordering::Relaxed) > 2, "new share did not arrive");
+            let encoder = stats.encoder_details.unwrap();
+            assert_eq!(encoder.encoder_implementation, Some(EncoderImplementationKind::VideoToolbox));
+            assert_eq!(encoder.power_efficient_encoder, Some(true));
+            assert!(a.is_data_channel_open(&pb, "ctrl-reliable").await);
+            assert!(b.is_data_channel_open(&pa, "ctrl-reliable").await);
+            h1.abort(); h2.abort();
+            a.shutdown_all().await; b.shutdown_all().await;
+        }
+    }
+
     #[tokio::test]
     async fn loopback_h264_annexb_video_frame_packet_emitted() {
         let auth_a = make_auth("VideoTapRoomKey7", "peer_a");

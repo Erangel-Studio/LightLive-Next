@@ -320,6 +320,8 @@ pub struct PeerSession {
     remote_description_set: bool,
     making_offer: bool,
     pending_remote_ice: Vec<IceCandidatePayload>,
+    #[cfg(all(test, target_os = "macos"))]
+    legacy_h264_order_for_test: bool,
 }
 
 impl PeerSession {
@@ -547,6 +549,8 @@ impl PeerSession {
             remote_description_set: false,
             making_offer: false,
             pending_remote_ice: Vec::new(),
+            #[cfg(all(test, target_os = "macos"))]
+            legacy_h264_order_for_test: false,
         })
     }
 
@@ -833,6 +837,7 @@ impl PeerSession {
                     })?;
             }
             drop(guard);
+            self.prefer_h264_on_video_transceivers(factory);
             return self.apply_video_preset(share_preset, Some(source.video_resolution()));
         }
 
@@ -901,11 +906,23 @@ impl PeerSession {
         // list otherwise starts with unconstrained OpenH264 software profiles.
         // Prefer hardware-compatible formats without removing fallback formats,
         // so peers that cannot decode them still negotiate normally.
+        #[cfg(all(test, target_os = "macos"))]
+        let legacy_order = self.legacy_h264_order_for_test;
+        #[cfg(all(not(test), target_os = "macos"))]
+        let legacy_order = false;
         #[cfg(target_os = "macos")]
         let h264_codecs = {
             let mut codecs = h264_codecs;
-            codecs.sort_by_key(|codec| mac_h264_profile_rank(codec.sdp_fmtp_line.as_deref()));
+            if !legacy_order {
+                codecs.sort_by_key(|codec| mac_h264_profile_rank(codec.sdp_fmtp_line.as_deref()));
+            }
             codecs
+        };
+        #[cfg(target_os = "macos")]
+        let remote_sdp = if legacy_order {
+            None
+        } else {
+            self.pc.current_remote_description().map(|desc| desc.to_string())
         };
         if h264_codecs.is_empty() {
             warn!(peer = %self.peer_id, "no H.264 sender codecs reported by libwebrtc");
@@ -913,11 +930,26 @@ impl PeerSession {
         }
         for tr in self.pc.transceivers() {
             if matches!(tr.sender().track(), Some(MediaStreamTrack::Video(_))) {
-                if let Err(e) = tr.set_codec_preferences(h264_codecs.clone()) {
+                // A re-used video transceiver may have been the remote's sender.
+                // Its prior codec preference can override our new offer order in
+                // the answer. Only narrow to the exact hardware-compatible
+                // profiles already advertised by this video's receiving MID.
+                #[cfg(target_os = "macos")]
+                let preferred = tr.mid().zip(remote_sdp.as_deref())
+                    .map(|(mid, sdp)| select_known_remote_hardware_codecs(&h264_codecs, sdp, &mid))
+                    .unwrap_or_else(|| h264_codecs.clone());
+                #[cfg(not(target_os = "macos"))]
+                let preferred = h264_codecs.clone();
+                if let Err(e) = tr.set_codec_preferences(preferred) {
                     warn!(peer = %self.peer_id, error = %e, "set_codec_preferences(H264) failed");
                 }
             }
         }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn emulate_legacy_h264_order(&mut self) {
+        self.legacy_h264_order_for_test = true;
     }
 
     pub fn viewer_max_preset(&self) -> Option<QualityPresetId> {
@@ -1482,6 +1514,54 @@ fn mac_h264_profile_rank(fmtp: Option<&str>) -> u8 {
     }
 }
 
+/// On a previously negotiated video MID, use only profiles that the remote
+/// receiver explicitly advertised as supported and the Mac encoder can use.
+/// If there is no such evidence, preserve the normal ordered fallback list.
+#[cfg(any(target_os = "macos", test))]
+fn select_known_remote_hardware_codecs(
+    local: &[libwebrtc::rtp_parameters::RtpCodecCapability],
+    remote_sdp: &str,
+    mid: &str,
+) -> Vec<libwebrtc::rtp_parameters::RtpCodecCapability> {
+    let mut support = [false; 2];
+    for section in remote_sdp.split("\nm=").skip(1) {
+        let mut lines = section.lines().map(str::trim);
+        let Some(media) = lines.next() else { continue; };
+        let mut fields = media.split_whitespace();
+        if fields.next() != Some("video") || fields.next().is_none_or(|port| port == "0") {
+            continue;
+        }
+        let Some(_protocol) = fields.next() else { continue; };
+        let payloads: Vec<_> = fields.collect();
+        let attributes: Vec<_> = lines.collect();
+        if !attributes.iter().any(|line| line.strip_prefix("a=mid:") == Some(mid))
+            || attributes.iter().any(|line| matches!(*line, "a=inactive" | "a=sendonly"))
+        {
+            continue;
+        }
+        for line in &attributes {
+            let Some((payload, parameters)) = line.strip_prefix("a=fmtp:")
+                .and_then(|line| line.split_once(' ')) else { continue; };
+            if !payloads.contains(&payload) || !attributes.iter().any(|line| {
+                line.strip_prefix("a=rtpmap:")
+                    .and_then(|line| line.split_once(' '))
+                    .is_some_and(|(pt, codec)| pt == payload && codec.eq_ignore_ascii_case("H264/90000"))
+            }) {
+                continue;
+            }
+            let rank = mac_h264_profile_rank(Some(parameters)) as usize;
+            if let Some(entry) = support.get_mut(rank) { *entry = true; }
+        }
+        // SDP MIDs identify at most one media section.
+        break;
+    }
+    let compatible: Vec<_> = local.iter().filter(|codec| {
+        let rank = mac_h264_profile_rank(codec.sdp_fmtp_line.as_deref()) as usize;
+        support.get(rank).copied().unwrap_or(false)
+    }).cloned().collect();
+    if compatible.is_empty() { local.to_vec() } else { compatible }
+}
+
 /// Applies per-viewer bitrate, framerate, resolution downscaling, and degradation preference
 /// directly to a single remote peer's video `RtpSender`.
 fn apply_allocation_to_sender(
@@ -1531,6 +1611,32 @@ fn resolution_scale_for_preset(res: VideoResolution, preset: QualityPresetId) ->
 #[cfg(test)]
 mod resolution_scale_tests {
     use super::*;
+
+    #[test]
+    fn hardware_codec_narrowing_requires_exact_remote_receiving_mid_and_payload() {
+        let codec = |profile| libwebrtc::rtp_parameters::RtpCodecCapability {
+            channels: None,
+            clock_rate: Some(90000),
+            mime_type: "video/H264".into(),
+            sdp_fmtp_line: Some(format!("packetization-mode=1;profile-level-id={profile}")),
+        };
+        let ordered = vec![codec("640c34"), codec("42e01f"), codec("42001f")];
+        let sdp = concat!(
+            "v=0\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 109\r\na=mid:other\r\n",
+            "a=rtpmap:109 H264/90000\r\na=fmtp:109 packetization-mode=1;profile-level-id=640c34\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 98\r\na=mid:screen\r\na=sendrecv\r\n",
+            "a=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=42e033\r\n",
+            "a=rtpmap:98 H264/90000\r\na=fmtp:98 packetization-mode=1;profile-level-id=420033\r\n"
+        );
+        let selected = select_known_remote_hardware_codecs(&ordered, sdp, "screen");
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].sdp_fmtp_line.as_deref().unwrap().ends_with("42e01f"));
+        assert_eq!(select_known_remote_hardware_codecs(&ordered, sdp, "absent").len(), 3);
+        assert_eq!(select_known_remote_hardware_codecs(&ordered, &sdp.replace("a=sendrecv", "a=sendonly"), "screen").len(), 3);
+        assert_eq!(select_known_remote_hardware_codecs(&ordered, &sdp.replace("rtpmap:96 H264", "rtpmap:96 VP8"), "screen").len(), 3);
+        assert_eq!(select_known_remote_hardware_codecs(&ordered, &sdp.replace("profile-level-id=42e033", "profile-level-id=420033"), "screen").len(), 3);
+    }
 
     #[test]
     fn mac_h264_negotiation_prefers_hardware_compatible_formats_without_removing_fallback() {
