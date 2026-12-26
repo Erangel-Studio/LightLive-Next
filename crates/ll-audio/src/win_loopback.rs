@@ -65,17 +65,21 @@ fn build_activation_params(pid: u32) -> AUDIOCLIENT_ACTIVATION_PARAMS {
     }
 }
 struct ActivationStorage {
-    _params: Box<AUDIOCLIENT_ACTIVATION_PARAMS>,
-    variant: PROPVARIANT,
+    params: *mut AUDIOCLIENT_ACTIVATION_PARAMS,
+    // ManuallyDrop prevents `PROPVARIANT::drop` from calling `PropVariantClear`
+    // (`CoTaskMemFree`) on our Rust-allocated `params` pointer.
+    variant: ManuallyDrop<PROPVARIANT>,
 }
-// SAFETY: BLOB points into the owned, stable Box. After constructing storage,
-// neither params nor variant is mutated; callback only owns a ref-counted handle.
+// SAFETY: `params` points to a heap-allocated `AUDIOCLIENT_ACTIVATION_PARAMS` exclusively
+// owned by `ActivationStorage`, never mutated after construction, and freed once in `Drop`
+// when the final `Arc` reference ends.
 unsafe impl Send for ActivationStorage {}
+// SAFETY: Shared references only read immutable activation parameters.
 unsafe impl Sync for ActivationStorage {}
 impl ActivationStorage {
     fn new() -> Arc<Self> {
-        let mut params = Box::new(build_activation_params(std::process::id()));
-        let variant = PROPVARIANT {
+        let params = Box::into_raw(Box::new(build_activation_params(std::process::id())));
+        let variant = ManuallyDrop::new(PROPVARIANT {
             Anonymous: PROPVARIANT_0 {
                 Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                     vt: VT_BLOB,
@@ -85,16 +89,22 @@ impl ActivationStorage {
                     Anonymous: PROPVARIANT_0_0_0 {
                         blob: BLOB {
                             cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                            pBlobData: (&mut *params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast(),
+                            pBlobData: params.cast(),
                         },
                     },
                 }),
             },
-        };
-        Arc::new(Self {
-            _params: params,
-            variant,
-        })
+        });
+        Arc::new(Self { params, variant })
+    }
+}
+impl Drop for ActivationStorage {
+    fn drop(&mut self) {
+        // SAFETY: `params` was created via `Box::into_raw` and `variant` is `ManuallyDrop`,
+        // so `params` has not been freed by `PropVariantClear` and is freed once here.
+        unsafe {
+            drop(Box::from_raw(self.params));
+        }
     }
 }
 
@@ -106,11 +116,13 @@ fn activate() -> Result<IAudioClient, String> {
         _activation: storage.clone(),
     }
     .into();
+    // SAFETY: `storage` stays alive inside `handler` and in this frame until activation completes,
+    // and `ActivateAudioInterfaceAsync` only reads the input `PROPVARIANT` without clearing it.
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&storage.variant),
+            Some(&*storage.variant),
             &handler,
         )
     }
@@ -384,5 +396,24 @@ mod tests {
             &[(0..FRAME as i16).collect::<Vec<_>>()]
         );
         assert_eq!(framer.used, 5);
+    }
+
+    #[test]
+    fn activation_storage_drop_does_not_corrupt_heap() {
+        for _ in 0..16 {
+            let storage = ActivationStorage::new();
+            let ptr = unsafe { storage.variant.Anonymous.Anonymous.Anonymous.blob.pBlobData };
+            assert!(!ptr.is_null());
+            drop(storage);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires interactive Windows build 20348+ audio service"]
+    fn live_process_loopback_starts_and_stops_without_crash() {
+        let cap = WinLoopbackCapture::start(Arc::new(|_| {}), Arc::new(|| {}))
+            .expect("Windows process loopback should start");
+        thread::sleep(Duration::from_millis(150));
+        drop(cap);
     }
 }

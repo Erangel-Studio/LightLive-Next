@@ -294,7 +294,10 @@ pub struct EncoderSelection {
 
 /// Returns `true` when `preset` qualifies for HEVC negotiation (`>= 1440p60` per § 5.2).
 pub const fn preset_allows_hevc(preset: QualityPresetId) -> bool {
-    matches!(preset, QualityPresetId::High1440p60 | QualityPresetId::Ultra4k60)
+    matches!(
+        preset,
+        QualityPresetId::High1440p60 | QualityPresetId::Ultra4k60
+    )
 }
 
 /// Selects the best available video encoder in priority order:
@@ -446,33 +449,32 @@ impl EncoderFallbackChain {
         }
 
         // Terminal fallback: H.264 software encoding.
-        let (from, reason, msg) = if runtime_failed == Some(VideoEncoderKind::H264Hardware)
-            || self.failed_h264_hw
-        {
-            (
-                VideoEncoderKind::H264Hardware,
-                EncoderFallbackReason::H264HardwareFailed,
-                "H.264 硬件编码运行受限，已自动回退为软件编码，CPU 占用可能略有升高",
-            )
-        } else if runtime_failed == Some(VideoEncoderKind::HevcHardware) {
-            (
-                VideoEncoderKind::HevcHardware,
-                EncoderFallbackReason::HevcHardwareFailed,
-                "硬件编码不可用，已自动回退为 H.264 软件编码，CPU 占用可能略有升高",
-            )
-        } else if wants_hevc {
-            (
-                VideoEncoderKind::HevcHardware,
-                EncoderFallbackReason::H264HardwareUnavailable,
-                "当前设备暂不支持硬件编码，已自动回退为 H.264 软件编码以保障画面正常传输",
-            )
-        } else {
-            (
-                VideoEncoderKind::H264Hardware,
-                EncoderFallbackReason::H264HardwareUnavailable,
-                "当前设备硬件编码不可用，已自动回退为 H.264 软件编码，CPU 占用可能略有升高",
-            )
-        };
+        let (from, reason, msg) =
+            if runtime_failed == Some(VideoEncoderKind::H264Hardware) || self.failed_h264_hw {
+                (
+                    VideoEncoderKind::H264Hardware,
+                    EncoderFallbackReason::H264HardwareFailed,
+                    "H.264 硬件编码运行受限，已自动回退为软件编码，CPU 占用可能略有升高",
+                )
+            } else if runtime_failed == Some(VideoEncoderKind::HevcHardware) {
+                (
+                    VideoEncoderKind::HevcHardware,
+                    EncoderFallbackReason::HevcHardwareFailed,
+                    "硬件编码不可用，已自动回退为 H.264 软件编码，CPU 占用可能略有升高",
+                )
+            } else if wants_hevc {
+                (
+                    VideoEncoderKind::HevcHardware,
+                    EncoderFallbackReason::H264HardwareUnavailable,
+                    "当前设备暂不支持硬件编码，已自动回退为 H.264 软件编码以保障画面正常传输",
+                )
+            } else {
+                (
+                    VideoEncoderKind::H264Hardware,
+                    EncoderFallbackReason::H264HardwareUnavailable,
+                    "当前设备硬件编码不可用，已自动回退为 H.264 软件编码，CPU 占用可能略有升高",
+                )
+            };
 
         EncoderSelection {
             encoder: VideoEncoderKind::H264Software,
@@ -724,7 +726,10 @@ a=rtpmap:96 H264/90000\r\n";
 
         // Zero playout delay wire payload is [0, 0, 0]
         assert_eq!(encode_playout_delay_rtp_header_ext(0, 0), [0, 0, 0]);
-        assert_eq!(encode_playout_delay_rtp_header_ext(10, 100), [0x00, 0x10, 0x0A]);
+        assert_eq!(
+            encode_playout_delay_rtp_header_ext(10, 100),
+            [0x00, 0x10, 0x0A]
+        );
     }
 
     #[test]
@@ -775,8 +780,13 @@ a=rtpmap:96 H264/90000\r\n";
                 local_h264_hw: true,
             },
         );
-        assert_eq!(chain_no_remote_hevc.current(), VideoEncoderKind::H264Hardware);
-        let n = chain_no_remote_hevc.latest_notice().expect("fallback notice");
+        assert_eq!(
+            chain_no_remote_hevc.current(),
+            VideoEncoderKind::H264Hardware
+        );
+        let n = chain_no_remote_hevc
+            .latest_notice()
+            .expect("fallback notice");
         assert_eq!(n.reason, EncoderFallbackReason::RemoteNoHevcDecode);
         assert!(n.message_zh.contains("HEVC"));
 
@@ -791,7 +801,11 @@ a=rtpmap:96 H264/90000\r\n";
         let mut win = LatencyMetricsWindow::new(100);
         // 100 samples: 1..=100 ms (scaled to realistic game latencies: 42..=96 ms)
         for i in 1..=100 {
-            let lat = if i <= 95 { 45.0 + (i as f64) * 0.45 } else { 95.0 };
+            let lat = if i <= 95 {
+                45.0 + (i as f64) * 0.45
+            } else {
+                95.0
+            };
             win.record_e2e_latency_ms(lat);
         }
 

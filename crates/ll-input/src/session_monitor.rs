@@ -162,7 +162,11 @@ mod mac_native {
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
         fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-        fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: u8) -> i32;
+        fn CFRunLoopRunInMode(
+            mode: CFStringRef,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
         fn CFRelease(cf: *const c_void);
     }
 
@@ -174,9 +178,7 @@ mod mac_native {
             callback: extern "C" fn(*mut c_void, IOObjectT, u32, *mut c_void),
             notifier: *mut IOObjectT,
         ) -> IOConnectT;
-        fn IONotificationPortGetRunLoopSource(
-            notify: IONotificationPortRef,
-        ) -> CFRunLoopSourceRef;
+        fn IONotificationPortGetRunLoopSource(notify: IONotificationPortRef) -> CFRunLoopSourceRef;
         fn IONotificationPortDestroy(notify: IONotificationPortRef);
         fn IODeregisterForSystemPower(notifier: *mut IOObjectT) -> i32;
         fn IOServiceClose(connect: IOConnectT) -> i32;
@@ -252,7 +254,6 @@ mod mac_native {
                 .spawn(move || unsafe {
                     let run_loop = CFRunLoopGetCurrent();
 
-
                     let mut ctx = Box::new(CallbackContext {
                         callback,
                         stopped,
@@ -299,7 +300,8 @@ mod mac_native {
                         ptr::null_mut()
                     };
 
-                    let ready = !power_source.is_null() && !center.is_null() && !lock_name.is_null();
+                    let ready =
+                        !power_source.is_null() && !center.is_null() && !lock_name.is_null();
                     let consumer = tx.send(ready).is_ok();
                     // A CFRunLoopStop just before CFRunLoopRun is lost. A bounded
                     // run observes the durable stop flag within one slice, including
@@ -333,12 +335,18 @@ mod mac_native {
                 })?;
 
             let ready = rx.recv().map_err(|_| {
-                LlError::with_detail(ErrorCode::Internal, "mac session monitor failed to initialize")
+                LlError::with_detail(
+                    ErrorCode::Internal,
+                    "mac session monitor failed to initialize",
+                )
             })?;
 
             if !ready {
                 let _ = thread.join();
-                return Err(LlError::with_detail(ErrorCode::Internal, "mac session power notifications unavailable"));
+                return Err(LlError::with_detail(
+                    ErrorCode::Internal,
+                    "mac session power notifications unavailable",
+                ));
             }
             Ok(Self {
                 thread: Some(thread),
@@ -512,9 +520,8 @@ mod win_native {
             let thread = thread::Builder::new()
                 .name("ll-session-power-win".into())
                 .spawn(move || unsafe {
-                    let class_name: Vec<u16> = "LightLiveSessionPowerMonitor\0"
-                        .encode_utf16()
-                        .collect();
+                    let class_name: Vec<u16> =
+                        "LightLiveSessionPowerMonitor\0".encode_utf16().collect();
                     let h_instance = GetModuleHandleW(ptr::null());
                     let wc = WndClassW {
                         style: 0,
@@ -557,7 +564,9 @@ mod win_native {
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         DestroyWindow(hwnd);
                         drop(Box::from_raw(ctx_ptr));
-                        let _ = tx.send(Err(format!("WTSRegisterSessionNotification failed: {os_error}")));
+                        let _ = tx.send(Err(format!(
+                            "WTSRegisterSessionNotification failed: {os_error}"
+                        )));
                         return;
                     }
 
@@ -579,7 +588,9 @@ mod win_native {
 
             let hwnd_addr = rx
                 .recv()
-                .map_err(|_| LlError::with_detail(ErrorCode::Internal, "win monitor channel dropped"))?
+                .map_err(|_| {
+                    LlError::with_detail(ErrorCode::Internal, "win monitor channel dropped")
+                })?
                 .map_err(|msg| LlError::with_detail(ErrorCode::Internal, msg))?;
 
             Ok(Self {
@@ -619,7 +630,10 @@ mod tests {
         monitor.emit_for_test(SessionPowerEvent::SystemSleep);
         assert_eq!(
             *events.lock().unwrap(),
-            vec![SessionPowerEvent::ScreenLocked, SessionPowerEvent::SystemSleep]
+            vec![
+                SessionPowerEvent::ScreenLocked,
+                SessionPowerEvent::SystemSleep
+            ]
         );
         assert_eq!(
             revoke_reason_for_power_event(SessionPowerEvent::ScreenLocked),

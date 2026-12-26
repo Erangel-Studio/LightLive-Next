@@ -191,6 +191,111 @@ describe("WebCodecsCanvas renderer invariants", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(2250); });
     expect(ipcClient.ctrlReportDecoderStall).toHaveBeenCalledTimes(1);
   });
+
+  it("never reconfigures on delta configReset, keeps canvas visible across static stalls/recovery, and awaits keyframe after backpressure drop", async () => {
+    const { container } = render(<WebCodecsCanvas shareEpoch={7} isControlFocused={false} />);
+    await vi.advanceTimersByTimeAsync(0);
+    const canvas = container.querySelector("canvas") as HTMLCanvasElement;
+    expect(canvas.style.visibility).toBe("hidden");
+
+    const sps1080 = new Uint8Array([
+      0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28,
+      0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+    ]);
+    const deltaPayload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a]);
+
+    // 1. Keyframe configures decoder once without prematurely resizing canvas before output()
+    packetHandler!(
+      encodeVideoFramePacket({
+        codec: VIDEO_CODEC_H264_ANNEXB,
+        flags: VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET,
+        shareEpoch: 7,
+        width: 1920,
+        height: 1088,
+        timestampUs: 100,
+        payload: sps1080,
+      }),
+    );
+    expect(configuredArgs).toHaveLength(1);
+    expect(canvas.width).not.toBe(1920);
+
+    // Output draws at display size (1920x1080) and reveals canvas
+    act(() => {
+      mockOutputCb!({
+        displayWidth: 1920,
+        displayHeight: 1080,
+        close: vi.fn(),
+      } as unknown as VideoFrame);
+    });
+    expect(canvas.width).toBe(1920);
+    expect(canvas.height).toBe(1080);
+    expect(canvas.style.visibility).toBe("visible");
+
+    // 2. Delta frame with stale CONFIG_RESET & different packet height must NOT reconfigure or resize canvas
+    packetHandler!(
+      encodeVideoFramePacket({
+        codec: VIDEO_CODEC_H264_ANNEXB,
+        flags: VIDEO_FLAG_CONFIG_RESET,
+        shareEpoch: 7,
+        width: 1920,
+        height: 1088,
+        timestampUs: 200,
+        payload: deltaPayload,
+      }),
+    );
+    expect(configuredArgs).toHaveLength(1);
+    expect(canvas.height).toBe(1080);
+    expect(decodedChunks).toHaveLength(2);
+    expect(decodedChunks[1].type).toBe("delta");
+
+    // 3. Static screen >2s keeps last rendered frame visible (no black flash) and still decodes next delta
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(canvas.style.visibility).toBe("visible");
+    packetHandler!(
+      encodeVideoFramePacket({
+        codec: VIDEO_CODEC_H264_ANNEXB,
+        flags: 0,
+        shareEpoch: 7,
+        width: 1920,
+        height: 1080,
+        timestampUs: 300,
+        payload: deltaPayload,
+      }),
+    );
+    expect(decodedChunks).toHaveLength(3);
+
+    // 4. Backpressure drop enters awaitingKeyframe so subsequent delta frames wait for a fresh IDR
+    mockQueueSize = 3;
+    packetHandler!(
+      encodeVideoFramePacket({
+        codec: VIDEO_CODEC_H264_ANNEXB,
+        flags: 0,
+        shareEpoch: 7,
+        width: 1920,
+        height: 1080,
+        timestampUs: 400,
+        payload: deltaPayload,
+      }),
+    );
+    mockQueueSize = 0;
+    packetHandler!(
+      encodeVideoFramePacket({
+        codec: VIDEO_CODEC_H264_ANNEXB,
+        flags: 0,
+        shareEpoch: 7,
+        width: 1920,
+        height: 1080,
+        timestampUs: 500,
+        payload: deltaPayload,
+      }),
+    );
+    expect(decodedChunks).toHaveLength(3);
+    expect(canvas.style.visibility).toBe("visible");
+
+    // 5. Transient decoder error keeps last rendered canvas visible until next keyframe arrives
+    act(() => { mockErrorCb!(new DOMException("transient decode error")); });
+    expect(canvas.style.visibility).toBe("visible");
+  });
 });
 
 type DecoderState = "unconfigured" | "configured" | "closed";

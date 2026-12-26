@@ -766,6 +766,7 @@ pub enum EncoderLimitation {
 #[serde(rename_all = "snake_case")]
 pub enum EncoderImplementationKind {
     VideoToolbox,
+    MediaFoundation,
     OpenH264,
     Other,
     Unknown,

@@ -2020,7 +2020,10 @@ fn encoder_details(
     let encoder_implementation = if implementation.contains("videotoolbox") {
         EncoderImplementationKind::VideoToolbox
     } else if implementation.contains("openh264") {
+        // Software fallback can wrap a hardware name; do not label it as hardware.
         EncoderImplementationKind::OpenH264
+    } else if implementation.contains("mediafoundationh264") {
+        EncoderImplementationKind::MediaFoundation
     } else if implementation.is_empty() {
         EncoderImplementationKind::Unknown
     } else {
@@ -2365,6 +2368,20 @@ mod stats_tests {
         assert_eq!(encoder.encoder_target_kbps, Some(2500));
         assert_eq!((encoder.source_width, encoder.source_height), (Some(3456), Some(2234)));
         assert_eq!(encoder.sender_allocation_kbps, None);
+
+        let check = |name: &str, efficient: bool| {
+            let fixture = serde_json::json!([{"type":"outbound-rtp","id":"win-video","kind":"video","active":true,
+                "frameWidth":3840,"frameHeight":2160,"bytesSent":1000,"encoderImplementation":name,
+                "powerEfficientEncoder":efficient}]);
+            let windows: Vec<RtcStats> = serde_json::from_value(fixture).unwrap();
+            let d = encoder_details(&windows, video_outbound(&windows).unwrap(), None);
+            assert!(!serde_json::to_string(&d).unwrap().contains("private-device"));
+            (d.encoder_implementation, d.power_efficient_encoder)
+        };
+        assert_eq!(check("SimulcastEncoderAdapter (MediaFoundationH264 private-device)", true),
+            (Some(EncoderImplementationKind::MediaFoundation), Some(true)));
+        assert_eq!(check("OpenH264 (fallback from MediaFoundationH264 private-device)", false),
+            (Some(EncoderImplementationKind::OpenH264), Some(false)));
     }
 
     #[test]

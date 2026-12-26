@@ -78,14 +78,10 @@ impl ErrorCode {
         use ErrorCode::*;
         use ErrorSeverity::*;
         match self {
-            KeyHiddenInShare
-            | AudioMacVerLimit
-            | AudioShareSourceLost
-            | CtrlCooldown
-            | CtrlBlockedByHost
-            | CtrlRequestTimeout
-            | CtrlElevatedWindow
-            | UpdateUnconfigured => Info,
+            KeyHiddenInShare | AudioMacVerLimit | AudioShareSourceLost | CtrlCooldown
+            | CtrlBlockedByHost | CtrlRequestTimeout | CtrlElevatedWindow | UpdateUnconfigured => {
+                Info
+            }
 
             KeyTooShort
             | MicPermDenied

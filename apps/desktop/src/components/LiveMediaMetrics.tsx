@@ -10,6 +10,7 @@ export function encoderName(stats: MediaStatsPayload | null): string {
   const encoder = stats?.encoderDetails;
   switch (encoder?.encoderImplementation) {
     case "video_toolbox": return encoder.powerEfficientEncoder === true ? "VideoToolbox · 硬编" : "VideoToolbox";
+    case "media_foundation": return encoder.powerEfficientEncoder === true ? "Media Foundation · 硬编" : "Media Foundation";
     case "open_h264": return "OpenH264 · 软编";
     case "other": return "其他编码器";
     default: return "--";

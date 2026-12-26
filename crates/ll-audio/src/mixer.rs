@@ -729,9 +729,8 @@ fn accumulate_frame(
             }
         }
         (ChannelLayout::Mono, ChannelLayout::Stereo) => {
-            for (dst, &[src_l, src_r]) in accum
-                .iter_mut()
-                .zip(src.samples.as_chunks::<2>().0.iter())
+            for (dst, &[src_l, src_r]) in
+                accum.iter_mut().zip(src.samples.as_chunks::<2>().0.iter())
             {
                 let l = if src_l.is_finite() { src_l } else { 0.0 };
                 let r = if src_r.is_finite() { src_r } else { 0.0 };
@@ -793,7 +792,10 @@ mod tests {
         let sb = out_b.samples[0];
         let sneg = out_neg.samples[0];
         assert!(sa > 0.85 && sa <= 1.0, "sa out of soft-clip range: {sa}");
-        assert!(sb > sa && sb <= 1.0, "expected strict monotonicity: {sa} < {sb} <= 1.0");
+        assert!(
+            sb > sa && sb <= 1.0,
+            "expected strict monotonicity: {sa} < {sb} <= 1.0"
+        );
         assert!((sneg + sb).abs() < 1e-6, "soft_clip must be odd-symmetric");
         assert_eq!(soft_clip(f32::NAN), 0.0);
         assert_eq!(soft_clip(f32::INFINITY), 0.0);
@@ -839,8 +841,8 @@ mod tests {
         // Mute self mic and lower send_share_gain to 0.0 -> share send silenced, then 0.5 -> half.
         mixer.set_self_muted(true);
         mixer.set_send_share_gain(0.5);
-        let share_out = mixer
-            .process_send_share_frame(&AudioFrame10ms::constant(ChannelLayout::Stereo, 0.4));
+        let share_out =
+            mixer.process_send_share_frame(&AudioFrame10ms::constant(ChannelLayout::Stereo, 0.4));
         assert!((share_out.samples[0] - 0.2).abs() < 1e-6);
 
         // Mic remains hard-gated to 0.0 even when send_share_gain > 0.
@@ -922,4 +924,3 @@ mod tests {
         assert_eq!(snap3.peer_speaking.get(&bob), Some(&false));
     }
 }
-

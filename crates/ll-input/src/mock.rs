@@ -54,7 +54,10 @@ pub fn execute_guard_action(
     action: &GuardAction,
 ) -> Result<(), LlError> {
     match action {
-        GuardAction::Release(releases) => execute_releases(injector, releases).into_iter().next().map_or(Ok(()), Err),
+        GuardAction::Release(releases) => execute_releases(injector, releases)
+            .into_iter()
+            .next()
+            .map_or(Ok(()), Err),
         GuardAction::MoveAbs { px, py, bounds } => injector.move_abs(*px, *py, *bounds),
         GuardAction::MoveRel { dx, dy } => injector.move_rel(*dx, *dy),
         GuardAction::MouseBtn {
@@ -67,7 +70,9 @@ pub fn execute_guard_action(
             if let Err(e) = injector.move_abs(*px, *py, *bounds) {
                 // A failed positioning operation must not leave a prior remote
                 // press stuck. Never synthesize a down if positioning failed.
-                if !down { injector.mouse_button(*button, false)?; }
+                if !down {
+                    injector.mouse_button(*button, false)?;
+                }
                 return Err(e);
             }
             injector.mouse_button(*button, *down)
@@ -89,8 +94,10 @@ pub fn execute_guard_action(
         } => injector.key_event(code, *down, *smart_cross_os_map),
         GuardAction::ImeCommit(text) => injector.ime_commit(text),
         GuardAction::Pong { .. } => Ok(()),
-        GuardAction::Gamepad { .. } => Err(LlError::with_detail(ErrorCode::InvalidState,
-            "gamepad input requires the gamepad slot adapter")),
+        GuardAction::Gamepad { .. } => Err(LlError::with_detail(
+            ErrorCode::InvalidState,
+            "gamepad input requires the gamepad slot adapter",
+        )),
     }
 }
 
@@ -105,8 +112,10 @@ pub fn execute_releases(
         let res = match release {
             ReleaseAction::KeyUp(code) => injector.key_event(code, false, false),
             ReleaseAction::MouseUp(button) => injector.mouse_button(*button, false),
-            ReleaseAction::GamepadResetAll => Err(LlError::with_detail(ErrorCode::InvalidState,
-                "gamepad reset requires the gamepad slot adapter")),
+            ReleaseAction::GamepadResetAll => Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "gamepad reset requires the gamepad slot adapter",
+            )),
         };
         if let Err(err) = res {
             errors.push(err);
@@ -237,7 +246,8 @@ impl InputInjectorPort for MockInputInjector {
     fn move_abs(&self, px: i32, py: i32, bounds: DisplayBounds) -> Result<(), LlError> {
         self.check_simulated_os_block()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.events.push(RecordedInputEvent::MoveAbs { px, py, bounds });
+        st.events
+            .push(RecordedInputEvent::MoveAbs { px, py, bounds });
         Ok(())
     }
 
@@ -274,8 +284,7 @@ impl InputInjectorPort for MockInputInjector {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mapped = if down {
             let mapped = map_key_code_cross_os(code, smart_cross_os_map, self.host_platform);
-            st.active_key_map
-                .insert(code.to_owned(), mapped.to_owned());
+            st.active_key_map.insert(code.to_owned(), mapped.to_owned());
             st.held_keys.insert(mapped.to_owned());
             mapped.to_owned()
         } else {
@@ -544,7 +553,10 @@ mod tests {
 
         // Within 5s: no repeat elevation hint; delivery still fails.
         injector.set_clock_ms(3_500);
-        assert_eq!(injector.move_rel(10, 0).unwrap_err().code, ErrorCode::Internal);
+        assert_eq!(
+            injector.move_rel(10, 0).unwrap_err().code,
+            ErrorCode::Internal
+        );
         assert!(!injector.has_any_held_input());
 
         // At +5s: emits LL_E_CTRL_ELEVATED_WINDOW again

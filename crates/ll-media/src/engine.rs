@@ -312,6 +312,13 @@ impl MediaEngine {
         self.video_tap.share_epoch()
     }
 
+    /// A factory capability, not evidence that a live sender is using hardware.
+    pub fn advertises_hardware_h264(&self) -> bool {
+        self.factory
+            .video_encoder_codecs(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware)
+            .contains(&libwebrtc::video_codec::VideoCodec::H264)
+    }
+
     /// Returns the active low-latency configuration (playout-delay=0, PRD P95 & jitter targets).
     pub fn low_latency_config(&self) -> LowLatencyConfig {
         self.low_latency_config

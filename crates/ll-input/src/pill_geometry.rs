@@ -89,8 +89,7 @@ mod tests {
     fn macos_retina_2x_converts_physical_pixels_to_global_logical_points() {
         // 1728x1117 MacBook Pro Retina (2x): pill centered at logical x=684, y=0, 360x34 pt
         // Tauri outer_position/outer_size reports physical pixels: (1368, 0), 720x68
-        let bounds =
-            native_window_rect_to_display_bounds(1368, 0, 720, 68, 2.0, Platform::Macos);
+        let bounds = native_window_rect_to_display_bounds(1368, 0, 720, 68, 2.0, Platform::Macos);
         assert_eq!(
             bounds,
             DisplayBounds {
@@ -112,8 +111,7 @@ mod tests {
     #[test]
     fn macos_secondary_negative_display_retina_conversion() {
         // Left secondary display at logical x=-1920, pill at logical (-1140, 0), physical 2x (-2280, 0)
-        let bounds =
-            native_window_rect_to_display_bounds(-2280, 0, 720, 68, 2.0, Platform::Macos);
+        let bounds = native_window_rect_to_display_bounds(-2280, 0, 720, 68, 2.0, Platform::Macos);
         assert_eq!(bounds.x, -1140);
         assert_eq!(bounds.y, 0);
         assert_eq!(bounds.width, 360);
@@ -141,8 +139,7 @@ mod tests {
 
     #[test]
     fn invalid_scale_factor_falls_back_safely() {
-        let bounds =
-            native_window_rect_to_display_bounds(100, 20, 360, 34, 0.0, Platform::Macos);
+        let bounds = native_window_rect_to_display_bounds(100, 20, 360, 34, 0.0, Platform::Macos);
         assert_eq!(bounds.x, 100);
         assert_eq!(bounds.width, 360);
         assert_eq!(bounds.height, 34);

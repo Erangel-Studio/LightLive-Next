@@ -184,7 +184,10 @@ fn is_path_terminator(c: char) -> bool {
     c == '/'
         || c == '\\'
         || c.is_whitespace()
-        || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | ':' | '>' | '<')
+        || matches!(
+            c,
+            '"' | '\'' | ')' | ']' | '}' | ',' | ';' | ':' | '>' | '<'
+        )
 }
 
 fn redact_user_paths(input: &str) -> String {
@@ -199,9 +202,7 @@ fn redact_user_paths(input: &str) -> String {
         if let Some(prefix_len) = match_posix_home_prefix(rest) {
             out.push_str(&rest[..prefix_len]);
             let after = &rest[prefix_len..];
-            let user_len = after
-                .find(is_path_terminator)
-                .unwrap_or(after.len());
+            let user_len = after.find(is_path_terminator).unwrap_or(after.len());
             if user_len > 0 {
                 out.push_str("[REDACTED]");
                 idx += prefix_len + user_len;
@@ -215,9 +216,7 @@ fn redact_user_paths(input: &str) -> String {
         if let Some(prefix_len) = match_windows_home_prefix(rest) {
             out.push_str(&rest[..prefix_len]);
             let after = &rest[prefix_len..];
-            let user_len = after
-                .find(is_path_terminator)
-                .unwrap_or(after.len());
+            let user_len = after.find(is_path_terminator).unwrap_or(after.len());
             if user_len > 0 {
                 out.push_str("[REDACTED]");
                 idx += prefix_len + user_len;
@@ -303,7 +302,9 @@ fn redact_auth_headers_and_secrets(input: &str) -> String {
             out.push_str(&rest[..auth_prefix_len]);
             let after = &rest[auth_prefix_len..];
             let val_len = after
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
                 .unwrap_or(after.len());
             if val_len > 0 {
                 out.push_str("[REDACTED]");
@@ -573,9 +574,12 @@ fn looks_like_email(s: &str) -> bool {
     if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
         return false;
     }
-    domain_parts
-        .iter()
-        .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    domain_parts.iter().all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 fn looks_like_hyphenated_room_key(s: &str) -> bool {
@@ -843,9 +847,13 @@ impl CrashReportStore {
                 .collect(),
         };
 
-        let payload_json = serde_json::to_string(&sanitized_record.to_json_value()).map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("serialize upload payload: {e}"))
-        })?;
+        let payload_json =
+            serde_json::to_string(&sanitized_record.to_json_value()).map_err(|e| {
+                LlError::with_detail(
+                    ErrorCode::Internal,
+                    format!("serialize upload payload: {e}"),
+                )
+            })?;
 
         Ok(Some(CrashUploadPayload {
             record: sanitized_record,
@@ -880,7 +888,10 @@ impl CrashReportStore {
         if let Some(parent) = self.store_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
-                    LlError::with_detail(ErrorCode::Internal, format!("create crash store dir: {e}"))
+                    LlError::with_detail(
+                        ErrorCode::Internal,
+                        format!("create crash store dir: {e}"),
+                    )
                 })?;
             }
         }
@@ -915,7 +926,10 @@ mod tests {
 
     #[test]
     fn default_consent_is_ask_every_time_never_auto_upload() {
-        assert_eq!(CrashConsentChoice::default(), CrashConsentChoice::AskEveryTime);
+        assert_eq!(
+            CrashConsentChoice::default(),
+            CrashConsentChoice::AskEveryTime
+        );
         assert!(CrashReportStore::should_prompt_upload(
             CrashConsentChoice::AskEveryTime
         ));
@@ -948,16 +962,37 @@ mod tests {
         let clean = sanitize_crash_text(raw);
 
         assert!(!clean.contains("alice"), "macOS username leaked: {clean}");
-        assert!(!clean.contains("BobSmith"), "Windows username leaked: {clean}");
+        assert!(
+            !clean.contains("BobSmith"),
+            "Windows username leaked: {clean}"
+        );
         assert!(!clean.contains("charlie"), "Linux username leaked: {clean}");
-        assert!(!clean.contains("ABCD-EFGH-JKLM-NPQR"), "room key leaked: {clean}");
-        assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"), "token leaked: {clean}");
+        assert!(
+            !clean.contains("ABCD-EFGH-JKLM-NPQR"),
+            "room key leaked: {clean}"
+        );
+        assert!(
+            !clean.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "token leaked: {clean}"
+        );
         assert!(!clean.contains("hunter2"), "password leaked: {clean}");
-        assert!(!clean.contains("super_secret_token_999"), "bearer leaked: {clean}");
+        assert!(
+            !clean.contains("super_secret_token_999"),
+            "bearer leaked: {clean}"
+        );
         assert!(!clean.contains("192.168.1.42"), "IPv4 leaked: {clean}");
-        assert!(!clean.contains("2001:db8::1"), "IPv6 bracketed leaked: {clean}");
-        assert!(!clean.contains("fe80::1a2b:3c4d"), "IPv6 raw leaked: {clean}");
-        assert!(!clean.contains("alice.dev@example.com"), "email leaked: {clean}");
+        assert!(
+            !clean.contains("2001:db8::1"),
+            "IPv6 bracketed leaked: {clean}"
+        );
+        assert!(
+            !clean.contains("fe80::1a2b:3c4d"),
+            "IPv6 raw leaked: {clean}"
+        );
+        assert!(
+            !clean.contains("alice.dev@example.com"),
+            "email leaked: {clean}"
+        );
 
         // Useful technical context MUST survive
         assert!(clean.contains("/Users/[REDACTED]/dev/LightLive"));

@@ -239,8 +239,7 @@ impl MockAudioBackend {
         let (was_capturing, list) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.mac_apps.retain(|a| a.pid != pid);
-            let was_capturing =
-                guard.share_audio_active && guard.active_share_app_pid == Some(pid);
+            let was_capturing = guard.share_audio_active && guard.active_share_app_pid == Some(pid);
             if was_capturing {
                 guard.share_audio_active = false;
                 guard.active_share_app_pid = None;

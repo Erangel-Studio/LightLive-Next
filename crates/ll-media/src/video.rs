@@ -180,16 +180,22 @@ fn dispatch_tapped_frame(
             routing
                 .rate
                 .record(Instant::now(), width, height, payload.len(), is_keyframe);
-            let config_changed = match sub.last_config.lock() {
-                Ok(mut last) => {
-                    if *last != Some(cfg) {
-                        *last = Some(cfg);
-                        true
-                    } else {
-                        false
+            // Only emit CONFIG_RESET on keyframes so in-flight delta frames arriving
+            // after `reset_stream_config()` never force a WebCodecs reconfigure without an IDR.
+            let config_changed = if is_keyframe {
+                match sub.last_config.lock() {
+                    Ok(mut last) => {
+                        if *last != Some(cfg) {
+                            *last = Some(cfg);
+                            true
+                        } else {
+                            false
+                        }
                     }
+                    Err(_) => false,
                 }
-                Err(_) => false,
+            } else {
+                false
             };
 
             let mut flags = 0u8;
@@ -834,6 +840,57 @@ mod tests {
         // Verify 24B wire header roundtrip
         let wire = frames[0].encode();
         assert_eq!(VideoFramePacket::decode(&wire), Some(frames[0].clone()));
+    }
+
+    #[test]
+    fn reset_stream_config_only_marks_next_keyframe_not_inflight_deltas() {
+        let handle = VideoTapHandle::register(9);
+        let source = handle.register_source("peer-a");
+        handle.set_share_owner(9, Some("peer-a"));
+        let received = Arc::new(Mutex::new(Vec::<VideoFramePacket>::new()));
+        let rx_clone = Arc::clone(&received);
+        handle.set_callback(Some(Arc::new(move |pkt| {
+            rx_clone.lock().unwrap().push(pkt);
+        })));
+
+        dispatch_tapped_frame(
+            source,
+            VIDEO_CODEC_H264_ANNEXB,
+            true,
+            1920,
+            1080,
+            1000,
+            &[0, 0, 0, 1, 0x65],
+        );
+        handle.reset_stream_config();
+        // In-flight delta arriving after reset_stream_config() must NOT get CONFIG_RESET.
+        dispatch_tapped_frame(
+            source,
+            VIDEO_CODEC_H264_ANNEXB,
+            false,
+            1920,
+            1080,
+            2000,
+            &[0, 0, 0, 1, 0x41],
+        );
+        // Subsequent keyframe gets KEYFRAME | CONFIG_RESET.
+        dispatch_tapped_frame(
+            source,
+            VIDEO_CODEC_H264_ANNEXB,
+            true,
+            1920,
+            1080,
+            3000,
+            &[0, 0, 0, 1, 0x65],
+        );
+
+        let frames = received.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1].flags, 0);
+        assert_eq!(
+            frames[2].flags,
+            VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET
+        );
     }
 
     #[test]

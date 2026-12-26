@@ -139,6 +139,9 @@ fn main() {
     match target_os.as_str() {
         "windows" => {
             println!("cargo:rustc-link-lib=dylib=msdmo");
+            println!("cargo:rustc-link-lib=dylib=mfplat");
+            println!("cargo:rustc-link-lib=dylib=mfreadwrite");
+            println!("cargo:rustc-link-lib=dylib=mfuuid");
             println!("cargo:rustc-link-lib=dylib=wmcodecdspuuid");
             println!("cargo:rustc-link-lib=dylib=dmoguids");
             println!("cargo:rustc-link-lib=dylib=crypt32");
@@ -168,6 +171,7 @@ fn main() {
                 //.file("src/vaapi/vaapi_encoder_factory.cpp")
                 //.file("src/vaapi/h264_encoder_impl.cpp")
                 .flag("/std:c++20")
+                .file("src/windows/mf_h264_encoder_factory.cpp")
                 //.flag("/wd4819")
                 //.flag("/wd4068")
                 .flag("/EHsc");

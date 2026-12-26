@@ -24,6 +24,17 @@ use windows::Win32::System::WinRT::{
 use crate::backend::{fit_dimensions_to_preset, CapturedRawFrame, RawFrameFormat};
 use ll_proto::{ErrorCode, LlError, QualityPresetId};
 
+/// `S_OK` / `windows::core::Error::empty()` returned when `TryGetNextFrame` yields a null frame.
+const S_OK_CODE: i32 = 0;
+/// `E_POINTER`, returned by older `windows-core` bindings for a null WinRT reference.
+const E_POINTER_CODE: i32 = 0x8000_4003_u32 as i32;
+/// `RPC_E_CHANGED_MODE`, returned when a reused blocking worker already initialized STA.
+const RPC_E_CHANGED_MODE_CODE: i32 = 0x8001_0106_u32 as i32;
+
+fn is_idle_frame_error(err: &windows::core::Error) -> bool {
+    matches!(err.code().0, S_OK_CODE | E_POINTER_CODE)
+}
+
 fn error(where_: &str, e: windows::core::Error) -> LlError {
     LlError::with_detail(
         ErrorCode::InvalidState,
@@ -31,16 +42,29 @@ fn error(where_: &str, e: windows::core::Error) -> LlError {
     )
 }
 
-struct Apartment;
+struct Apartment {
+    should_uninitialize: bool,
+}
 impl Apartment {
     fn new() -> Result<Self, LlError> {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| error("initialize WinRT", e))?;
-        Ok(Self)
+        // SAFETY: Initializes WinRT on this thread; `Drop` calls `RoUninitialize` only on success.
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self {
+                should_uninitialize: true,
+            }),
+            Err(e) if e.code().0 == RPC_E_CHANGED_MODE_CODE => Ok(Self {
+                should_uninitialize: false,
+            }),
+            Err(e) => Err(error("initialize WinRT", e)),
+        }
     }
 }
 impl Drop for Apartment {
     fn drop(&mut self) {
-        unsafe { RoUninitialize() };
+        if self.should_uninitialize {
+            // SAFETY: Paired 1:1 with the successful `RoInitialize` on this thread.
+            unsafe { RoUninitialize() };
+        }
     }
 }
 
@@ -165,11 +189,12 @@ impl WgcCapture {
                 "capture source closed",
             ));
         }
-        // TryGetNextFrame returns a null WinRT reference until a frame is available.
-        // windows-core maps null reference to E_POINTER. Only that specific case is idle.
+        // TryGetNextFrame returns S_OK with a null WinRT reference until a frame is available.
+        // windows-core 0.58 maps a null interface pointer to `Error::empty()` (`HRESULT(0)`),
+        // while older bindings map it to `E_POINTER`. Treat both as idle.
         let frame = match self.pool.TryGetNextFrame() {
             Ok(f) => f,
-            Err(e) if e.code().0 == 0x80004003u32 as i32 => return Ok(None),
+            Err(e) if is_idle_frame_error(&e) => return Ok(None),
             Err(e) => return Err(error("get frame", e)),
         };
         let size = frame
@@ -313,5 +338,16 @@ mod tests {
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         assert_eq!(resize_bgra(&input, 12, 2, 2, 1, 1), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn idle_frame_error_matches_empty_and_e_pointer_only() {
+        assert!(is_idle_frame_error(&windows::core::Error::empty()));
+        assert!(is_idle_frame_error(&windows::core::Error::from_hresult(
+            windows::core::HRESULT(E_POINTER_CODE),
+        )));
+        assert!(!is_idle_frame_error(&windows::core::Error::from_hresult(
+            windows::core::HRESULT(0x8007_0005_u32 as i32),
+        )));
     }
 }

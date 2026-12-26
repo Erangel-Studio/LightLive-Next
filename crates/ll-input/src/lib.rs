@@ -90,18 +90,37 @@ struct UnsupportedInjector;
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 impl UnsupportedInjector {
     fn unsupported() -> Result<(), ll_proto::LlError> {
-        Err(ll_proto::LlError::with_detail(ll_proto::ErrorCode::InvalidState,
-            "remote input unsupported on this host"))
+        Err(ll_proto::LlError::with_detail(
+            ll_proto::ErrorCode::InvalidState,
+            "remote input unsupported on this host",
+        ))
     }
 }
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 impl InputInjectorPort for UnsupportedInjector {
-    fn move_abs(&self, _: i32, _: i32, _: ll_proto::DisplayBounds) -> Result<(), ll_proto::LlError> { Self::unsupported() }
-    fn move_rel(&self, _: i16, _: i16) -> Result<(), ll_proto::LlError> { Self::unsupported() }
-    fn mouse_button(&self, _: ll_proto::MouseButton, _: bool) -> Result<(), ll_proto::LlError> { Self::unsupported() }
-    fn mouse_wheel(&self, _: f64, _: f64) -> Result<(), ll_proto::LlError> { Self::unsupported() }
-    fn key_event(&self, _: &str, _: bool, _: bool) -> Result<(), ll_proto::LlError> { Self::unsupported() }
-    fn ime_commit(&self, _: &str) -> Result<(), ll_proto::LlError> { Self::unsupported() }
+    fn move_abs(
+        &self,
+        _: i32,
+        _: i32,
+        _: ll_proto::DisplayBounds,
+    ) -> Result<(), ll_proto::LlError> {
+        Self::unsupported()
+    }
+    fn move_rel(&self, _: i16, _: i16) -> Result<(), ll_proto::LlError> {
+        Self::unsupported()
+    }
+    fn mouse_button(&self, _: ll_proto::MouseButton, _: bool) -> Result<(), ll_proto::LlError> {
+        Self::unsupported()
+    }
+    fn mouse_wheel(&self, _: f64, _: f64) -> Result<(), ll_proto::LlError> {
+        Self::unsupported()
+    }
+    fn key_event(&self, _: &str, _: bool, _: bool) -> Result<(), ll_proto::LlError> {
+        Self::unsupported()
+    }
+    fn ime_commit(&self, _: &str) -> Result<(), ll_proto::LlError> {
+        Self::unsupported()
+    }
 }
 
 #[cfg(test)]

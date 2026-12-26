@@ -225,7 +225,10 @@ impl MacInputInjector {
 impl InputInjectorPort for MacInputInjector {
     fn move_abs(&self, px: i32, py: i32, bounds: DisplayBounds) -> Result<(), LlError> {
         Self::ensure_accessibility()?;
-        if bounds.coord_space != DisplayCoordSpace::MacGlobalPt || bounds.width <= 0 || bounds.height <= 0 {
+        if bounds.coord_space != DisplayCoordSpace::MacGlobalPt
+            || bounds.width <= 0
+            || bounds.height <= 0
+        {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "macOS injector requires DisplayCoordSpace::MacGlobalPt logical points",
@@ -302,7 +305,11 @@ impl InputInjectorPort for MacInputInjector {
             let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pt, cg_btn);
             Self::post_mouse_and_release(ev, st.modifier_flags())?;
         }
-        if down { st.held_buttons.insert(button); } else { st.held_buttons.remove(&button); }
+        if down {
+            st.held_buttons.insert(button);
+        } else {
+            st.held_buttons.remove(&button);
+        }
         Ok(())
     }
 
@@ -338,8 +345,9 @@ impl InputInjectorPort for MacInputInjector {
         if !down && !st.active_key_map.contains_key(code) {
             return Ok(());
         }
-        let effective = st.active_key_map.get(code).cloned().unwrap_or_else(||
-            map_key_code_cross_os(code, smart_cross_os_map, Platform::Macos).to_owned());
+        let effective = st.active_key_map.get(code).cloned().unwrap_or_else(|| {
+            map_key_code_cross_os(code, smart_cross_os_map, Platform::Macos).to_owned()
+        });
         let Some(keycode) = web_code_to_mac_keycode(&effective) else {
             return Err(LlError::with_detail(ErrorCode::InvalidState, "unsupported native keyboard code"));
         };
@@ -348,7 +356,10 @@ impl InputInjectorPort for MacInputInjector {
         unsafe {
             let ev = CGEventCreateKeyboardEvent(ptr::null(), keycode, down);
             if ev.is_null() {
-                return Err(LlError::with_detail(ErrorCode::Internal, "CGEventCreateKeyboardEvent failed"));
+                return Err(LlError::with_detail(
+                    ErrorCode::Internal,
+                    "CGEventCreateKeyboardEvent failed",
+                ));
             }
             if down {
                 st.active_key_map.insert(code.to_owned(), effective.clone());

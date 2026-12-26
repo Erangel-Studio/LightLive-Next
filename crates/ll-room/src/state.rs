@@ -57,15 +57,25 @@ impl RoomSession {
     pub fn apply_coord_snapshot(&mut self, mut snapshot: RoomCoordSnapshot) {
         // A new server snapshot after a reconnect is not evidence that the user
         // requested/accepted a new control grant. Require a fresh request first.
-        if self.phase == RoomPhase::Active && snapshot.control.status == ControlCoordStatus::Pending
-            && snapshot.control.pending_request.is_some() {
+        if self.phase == RoomPhase::Active
+            && snapshot.control.status == ControlCoordStatus::Pending
+            && snapshot.control.pending_request.is_some()
+        {
             self.awaiting_fresh_control_request = false;
         }
-        let is_grant = matches!(snapshot.control.status, ControlCoordStatus::Active | ControlCoordStatus::Paused);
-        if is_grant && (self.awaiting_fresh_control_request || self.disconnected_control_epoch
-            .is_some_and(|epoch| snapshot.control.control_epoch <= epoch)) {
+        let is_grant = matches!(
+            snapshot.control.status,
+            ControlCoordStatus::Active | ControlCoordStatus::Paused
+        );
+        if is_grant
+            && (self.awaiting_fresh_control_request
+                || self
+                    .disconnected_control_epoch
+                    .is_some_and(|epoch| snapshot.control.control_epoch <= epoch))
+        {
             snapshot.control = ll_proto::ControlCoordState {
-                control_epoch: snapshot.control.control_epoch, ..Default::default()
+                control_epoch: snapshot.control.control_epoch,
+                ..Default::default()
             };
         }
         // Sync local control view_mode from authoritative coordinator snapshot
@@ -98,7 +108,9 @@ impl RoomSession {
             ControlCoordStatus::Active => {
                 if self_id.is_some() && self_id == snapshot.control.host_peer_id.as_deref() {
                     self.local_control.view_mode = ControlViewMode::HostActive;
-                } else if self_id.is_some() && self_id == snapshot.control.controller_peer_id.as_deref() {
+                } else if self_id.is_some()
+                    && self_id == snapshot.control.controller_peer_id.as_deref()
+                {
                     // Never auto-jump into L3b active focus!
                     if self.local_control.view_mode != ControlViewMode::L3bActive {
                         self.local_control.view_mode = ControlViewMode::L3aStandby;
@@ -111,7 +123,9 @@ impl RoomSession {
                 self.local_control.relative_mouse_locked = false;
                 if self_id.is_some() && self_id == snapshot.control.host_peer_id.as_deref() {
                     self.local_control.view_mode = ControlViewMode::HostPaused;
-                } else if self_id.is_some() && self_id == snapshot.control.controller_peer_id.as_deref() {
+                } else if self_id.is_some()
+                    && self_id == snapshot.control.controller_peer_id.as_deref()
+                {
                     self.local_control.view_mode = ControlViewMode::L3aStandby;
                 } else {
                     self.local_control.view_mode = ControlViewMode::None;
@@ -158,7 +172,12 @@ impl RoomSession {
         if self.phase == RoomPhase::Reconnecting && !muted {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
-        if !muted && matches!(self.local_voice.mic_perm, MicPermState::Denied | MicPermState::PermanentlyDenied) {
+        if !muted
+            && matches!(
+                self.local_voice.mic_perm,
+                MicPermState::Denied | MicPermState::PermanentlyDenied
+            )
+        {
             return Err(LlError::new(ErrorCode::MicPermDenied));
         }
         self.local_voice.muted = muted;
@@ -166,7 +185,9 @@ impl RoomSession {
     }
 
     pub fn set_peer_volume(&mut self, peer_id: PeerId, gain: f32) {
-        if !gain.is_finite() { return; }
+        if !gain.is_finite() {
+            return;
+        }
         self.local_voice
             .peer_volumes
             .insert(peer_id, gain.clamp(0.0, 2.0));
@@ -227,10 +248,19 @@ impl RoomSession {
     }
 
     /// Switching focus L3a <-> L3b (or decoder stall fallback).
-    pub fn set_control_focus(&mut self, focused: bool, relative_mouse: bool) -> Result<(), LlError> {
-        if focused && (self.phase != RoomPhase::Active || !self.coord.as_ref().is_some_and(|c|
-            c.control.status == ControlCoordStatus::Active && c.control.controller_peer_id.is_some()
-            && c.control.controller_peer_id == self.self_peer_id)) {
+    pub fn set_control_focus(
+        &mut self,
+        focused: bool,
+        relative_mouse: bool,
+    ) -> Result<(), LlError> {
+        if focused
+            && (self.phase != RoomPhase::Active
+                || !self.coord.as_ref().is_some_and(|c| {
+                    c.control.status == ControlCoordStatus::Active
+                        && c.control.controller_peer_id.is_some()
+                        && c.control.controller_peer_id == self.self_peer_id
+                }))
+        {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
         match self.local_control.view_mode {
@@ -352,7 +382,10 @@ mod tests {
     fn key_reveal_blocked_in_share_and_reconnect_mute_sticks() {
         let mut sess = RoomSession::new();
         sess.begin_join("••••-••••".into(), "ll-img://localhost/nonce".into());
-        sess.on_welcome("peerA".into(), base_coord(vec![peer("peerA", 0), peer("peerB", 1)], false));
+        sess.on_welcome(
+            "peerA".into(),
+            base_coord(vec![peer("peerA", 0), peer("peerB", 1)], false),
+        );
 
         assert!(sess.can_reveal_key());
         assert!(sess.ui_snapshot().chat.can_send);
@@ -385,9 +418,14 @@ mod tests {
         coord.control.controller_peer_id = Some("peerA".into());
         sess.on_welcome("peerA".into(), coord.clone());
         sess.set_control_focus(true, true).unwrap();
-        sess.chat.push_text("msg".into(), "peerA".into(), 1, "kept".into(), &[], false).unwrap();
+        sess.chat
+            .push_text("msg".into(), "peerA".into(), 1, "kept".into(), &[], false)
+            .unwrap();
         sess.guard.pressed.record_key_down("KeyA");
-        assert_eq!(sess.on_network_reconnecting(), vec![crate::ReleaseAction::KeyUp("KeyA".into())]);
+        assert_eq!(
+            sess.on_network_reconnecting(),
+            vec![crate::ReleaseAction::KeyUp("KeyA".into())]
+        );
         assert!(sess.on_network_reconnecting().is_empty());
         assert!(sess.set_muted(false).is_err());
         assert!(sess.local_voice.muted);
@@ -421,19 +459,31 @@ mod tests {
     fn denied_mic_and_invalid_gains_do_not_change_audio_state() {
         let mut sess = RoomSession::new();
         sess.local_voice.mic_perm = MicPermState::PermanentlyDenied;
-        assert_eq!(sess.set_muted(false).unwrap_err().code, ErrorCode::MicPermDenied);
+        assert_eq!(
+            sess.set_muted(false).unwrap_err().code,
+            ErrorCode::MicPermDenied
+        );
         assert!(sess.local_voice.muted);
         sess.set_peer_volume("p".into(), f32::NAN);
         sess.set_share_gains(Some(f32::NAN), Some(f32::INFINITY));
         assert!(sess.local_voice.peer_volumes.is_empty());
-        assert_eq!((sess.local_voice.send_share_gain, sess.local_voice.recv_share_gain), (1., 1.));
+        assert_eq!(
+            (
+                sess.local_voice.send_share_gain,
+                sess.local_voice.recv_share_gain
+            ),
+            (1., 1.)
+        );
     }
 
     #[test]
     fn leave_room_wipes_chat_and_per_room_gains() {
         let mut sess = RoomSession::new();
         sess.begin_join("••••-••••".into(), "ll-img://localhost/nonce".into());
-        sess.on_welcome("peerA".into(), base_coord(vec![peer("peerA", 0), peer("peerB", 1)], false));
+        sess.on_welcome(
+            "peerA".into(),
+            base_coord(vec![peer("peerA", 0), peer("peerB", 1)], false),
+        );
         sess.set_peer_volume("peerB".into(), 1.8);
         sess.set_share_gains(Some(0.4), Some(0.6));
         sess.chat

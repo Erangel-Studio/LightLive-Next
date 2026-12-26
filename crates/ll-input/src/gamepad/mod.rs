@@ -63,7 +63,9 @@ mod tests {
                 rt: 255,
             };
             let wire = encode_gamepad_frame(&raw).unwrap();
-            let decoded = decode_gamepad_frame(&wire).unwrap().with_deadzone(DEFAULT_RADIAL_DEADZONE);
+            let decoded = decode_gamepad_frame(&wire)
+                .unwrap()
+                .with_deadzone(DEFAULT_RADIAL_DEADZONE);
 
             if idx == 0 {
                 assert_eq!((decoded.lx, decoded.ly), (0, 0));

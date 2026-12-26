@@ -42,23 +42,30 @@ fn ipv6_re() -> &'static Regex {
 
 fn redact_text(text: &str, secrets: &SensitiveSecrets, hits: &mut usize) -> String {
     let mut out = text.to_owned();
-    for secret in secrets.raw_key.iter().chain(secrets.nicknames.iter()).chain(secrets.chat_snippets.iter()) {
+    for secret in secrets
+        .raw_key
+        .iter()
+        .chain(secrets.nicknames.iter())
+        .chain(secrets.chat_snippets.iter())
+    {
         if !secret.is_empty() && out.contains(secret.as_str()) {
             *hits += 1;
             out = out.replace(secret.as_str(), "[REDACTED]");
         }
     }
 
-    out = ipv6_re().replace_all(&out, |capture: &regex::Captures<'_>| {
-        let candidate = capture.get(0).expect("entire match").as_str();
-        let address = candidate.split('%').next().unwrap_or(candidate);
-        if address.parse::<std::net::Ipv6Addr>().is_ok() {
-            *hits += 1;
-            "[REDACTED]".to_owned()
-        } else {
-            candidate.to_owned()
-        }
-    }).into_owned();
+    out = ipv6_re()
+        .replace_all(&out, |capture: &regex::Captures<'_>| {
+            let candidate = capture.get(0).expect("entire match").as_str();
+            let address = candidate.split('%').next().unwrap_or(candidate);
+            if address.parse::<std::net::Ipv6Addr>().is_ok() {
+                *hits += 1;
+                "[REDACTED]".to_owned()
+            } else {
+                candidate.to_owned()
+            }
+        })
+        .into_owned();
 
     for re in [ipv4_re(), user_path_re(), turn_cred_re()] {
         if re.is_match(&out) {
@@ -70,18 +77,32 @@ fn redact_text(text: &str, secrets: &SensitiveSecrets, hits: &mut usize) -> Stri
 }
 
 fn sensitive_field(name: &str) -> bool {
-    let normalized: String = name.chars().filter(|c| c.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase).collect();
-    matches!(normalized.as_str(),
-        "credential" | "password" | "resumetoken" | "roomkey" | "rawroomkey"
-        | "authorization" | "icepwd" | "secret" | "accesstoken")
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "credential"
+            | "password"
+            | "resumetoken"
+            | "roomkey"
+            | "rawroomkey"
+            | "authorization"
+            | "icepwd"
+            | "secret"
+            | "accesstoken"
+    )
 }
 
 fn redact_value(value: &mut serde_json::Value, secrets: &SensitiveSecrets, hits: &mut usize) {
     match value {
         serde_json::Value::String(text) => *text = redact_text(text, secrets, hits),
         serde_json::Value::Array(items) => {
-            for item in items { redact_value(item, secrets, hits); }
+            for item in items {
+                redact_value(item, secrets, hits);
+            }
         }
         serde_json::Value::Object(fields) => {
             for (key, value) in fields {
@@ -107,7 +128,10 @@ pub fn audit_and_redact(raw_json: &str, secrets: &SensitiveSecrets) -> (String, 
     };
     let mut hits = 0usize;
     redact_value(&mut value, secrets, &mut hits);
-    (serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned()), hits)
+    (
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned()),
+        hits,
+    )
 }
 
 /// Serializes an allowlisted `DiagnosticReport` and runs second-layer redaction audit.
@@ -132,7 +156,14 @@ mod tests {
         };
         let (clean, hits) = audit_and_redact(dirty, &secrets);
         assert!(hits >= 5);
-        for forbidden in ["ABCD-1234", "KingShing", "203.0.113.42", "/Users/admin", "C:\\\\Users\\\\bob", "supersecret"] {
+        for forbidden in [
+            "ABCD-1234",
+            "KingShing",
+            "203.0.113.42",
+            "/Users/admin",
+            "C:\\\\Users\\\\bob",
+            "supersecret",
+        ] {
             assert!(!clean.contains(forbidden), "Leaked {forbidden}: {clean}");
         }
     }
@@ -144,7 +175,8 @@ mod tests {
             "authorization": "Bearer synthetic",
             "nested": {"credential":"dummy-token"},
             "time": "12:30:45",
-        }).to_string();
+        })
+        .to_string();
         let secrets = SensitiveSecrets {
             raw_key: None,
             nicknames: vec!["Alice\\guest".into()],
@@ -152,14 +184,28 @@ mod tests {
         };
         let (clean, hits) = audit_and_redact(&raw, &secrets);
         assert!(hits >= 5);
-        let parsed: serde_json::Value = serde_json::from_str(&clean).expect("redacted report remains JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&clean).expect("redacted report remains JSON");
         assert_eq!(parsed["time"], "12:30:45");
         assert_eq!(parsed["authorization"], "[REDACTED]");
         assert_eq!(parsed["nested"]["credential"], "[REDACTED]");
-        for forbidden in ["Alice", "2001:db8", "/home/private", "secret", "dummy-token", "Bearer synthetic"] {
-            assert!(!clean.contains(forbidden), "leaked synthetic secret {forbidden}");
+        for forbidden in [
+            "Alice",
+            "2001:db8",
+            "/home/private",
+            "secret",
+            "dummy-token",
+            "Bearer synthetic",
+        ] {
+            assert!(
+                !clean.contains(forbidden),
+                "leaked synthetic secret {forbidden}"
+            );
         }
-        assert_eq!(audit_and_redact("invalid raw secret", &secrets), ("{}".to_owned(), 1));
+        assert_eq!(
+            audit_and_redact("invalid raw secret", &secrets),
+            ("{}".to_owned(), 1)
+        );
     }
 
     #[test]

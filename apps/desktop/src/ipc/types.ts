@@ -348,7 +348,7 @@ export interface MediaIceRouteDetails {
 }
 
 export interface MediaEncoderDetails {
-  encoderImplementation?: "video_toolbox" | "open_h264" | "other" | "unknown";
+  encoderImplementation?: "video_toolbox" | "media_foundation" | "open_h264" | "other" | "unknown";
   powerEfficientEncoder?: boolean;
   qualityLimitationReason: "none" | "cpu" | "bandwidth" | "other";
   sourceWidth?: number | null;

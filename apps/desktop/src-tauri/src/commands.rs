@@ -696,7 +696,15 @@ pub async fn room_leave(
 
 #[cfg(test)]
 pub async fn room_reset_reconnect_impl(runtime: &AppRuntime) -> Result<AppUiSnapshot, LlError> {
-    let _operation = runtime.room_op.try_lock().map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+    // Room state-sync/reconnect can briefly hold this gate while voice remains
+    // usable. Wait briefly for the serialized operation, but still fail closed
+    // if it is genuinely stuck.
+    let _operation = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime.room_op.lock(),
+    )
+    .await
+    .map_err(|_| LlError::new(ErrorCode::ShareStartTimeout))?;
     {
         let mut sess=runtime.session.write().map_err(|_| LlError::new(ErrorCode::Internal))?;
         let releases=sess.on_network_reconnecting();
@@ -1382,6 +1390,28 @@ pub async fn wait_for_share_ack(runtime:&AppRuntime, token:(u64,u64), min_epoch:
     }).await.unwrap_or(false)
 }
 
+fn sender_preset_for_capability(requested: QualityPresetId, windows_hw_h264: Option<bool>) -> QualityPresetId {
+    if requested == QualityPresetId::Ultra4k60 && windows_hw_h264 == Some(false) {
+        QualityPresetId::High1440p60
+    } else {
+        requested
+    }
+}
+
+// Resolve at the epoch boundary. Source switches deliberately re-use the
+// authoritative, already-resolved preset; source_change cannot change presets.
+fn effective_sender_preset(runtime: &AppRuntime, requested: QualityPresetId) -> QualityPresetId {
+    if !cfg!(windows) || requested != QualityPresetId::Ultra4k60 {
+        return requested;
+    }
+    let supported = runtime.real_media.as_ref().map(|engine| engine.advertises_hardware_h264());
+    let effective = sender_preset_for_capability(requested, supported);
+    if effective != requested {
+        runtime.record_event("warn", "share.fallback.no_h264_hardware.ultra_to_high", None);
+    }
+    effective
+}
+
 async fn configure_share_pipeline(runtime: &AppRuntime, token:(u64,u64), kind: ShareSourceKind, id: &str, preset: QualityPresetId, with_audio: bool, pid: Option<u32>) -> Result<(u32,u32), LlError> {
     runtime.reset_share_pipeline(token)?;
     runtime.audio.stop_share_audio().await?;
@@ -1424,6 +1454,7 @@ async fn share_start_locked(
         || (runtime.real_media.is_some() && !runtime.has_live_signaling()) {
         return Err(LlError::new(ErrorCode::InvalidState));
     }
+    let preset_id = effective_sender_preset(runtime, preset_id);
     let token=runtime.begin_share_transition()?;
     if expected_generation.is_some_and(|generation| generation != token.0) { return Err(LlError::new(ErrorCode::InvalidState)); }
     let started = configure_share_pipeline(runtime,token,source_kind,&source_id,preset_id,with_audio,mac_app_pid).await;
@@ -1728,6 +1759,7 @@ pub async fn share_set_sender_preset_impl(runtime: &AppRuntime, preset_id: Quali
         && c.share.status == ShareCoordStatus::Active
         && snapshot.self_peer_id.is_some() && c.share.sharer_peer_id == snapshot.self_peer_id)
         .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+    let preset_id = effective_sender_preset(runtime, preset_id);
     if coord.share.preset_id == preset_id { return Ok(snapshot); }
     let source = runtime.capture.active_capture_source().ok_or_else(|| LlError::with_detail(
         ErrorCode::InvalidState, "No active capture source; choose a source again"))?;
@@ -1898,6 +1930,7 @@ pub async fn share_swap_commit(
         if !runtime.has_live_signaling() || runtime.ui_snapshot().phase != RoomPhase::Active { return Err(LlError::new(ErrorCode::InvalidState)); }
         let prior=runtime.ui_snapshot().coord.ok_or_else(||LlError::new(ErrorCode::InvalidState))?;
         let token=runtime.begin_share_transition()?;
+        let preset_id = effective_sender_preset(&runtime, preset_id);
         let prepared = configure_share_pipeline(&runtime, token, source_kind, &source_id, preset_id, with_audio, mac_app_pid).await;
         let dimensions=prepared.as_ref().ok().copied();
         let result = match prepared {
@@ -2233,7 +2266,8 @@ pub async fn ctrl_decide(
             runtime.prepare_control_grant(pending.requester_peer_id.clone(),granted_scope,&display,share_epoch,expected_epoch).await?;
         }
         if new_share {
-            let preset=runtime.settings.read().map(|s|s.audio.default_share_preset).unwrap_or_default();
+            let requested = runtime.settings.read().map(|s| s.audio.default_share_preset).unwrap_or_default();
+            let preset = effective_sender_preset(&runtime, requested);
             match configure_share_pipeline(&runtime,share_token.ok_or_else(||LlError::new(ErrorCode::InvalidState))?,ShareSourceKind::Display,&display,preset,false,None).await {
                 Ok((width,height)) => payload["sharePayload"]=json!({"presetId":preset,"sourceKind":"display","sourceDisplayId":display,"displayWidth":width,"displayHeight":height,"hasAudio":false}),
                 Err(err) => { runtime.stop_local_share().await; return Err(err); }
@@ -3625,6 +3659,15 @@ mod tests {
         }).is_err());
         assert_eq!(rt.settings.read().unwrap().self_nickname, before.self_nickname);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sender_fallback_preserves_hardware_or_unknown_and_only_limits_ultra() {
+        use QualityPresetId::{High1440p60, Office1080p30, Ultra4k60};
+        assert_eq!(sender_preset_for_capability(Ultra4k60, Some(false)), High1440p60);
+        assert_eq!(sender_preset_for_capability(Ultra4k60, Some(true)), Ultra4k60);
+        assert_eq!(sender_preset_for_capability(Ultra4k60, None), Ultra4k60);
+        assert_eq!(sender_preset_for_capability(Office1080p30, Some(false)), Office1080p30);
     }
 
     #[tokio::test]

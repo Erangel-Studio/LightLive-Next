@@ -510,3 +510,49 @@ impl CaptureOsBackend for WinWgcBackend {
             .map(|d| d.bounds)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    #[ignore = "requires interactive Windows desktop with active display"]
+    async fn live_wgc_primary_display_capture_delivers_frames_and_survives_idle() {
+        let backend = WinWgcBackend::new();
+        let displays = WinWgcBackend::enumerate_displays();
+        let primary = displays.first().expect("at least one Windows display");
+        let frames = Arc::new(AtomicUsize::new(0));
+        let frames_cb = Arc::clone(&frames);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_cb = Arc::clone(&closed);
+
+        let started = backend
+            .start_capture(
+                ShareSourceKind::Display,
+                &primary.id,
+                QualityPresetId::Office1080p30,
+                Arc::new(move |frame| {
+                    assert!(frame.width >= 2 && frame.height >= 2);
+                    frames_cb.fetch_add(1, Ordering::Relaxed);
+                }),
+                Arc::new(move |_| {
+                    closed_cb.store(true, Ordering::Release);
+                }),
+            )
+            .await
+            .expect("WGC primary display capture should start");
+
+        assert_eq!(started.id, primary.id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            frames.load(Ordering::Relaxed) >= 1,
+            "expected at least one captured BGRA frame"
+        );
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "WGC capture must not emit SourceClosed on idle ticks"
+        );
+        backend.stop_capture().await.expect("stop_capture");
+    }
+}

@@ -58,6 +58,8 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
 
   bool Configure(const Settings& settings) override {
     settings_ = settings;
+    last_width_ = 0;
+    last_height_ = 0;
     auto buf = webrtc::I420Buffer::Create(2, 2);
     webrtc::I420Buffer::SetBlack(buf.get());
     dummy_buffer_ = buf;
@@ -75,14 +77,23 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
 
     const bool is_keyframe =
         input_image._frameType == webrtc::VideoFrameType::kVideoFrameKey;
+    // WebRTC H.264 depacketizer typically sets _encodedWidth/_encodedHeight only on
+    // keyframes (from SPS) and leaves them 0 on delta frames. Cache the last known
+    // coded dimensions so delta frames do not flip back to stale max_render_resolution().
+    if (input_image._encodedWidth > 0 && input_image._encodedHeight > 0 &&
+        input_image._encodedWidth <= 65535 &&
+        input_image._encodedHeight <= 65535) {
+      last_width_ = static_cast<uint16_t>(input_image._encodedWidth);
+      last_height_ = static_cast<uint16_t>(input_image._encodedHeight);
+    }
     const uint16_t width =
-        static_cast<uint16_t>(input_image._encodedWidth > 0
-                                  ? input_image._encodedWidth
-                                  : settings_.max_render_resolution().Width());
+        last_width_ > 0
+            ? last_width_
+            : static_cast<uint16_t>(settings_.max_render_resolution().Width());
     const uint16_t height =
-        static_cast<uint16_t>(input_image._encodedHeight > 0
-                                  ? input_image._encodedHeight
-                                  : settings_.max_render_resolution().Height());
+        last_height_ > 0
+            ? last_height_
+            : static_cast<uint16_t>(settings_.max_render_resolution().Height());
 
     uint64_t ts_us = 0;
     if (render_time_ms > 0) {
@@ -167,6 +178,8 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
 
   int32_t Release() override {
     callback_ = nullptr;
+    last_width_ = 0;
+    last_height_ = 0;
     return WEBRTC_VIDEO_CODEC_OK;
   }
 
@@ -180,6 +193,8 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
  private:
   uint8_t codec_byte_;
   const uint64_t source_;
+  uint16_t last_width_ = 0;
+  uint16_t last_height_ = 0;
   std::vector<uint8_t> sps_, pps_;
   Settings settings_;
   webrtc::DecodedImageCallback* callback_ = nullptr;

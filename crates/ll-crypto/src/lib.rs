@@ -10,9 +10,7 @@ use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use ll_proto::{
-    ErrorCode, LlError, UpdateManifest, MAX_ROOM_KEY_CHARS, MIN_ROOM_KEY_CHARS,
-};
+use ll_proto::{ErrorCode, LlError, UpdateManifest, MAX_ROOM_KEY_CHARS, MIN_ROOM_KEY_CHARS};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde_json::{Map, Value};
@@ -102,8 +100,8 @@ pub fn compute_dtls_proof(
     peer_id: &str,
     dtls_fingerprint: &str,
 ) -> String {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(room_auth_key)
-        .expect("HMAC accepts any 32-byte key");
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(room_auth_key).expect("HMAC accepts any 32-byte key");
     mac.update(room_id.as_bytes());
     mac.update(b"|");
     mac.update(peer_id.as_bytes());
@@ -120,10 +118,10 @@ pub fn verify_dtls_proof(
     dtls_fingerprint: &str,
     proof_hex: &str,
 ) -> Result<(), LlError> {
-    let provided = hex::decode(proof_hex.trim())
-        .map_err(|_| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(room_auth_key)
-        .expect("HMAC accepts any 32-byte key");
+    let provided =
+        hex::decode(proof_hex.trim()).map_err(|_| LlError::new(ErrorCode::PeerDtlsAuthFail))?;
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(room_auth_key).expect("HMAC accepts any 32-byte key");
     mac.update(room_id.as_bytes());
     mac.update(b"|");
     mac.update(peer_id.as_bytes());
@@ -265,9 +263,12 @@ mod tests {
         // the deterministic seed is synthetic and never a production key.
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../scripts/release-signature.fixture.json"
-        )).unwrap();
+        ))
+        .unwrap();
         let vk: [u8; 32] = hex::decode(fixture["publicKeyHex"].as_str().unwrap())
-            .unwrap().try_into().unwrap();
+            .unwrap()
+            .try_into()
+            .unwrap();
         let manifest: UpdateManifest = serde_json::from_value(fixture["manifest"].clone()).unwrap();
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.channel, UpdateChannel::Beta);
@@ -285,7 +286,10 @@ mod tests {
 
         let mut tampered = manifest;
         tampered.assets.get_mut("windows-x64").unwrap().size_bytes += 1;
-        assert_eq!(verify_update_manifest(&tampered, &vk).unwrap_err().code, ErrorCode::UpdateVerifyFail);
+        assert_eq!(
+            verify_update_manifest(&tampered, &vk).unwrap_err().code,
+            ErrorCode::UpdateVerifyFail
+        );
     }
 
     #[test]

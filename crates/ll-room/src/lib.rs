@@ -9,7 +9,5 @@ pub mod state;
 
 pub use chat_store::{ChatStore, ImageReadResult, StoredImage};
 pub use diag::{audit_and_redact, export_sanitized_json, SensitiveSecrets};
-pub use remote_guard::{
-    GuardAction, GuardStatus, ReleaseAction, RemoteGuard, RevokeReason,
-};
+pub use remote_guard::{GuardAction, GuardStatus, ReleaseAction, RemoteGuard, RevokeReason};
 pub use state::RoomSession;

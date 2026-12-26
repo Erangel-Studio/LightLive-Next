@@ -248,7 +248,8 @@ mod tests {
             }
         }
 
-        let kf = got_keyframe.expect("Did not receive tapped H.264 Annex-B keyframe within timeout");
+        let kf =
+            got_keyframe.expect("Did not receive tapped H.264 Annex-B keyframe within timeout");
         let nals = list_h264_nal_types(&kf.payload);
         let codec_str = parse_h264_sps_codec_string(&kf.payload)
             .expect("Tapped H.264 keyframe must include inline SPS for WebCodecs avc1.PPCCLL");
@@ -266,14 +267,16 @@ mod tests {
         assert!(nals.contains(&7), "Missing SPS NAL (7): {nals:?}");
         assert!(nals.contains(&8), "Missing PPS NAL (8): {nals:?}");
         assert!(nals.contains(&5), "Missing IDR NAL (5): {nals:?}");
-        assert!(codec_str.starts_with("avc1."), "Bad codec string: {codec_str}");
+        assert!(
+            codec_str.starts_with("avc1."),
+            "Bad codec string: {codec_str}"
+        );
 
         // Persist captured keyframe for WebCodecs VideoDecoder headless verification
         let tmp_dir = std::env::temp_dir();
         std::fs::write(tmp_dir.join("ll_w0_1_h264_keyframe.bin"), &kf.payload)
             .expect("write keyframe bin");
-        std::fs::write(tmp_dir.join("ll_w0_1_codec.txt"), &codec_str)
-            .expect("write codec txt");
+        std::fs::write(tmp_dir.join("ll_w0_1_codec.txt"), &codec_str).expect("write codec txt");
 
         ice_s2r.abort();
         ice_r2s.abort();

@@ -239,6 +239,11 @@ describe("V1 Views smoke tests", () => {
     expect(screen.getByText("3.42 ms")).toBeVisible();
     expect(screen.getByText("srflx → srflx")).toBeVisible();
     expect(screen.getByText("9.80 Mbps")).toBeVisible();
+    act(() => useAppStore.getState().setMediaStats({ ...stats, encoderDetails: { ...stats.encoderDetails!, encoderImplementation: "media_foundation", powerEfficientEncoder: true } }));
+    expect(button).toHaveTextContent("Media Foundation · 硬编");
+    act(() => useAppStore.getState().setMediaStats({ ...stats, encoderDetails: { ...stats.encoderDetails!, encoderImplementation: "media_foundation", powerEfficientEncoder: false } }));
+    expect(button).toHaveTextContent("Media Foundation");
+    expect(button).not.toHaveTextContent("Media Foundation · 硬编");
     act(() => useAppStore.getState().setMediaStats({ ...stats, iceRouteDetails: null, encoderDetails: null }));
     expect(screen.queryByText("3.42 ms")).not.toBeInTheDocument();
     expect(screen.queryByText("6.42 Mbps")).not.toBeInTheDocument();

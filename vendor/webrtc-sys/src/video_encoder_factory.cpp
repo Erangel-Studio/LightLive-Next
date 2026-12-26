@@ -32,6 +32,9 @@
 #include "api/video_codecs/video_encoder_factory_template.h"
 #include "livekit/encoded_video_frame_buffer.h"
 #include "livekit/objc_video_factory.h"
+#if defined(_WIN32)
+#include "windows/mf_h264_encoder_factory.h"
+#endif
 #include "livekit/passthrough_video_encoder.h"
 #include "livekit/webrtc.h"
 #include "media/base/media_constants.h"
@@ -322,6 +325,14 @@ rust::Vec<VideoEncoderBackend> video_encoder_backend_list() {
   hardware_backend_listed = true;
 #endif
 
+#if defined(_WIN32)
+  if (webrtc::MediaFoundationH264VideoEncoderFactory::IsSupported()) {
+    has_hardware_backend = true;
+    hardware_backend_listed = true;
+    backends.push_back(VideoEncoderBackend::Hardware);
+  }
+#endif
+
 #if defined(USE_JETSON_VIDEO_CODEC)
   if (webrtc::JetsonVideoEncoderFactory::IsSupported()) {
     has_hardware_backend = true;
@@ -367,6 +378,14 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
       factories_,
       VideoEncoderBackend::Hardware,
       CreateAndroidVideoEncoderFactory());
+#endif
+
+#if defined(_WIN32)
+  if (webrtc::MediaFoundationH264VideoEncoderFactory::IsSupported()) {
+    AddBackendFactory(
+        factories_, VideoEncoderBackend::Hardware,
+        std::make_unique<webrtc::MediaFoundationH264VideoEncoderFactory>());
+  }
 #endif
 
   AddJetsonFactory(factories_);

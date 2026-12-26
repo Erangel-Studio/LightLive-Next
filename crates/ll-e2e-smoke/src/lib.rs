@@ -50,10 +50,8 @@ mod tests {
             .join("../../workers/signaling")
             .canonicalize()
             .expect("workers/signaling path");
-        let persist_dir = std::env::temp_dir().join(format!(
-            "ll-wrangler-smoke-{}-{port}",
-            std::process::id()
-        ));
+        let persist_dir =
+            std::env::temp_dir().join(format!("ll-wrangler-smoke-{}-{port}", std::process::id()));
 
         let pnpm_bin = if cfg!(target_os = "windows") {
             "pnpm.cmd"
@@ -94,8 +92,9 @@ mod tests {
         panic!("wrangler dev did not become healthy on port {port}");
     }
 
-    type WsStream =
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+    type WsStream = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
 
     async fn ws_send(ws: &mut WsStream, msg_type: &str, payload: Value) {
         let env = WsEnvelope {
@@ -218,9 +217,8 @@ mod tests {
                         .as_str()
                         .unwrap_or("")
                         .to_owned(),
-                    sdp_mline_index: env.payload["data"]["sdpMlineIndex"]
-                        .as_i64()
-                        .unwrap_or(0) as i32,
+                    sdp_mline_index: env.payload["data"]["sdpMlineIndex"].as_i64().unwrap_or(0)
+                        as i32,
                     candidate: env.payload["data"]["candidate"]
                         .as_str()
                         .unwrap_or("")
@@ -380,7 +378,12 @@ mod tests {
                 observed.0 += 1;
                 observed.1 = rate;
                 observed.2 = channels;
-                observed.3 = observed.3.max(pcm.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0));
+                observed.3 = observed.3.max(
+                    pcm.iter()
+                        .map(|sample| sample.unsigned_abs())
+                        .max()
+                        .unwrap_or(0),
+                );
             }
             if peer == &expected_peer_a
                 && rate == 48_000
@@ -436,7 +439,11 @@ mod tests {
         // 6. Send real SCTP chat text & 40 KiB multi-chunk PNG image from A -> B
         let text_id = uuid::Uuid::now_v7().to_string();
         engine_a
-            .send_chat_text(std::slice::from_ref(&peer_b), &text_id, "你好 LightLive Real-Wire!")
+            .send_chat_text(
+                std::slice::from_ref(&peer_b),
+                &text_id,
+                "你好 LightLive Real-Wire!",
+            )
             .await
             .expect("send SCTP chat text");
 
@@ -444,7 +451,12 @@ mod tests {
         let mut fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         fake_png.extend(vec![0x5Au8; 40 * 1024]);
         engine_a
-            .send_chat_image(std::slice::from_ref(&peer_b), &img_id, "image/png", &fake_png)
+            .send_chat_image(
+                std::slice::from_ref(&peer_b),
+                &img_id,
+                "image/png",
+                &fake_png,
+            )
             .await
             .expect("send SCTP chat image");
 
@@ -505,8 +517,10 @@ mod tests {
         engine_a.set_share_owner(epoch1, Some(&peer_a));
         engine_b.set_share_owner(epoch1, Some(&peer_a));
         engine_a.set_local_share_allowed(true);
-        engine_a.start_screen_video(width, height, QualityPresetId::Game720p60)
-            .await.expect("start synthetic video after share grant");
+        engine_a
+            .start_screen_video(width, height, QualityPresetId::Game720p60)
+            .await
+            .expect("start synthetic video after share grant");
         // Real libwebrtc encode + DTLS/SRTP + receive tap over live local wire.
         // Never capture actual desktop/microphone: deterministic color bars and tone.
         let mut bgra = vec![0u8; width as usize * height as usize * 4];
@@ -619,12 +633,24 @@ mod tests {
 
         // A canceled swap does not revoke the existing owner; a subsequent successful
         // swap MUST revoke the old source and deliver only the new sender's epoch.
-        ws_send(&mut ws_b, "share_swap_req", json!({"targetShareEpoch": epoch1})).await;
+        ws_send(
+            &mut ws_b,
+            "share_swap_req",
+            json!({"targetShareEpoch": epoch1}),
+        )
+        .await;
         let req = ws_recv_until_type(&mut ws_a, "state_sync").await;
         let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
         let swap_id2 = req.payload["snapshot"]["share"]["pendingSwap"]["swapId"]
-            .as_str().unwrap().to_owned();
-        ws_send(&mut ws_a, "share_swap_decide", json!({"swapId": swap_id2, "decision": "approve"})).await;
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ws_send(
+            &mut ws_a,
+            "share_swap_decide",
+            json!({"swapId": swap_id2, "decision": "approve"}),
+        )
+        .await;
         let _ = ws_recv_until_type(&mut ws_a, "state_sync").await;
         let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
 
@@ -635,23 +661,40 @@ mod tests {
         // A capture/send is closed before the new owner can begin sending.
         engine_a.set_local_share_allowed(false);
         engine_a.stop_screen_video().await.unwrap();
-        ws_send(&mut ws_b, "share_swap_commit", json!({
-            "swapId": swap_id2, "presetId": "office_1080p30",
-            "sourceKind": "window", "displayWidth": width,
-            "displayHeight": height, "hasAudio": false
-        })).await;
+        ws_send(
+            &mut ws_b,
+            "share_swap_commit",
+            json!({
+                "swapId": swap_id2, "presetId": "office_1080p30",
+                "sourceKind": "window", "displayWidth": width,
+                "displayHeight": height, "hasAudio": false
+            }),
+        )
+        .await;
         let committed = ws_recv_until_type(&mut ws_a, "state_sync").await;
         let _ = ws_recv_until_type(&mut ws_b, "state_sync").await;
-        let swapped: RoomCoordSnapshot = serde_json::from_value(committed.payload["snapshot"].clone()).unwrap();
+        let swapped: RoomCoordSnapshot =
+            serde_json::from_value(committed.payload["snapshot"].clone()).unwrap();
         let epoch2 = swapped.share.share_epoch;
         assert_eq!(epoch2, epoch1 + 1);
-        assert_eq!(swapped.share.sharer_peer_id.as_deref(), Some(peer_b.as_str()));
+        assert_eq!(
+            swapped.share.sharer_peer_id.as_deref(),
+            Some(peer_b.as_str())
+        );
         engine_a.set_share_owner(epoch2, Some(&peer_b));
         engine_b.set_share_owner(epoch2, Some(&peer_b));
         engine_a.set_local_share_allowed(true); // even a stale local enable cannot restore the old owner's authority
-        assert!(!engine_a.push_bgra_video_frame(width, height, &bgra, origin_us + (frame_index + 2) * 33_333));
+        assert!(!engine_a.push_bgra_video_frame(
+            width,
+            height,
+            &bgra,
+            origin_us + (frame_index + 2) * 33_333
+        ));
 
-        engine_b.start_screen_video(width, height, QualityPresetId::Game720p60).await.unwrap();
+        engine_b
+            .start_screen_video(width, height, QualityPresetId::Game720p60)
+            .await
+            .unwrap();
         engine_b.set_local_share_allowed(true);
         let mut got_new = false;
         let mut frame_index2 = 0u64;
@@ -660,8 +703,11 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         while tokio::time::Instant::now() < deadline && !got_new {
             while let Ok(packet) = new_rx.try_recv() {
-                if packet.share_epoch == epoch2 && packet.flags & ll_proto::VIDEO_FLAG_KEYFRAME != 0
-                    && packet.codec == ll_proto::VIDEO_CODEC_H264_ANNEXB && !packet.payload.is_empty() {
+                if packet.share_epoch == epoch2
+                    && packet.flags & ll_proto::VIDEO_FLAG_KEYFRAME != 0
+                    && packet.codec == ll_proto::VIDEO_CODEC_H264_ANNEXB
+                    && !packet.payload.is_empty()
+                {
                     got_new = true;
                 }
             }
@@ -689,7 +735,6 @@ mod tests {
             engine_b.shutdown_all().await;
             panic!("new authoritative sharer never delivered an H264 keyframe");
         }
-
 
         // 8. Sanitized diagnostic zero-leak check + clean room_leave
         let diag = DiagnosticReport {
@@ -803,10 +848,18 @@ mod tests {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         while tokio::time::Instant::now() < deadline {
-            if engine_a.is_data_channel_open(&peer_b, "ctrl-reliable").await
-                && engine_b.is_data_channel_open(&peer_a, "ctrl-reliable").await
-                && engine_a.is_data_channel_open(&peer_b, "ctrl-realtime").await
-                && engine_b.is_data_channel_open(&peer_a, "ctrl-realtime").await
+            if engine_a
+                .is_data_channel_open(&peer_b, "ctrl-reliable")
+                .await
+                && engine_b
+                    .is_data_channel_open(&peer_a, "ctrl-reliable")
+                    .await
+                && engine_a
+                    .is_data_channel_open(&peer_b, "ctrl-realtime")
+                    .await
+                && engine_b
+                    .is_data_channel_open(&peer_a, "ctrl-realtime")
+                    .await
             {
                 break;
             }
@@ -826,7 +879,11 @@ mod tests {
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
-        assert!(engine_b.is_data_channel_open(&peer_a, "ctrl-reliable").await);
+        assert!(
+            engine_b
+                .is_data_channel_open(&peer_a, "ctrl-reliable")
+                .await
+        );
 
         // 2. L1 -> L3 direct upgrade via live DO + anti-escalation check
         ws_send(
@@ -962,7 +1019,8 @@ mod tests {
         let mut saw_ping = false;
         let ctrl_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while (!saw_key || !saw_ping) && tokio::time::Instant::now() < ctrl_deadline {
-            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(400), in_a.recv()).await
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(400), in_a.recv()).await
             {
                 match ev {
                     InboundMediaEvent::CtrlReliable { peer_id, msg } => {
@@ -1160,7 +1218,10 @@ mod tests {
         // After 250 ms idle -> axes/triggers centered; after 500 ms -> buttons released
         let centered = gp_wd.tick(1_300);
         assert!(apply_watchdog_frames(&gp_inj, &centered).is_empty());
-        assert!(!gp_inj.latest_frame(slot0).unwrap().has_active_axes_or_triggers());
+        assert!(!gp_inj
+            .latest_frame(slot0)
+            .unwrap()
+            .has_active_axes_or_triggers());
         let released = gp_wd.tick(1_550);
         assert!(apply_watchdog_frames(&gp_inj, &released).is_empty());
         assert!(gp_inj.latest_frame(slot0).unwrap().is_neutral());
@@ -1282,12 +1343,13 @@ mod tests {
         assert_eq!(DEFAULT_UPDATE_PUBKEY[0], 0xe9);
         assert_eq!(DEFAULT_UPDATE_PUBKEY[31], 0xb0);
 
-        let crash_path = std::env::temp_dir().join(format!(
-            "ll-e2e-crash-{}.json",
-            std::process::id()
-        ));
+        let crash_path =
+            std::env::temp_dir().join(format!("ll-e2e-crash-{}.json", std::process::id()));
         let crash_store = CrashReportStore::new(crash_path.clone());
-        assert_eq!(crash_store.consent().unwrap(), CrashConsentChoice::AskEveryTime);
+        assert_eq!(
+            crash_store.consent().unwrap(),
+            CrashConsentChoice::AskEveryTime
+        );
         let rec = crash_store
             .record_sanitized(
                 "3.0.0",

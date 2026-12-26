@@ -54,8 +54,7 @@ impl VideoFramePacket {
         let timestamp_us = u64::from_le_bytes([
             bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
         ]);
-        let payload_len =
-            u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+        let payload_len = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
         if bytes.len() != VIDEO_FRAME_HEADER_LEN + payload_len {
             return None;
         }
@@ -81,10 +80,20 @@ pub const CTRL_RT_GAMEPAD: u8 = 0x05;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtrlRealtimePayload {
-    AbsMove { x_u16: u16, y_u16: u16 },
-    RelDelta { dx: i16, dy: i16 },
-    Ping { sent_ts_ms: u32 },
-    Pong { sent_ts_ms: u32 },
+    AbsMove {
+        x_u16: u16,
+        y_u16: u16,
+    },
+    RelDelta {
+        dx: i16,
+        dy: i16,
+    },
+    Ping {
+        sent_ts_ms: u32,
+    },
+    Pong {
+        sent_ts_ms: u32,
+    },
     Gamepad {
         slot: u8,
         buttons: u16,

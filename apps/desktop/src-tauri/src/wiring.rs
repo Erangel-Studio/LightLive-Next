@@ -38,7 +38,7 @@ use ll_proto::{
     QualityPresetId, RoomPhase, ShareCoordStatus, ShareSourceKind, UpdateManifest, UpdaterPort,
     VideoCapturePort,
 };
-use ll_audio::AudioPipeline;
+use ll_audio::{AudioFrame10ms, AudioPipeline, ChannelLayout};
 use ll_capture::{CaptureManager, NativeCaptureBackend, RawFrameFormat};
 use ll_input::{
     create_native_injector, GamepadSlotManager, GamepadWatchdog,
@@ -1741,6 +1741,14 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 let scaled: Vec<i16> = samples.iter().map(|&s| {
                     (ll_audio::soft_clip((f32::from(s)/32768.0)*gain)*32767.0).round() as i16
                 }).collect();
+                if let Some(pipeline) = rt.native_audio.as_ref() {
+                    pipeline.observe_render_pcm(&scaled);
+                }
+                if Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
+                    if let Ok(mut map) = rt.peer_speaking_until_ms.lock() {
+                        map.insert(peer_id.clone(), Self::now_ms().saturating_add(300));
+                    }
+                }
                 if let Ok(guard) = rt.native_speaker.lock() {
                     if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
                     if let Some(spk) = guard.as_ref() {
@@ -1757,6 +1765,9 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                 let gain = rt.session.read().map(|s| s.local_voice.recv_share_gain).unwrap_or(0.0);
                 if gain <= 0.001 { return; }
                 let scaled: Vec<i16> = samples.iter().map(|s| (f32::from(*s)*gain).clamp(-32768.0,32767.0) as i16).collect();
+                if let Some(pipeline) = rt.native_audio.as_ref() {
+                    pipeline.observe_render_pcm(&scaled);
+                }
                 if let Ok(guard) = rt.native_speaker.lock() {
                     if *rt.room_generation.borrow() != generation || rt.audio_playout_generation.load(Ordering::Acquire) != audio_generation { return; }
                     if let Some(spk) = guard.as_ref() { spk.play_peer_pcm(&format!("screen:{peer_id}"),&scaled); }
@@ -1794,6 +1805,16 @@ fn compute_pcm_i16_rms(samples: &[i16]) -> f32 {
                     }
                     let config = voice_config(rt.settings.read().map(|s|s.audio.voice_processing).unwrap_or_default());
                     let result = worker.process(&rt.voice_runtime, &mut frame, config);
+                    // Preserve the local native render-reference echo gate on
+                    // top of the remote voice runtime's AEC/NS/AGC processing.
+                    if let Some(pipeline) = rt.native_audio.as_ref() {
+                        if let Some(input) = AudioFrame10ms::from_i16_pcm(ChannelLayout::Mono, &frame.pcm) {
+                            let processed = pipeline.process_capture_mic(&input).to_i16_pcm();
+                            if processed.len() == frame.pcm.len() {
+                                frame.pcm.copy_from_slice(&processed);
+                            }
+                        }
+                    }
                     let telemetry = match rt.with_current_pcm_gate(generation, mic_generation, PcmGateKind::Mic, |_| {
                         let delivered = poll_native_once(engine.push_mic_audio_frame(&frame.pcm));
                         if delivered != Some(true) { rt.voice_runtime.capture_dropped(); }

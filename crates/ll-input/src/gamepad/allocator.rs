@@ -121,12 +121,12 @@ impl GamepadSlotManager {
         source_kind: ShareSourceKind,
     ) -> Result<Vec<u8>, LlError> {
         validate_gamepad_scope_for_source(granted_scope, source_kind)?;
-        let released = if control_epoch != self.control_epoch || (granted_scope & SCOPE_GAMEPAD) == 0
-        {
-            self.release_all()
-        } else {
-            Vec::new()
-        };
+        let released =
+            if control_epoch != self.control_epoch || (granted_scope & SCOPE_GAMEPAD) == 0 {
+                self.release_all()
+            } else {
+                Vec::new()
+            };
         self.control_epoch = control_epoch;
         self.granted_scope = granted_scope;
         Ok(released)

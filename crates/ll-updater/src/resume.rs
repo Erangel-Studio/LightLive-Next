@@ -61,22 +61,44 @@ impl DiskSpaceProbe for SystemDiskSpaceProbe {
         {
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-            let target = dir.ancestors().find(|p| p.is_dir()).ok_or_else(||
-                LlError::with_detail(ErrorCode::Internal, "no existing download directory"))?;
+            let target = dir.ancestors().find(|p| p.is_dir()).ok_or_else(|| {
+                LlError::with_detail(ErrorCode::Internal, "no existing download directory")
+            })?;
             let mut wide: Vec<u16> = target.as_os_str().encode_wide().collect();
-            if wide.contains(&0) { return Err(LlError::with_detail(ErrorCode::Internal, "invalid disk path")); }
+            if wide.contains(&0) {
+                return Err(LlError::with_detail(
+                    ErrorCode::Internal,
+                    "invalid disk path",
+                ));
+            }
             wide.push(0);
             let mut available = 0;
             // SAFETY: NUL-terminated UTF-16 and writable u64 out-parameter live for the call;
             // both unused outputs are optional under the Win32 contract.
-            let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
-            if ok == 0 { Err(LlError::with_detail(ErrorCode::Internal, format!("disk probe: {}", std::io::Error::last_os_error()))) }
-            else { Ok(available) }
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    wide.as_ptr(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                Err(LlError::with_detail(
+                    ErrorCode::Internal,
+                    format!("disk probe: {}", std::io::Error::last_os_error()),
+                ))
+            } else {
+                Ok(available)
+            }
         }
         #[cfg(not(any(unix, windows)))]
         {
             let _ = dir;
-            Err(LlError::with_detail(ErrorCode::Internal, "unsupported disk space probe"))
+            Err(LlError::with_detail(
+                ErrorCode::Internal,
+                "unsupported disk space probe",
+            ))
         }
     }
 }

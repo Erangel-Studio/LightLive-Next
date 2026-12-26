@@ -48,14 +48,17 @@ pub fn is_window_mostly_on_display(window_rect: DisplayBounds, display: DisplayB
     if window_rect.coord_space != display.coord_space {
         return false;
     }
-    if window_rect.width <= 0 || window_rect.height <= 0 || display.width <= 0 || display.height <= 0
+    if window_rect.width <= 0
+        || window_rect.height <= 0
+        || display.width <= 0
+        || display.height <= 0
     {
         return false;
     }
 
     let overlap = intersection_area(window_rect, display);
-    let window_area =
-        u128::try_from(window_rect.width).unwrap_or(0) * u128::try_from(window_rect.height).unwrap_or(0);
+    let window_area = u128::try_from(window_rect.width).unwrap_or(0)
+        * u128::try_from(window_rect.height).unwrap_or(0);
 
     // Strictly greater than 50% of the window area: overlap * 2 > window_area.
     overlap.saturating_mul(2) > window_area
@@ -148,7 +151,10 @@ mod tests {
         assert!(!is_window_mostly_on_display(zero_window, mac_display));
 
         let neg_display = mac_rect(0, 0, -100, 982);
-        assert!(!is_window_mostly_on_display(mac_rect(0, 0, 100, 100), neg_display));
+        assert!(!is_window_mostly_on_display(
+            mac_rect(0, 0, 100, 100),
+            neg_display
+        ));
     }
 
     #[test]
@@ -156,6 +162,9 @@ mod tests {
         let top_monitor = mac_rect(0, -1080, 1920, 1080);
         // Window partially above top monitor (-1280..-480 => 600px of 800px height inside = 75%).
         let partially_offscreen = mac_rect(200, -1280, 1000, 800);
-        assert!(is_window_mostly_on_display(partially_offscreen, top_monitor));
+        assert!(is_window_mostly_on_display(
+            partially_offscreen,
+            top_monitor
+        ));
     }
 }

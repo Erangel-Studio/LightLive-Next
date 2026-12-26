@@ -167,8 +167,10 @@ impl WinInputInjector {
                     return Err(err);
                 }
             }
-            return Err(LlError::with_detail(ErrorCode::Internal,
-                format!("SendInput delivered {sent}/{}: {os_error}", inputs.len())));
+            return Err(LlError::with_detail(
+                ErrorCode::Internal,
+                format!("SendInput delivered {sent}/{}: {os_error}", inputs.len()),
+            ));
         }
         Ok(())
     }
@@ -207,7 +209,10 @@ impl WinInputInjector {
 
 impl InputInjectorPort for WinInputInjector {
     fn move_abs(&self, px: i32, py: i32, bounds: DisplayBounds) -> Result<(), LlError> {
-        if bounds.coord_space != DisplayCoordSpace::WinVirtualPx || bounds.width <= 0 || bounds.height <= 0 {
+        if bounds.coord_space != DisplayCoordSpace::WinVirtualPx
+            || bounds.width <= 0
+            || bounds.height <= 0
+        {
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "Windows injector requires DisplayCoordSpace::WinVirtualPx",
@@ -254,7 +259,11 @@ impl InputInjectorPort for WinInputInjector {
         };
         let input = Self::make_mouse_input(0, 0, data, flags);
         self.send_inputs(&[input])?;
-        if down { held.insert(button); } else { held.remove(&button); }
+        if down {
+            held.insert(button);
+        } else {
+            held.remove(&button);
+        }
         Ok(())
     }
 
@@ -283,13 +292,17 @@ impl InputInjectorPort for WinInputInjector {
     }
 
     fn key_event(&self, code: &str, down: bool, smart_cross_os_map: bool) -> Result<(), LlError> {
-        let mut map = self.active_key_map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self
+            .active_key_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // A release from this adapter must correspond to a press the OS accepted.
         if !down && !map.contains_key(code) {
             return Ok(());
         }
-        let effective_code = map.get(code).cloned().unwrap_or_else(||
-            map_key_code_cross_os(code, smart_cross_os_map, Platform::Windows).to_owned());
+        let effective_code = map.get(code).cloned().unwrap_or_else(|| {
+            map_key_code_cross_os(code, smart_cross_os_map, Platform::Windows).to_owned()
+        });
 
         let Some(scan) = web_code_to_win_scancode(&effective_code) else {
             return Err(LlError::with_detail(ErrorCode::InvalidState, "unsupported native keyboard code"));

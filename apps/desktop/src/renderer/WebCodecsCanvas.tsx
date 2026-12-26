@@ -57,7 +57,9 @@ export function WebCodecsCanvas({
     const startedAt = Date.now();
     const updateFrameState = (available: boolean) => {
       if (!disposed) {
-        setHasFrame(available);
+        if (available) {
+          setHasFrame(true);
+        }
         useAppStore.getState().setVideoFrameAvailable(shareEpoch, available);
       }
     };
@@ -68,6 +70,7 @@ export function WebCodecsCanvas({
       height: number;
       shareEpoch: number;
       awaitingKeyframe: boolean;
+      hasRendered: boolean;
       lastDecodedFrameAtMs: number;
       stallReported: boolean;
       lastPliAtMs: number;
@@ -78,6 +81,7 @@ export function WebCodecsCanvas({
       height: 0,
       shareEpoch: expectedEpochRef.current,
       awaitingKeyframe: true,
+      hasRendered: false,
       lastDecodedFrameAtMs: 0,
       stallReported: false,
       lastPliAtMs: 0,
@@ -120,14 +124,6 @@ export function WebCodecsCanvas({
         return null;
       }
 
-      const canvas = canvasRef.current;
-      if (canvas && width > 0 && height > 0) {
-        if (canvas.width !== width || canvas.height !== height) {
-          canvas.width = width;
-          canvas.height = height;
-        }
-      }
-
       const needsConfigure =
         forceReconfigure ||
         decoderRef.decoder === null ||
@@ -146,21 +142,21 @@ export function WebCodecsCanvas({
             try {
               if (disposed || expectedEpochRef.current !== shareEpoch) return;
               const target = canvasRef.current;
-              if (target) {
-                const dw = frame.displayWidth || target.width;
-                const dh = frame.displayHeight || target.height;
-                if (dw > 0 && dh > 0 && (target.width !== dw || target.height !== dh)) {
-                  target.width = dw;
-                  target.height = dh;
-                }
-                const ctx = target.getContext("2d");
-                if (!ctx || dw <= 2 || dh <= 2) return;
-                ctx.drawImage(frame, 0, 0, target.width, target.height);
-              }
               if (!target) return;
+              const dw = frame.displayWidth || target.width;
+              const dh = frame.displayHeight || target.height;
+              const ctx = target.getContext("2d");
+              if (!ctx || dw <= 2 || dh <= 2) return;
+              // Resize only right before drawImage so the canvas never paints a blank cleared frame.
+              if (target.width !== dw || target.height !== dh) {
+                target.width = dw;
+                target.height = dh;
+              }
+              ctx.drawImage(frame, 0, 0, dw, dh);
               counters.rendered += 1;
               publishTelemetry("rendered");
               setFailure(null);
+              decoderRef.hasRendered = true;
               decoderRef.lastDecodedFrameAtMs = Date.now();
               decoderRef.stallReported = false;
               updateFrameState(true);
@@ -168,7 +164,9 @@ export function WebCodecsCanvas({
             } catch {
               fail("canvas-draw-error", "画面绘制失败 · 正在重试");
               updateFrameState(false);
-              setWaitingTooLong(true);
+              if (!decoderRef.hasRendered) {
+                setWaitingTooLong(true);
+              }
             } finally {
               // Mandatory GPU texture release
               frame.close();
@@ -223,38 +221,41 @@ export function WebCodecsCanvas({
         return;
       }
 
-      let codecStr = decoderRef.codec;
-      if (pkt.isKeyframe || pkt.configReset || codecStr === null) {
-        const parsed = resolveCodecString(pkt.codec, pkt.payload);
-        if (parsed) {
-          codecStr = parsed;
-        }
-      }
-
-      if (!codecStr) {
-        fail("codec-missing", "关键帧缺少视频配置 · 正在重试");
-        requestKeyframe();
-        return;
-      }
-
       let decoder: VideoDecoder | null;
-      try {
-        decoder = ensureDecoder(codecStr, pkt.width, pkt.height, pkt.configReset);
-      } catch {
-        fail("decoder-configure-error", "当前视频格式无法解码 · 正在重试");
-        decoderRef.awaitingKeyframe = true;
-        updateFrameState(false);
-        requestKeyframe();
-        return;
-      }
-      if (!decoder || decoder.state !== "configured") {
-        return;
-      }
-
-      // Backpressure guard: drop delta frames when queue > 2 and request PLI keyframe
-      if (!pkt.isKeyframe && decoder.decodeQueueSize > DECODE_QUEUE_BACKPRESSURE_LIMIT) {
-        requestKeyframe();
-        return;
+      if (pkt.isKeyframe) {
+        const codecStr = resolveCodecString(pkt.codec, pkt.payload) ?? decoderRef.codec;
+        if (!codecStr) {
+          fail("codec-missing", "关键帧缺少视频配置 · 正在重试");
+          requestKeyframe();
+          return;
+        }
+        try {
+          decoder = ensureDecoder(codecStr, pkt.width, pkt.height, pkt.configReset);
+        } catch {
+          fail("decoder-configure-error", "当前视频格式无法解码 · 正在重试");
+          decoderRef.awaitingKeyframe = true;
+          updateFrameState(false);
+          requestKeyframe();
+          return;
+        }
+        if (!decoder || decoder.state !== "configured") {
+          return;
+        }
+      } else {
+        // Never reconfigure VideoDecoder on a delta frame (WebCodecs requires a keyframe after configure()).
+        decoder = decoderRef.decoder;
+        if (!decoder || decoder.state !== "configured") {
+          decoderRef.awaitingKeyframe = true;
+          requestKeyframe();
+          return;
+        }
+        // Backpressure guard: drop delta frames when queue > 2 and wait for a fresh keyframe
+        // so subsequent delta frames do not reference a dropped picture.
+        if (decoder.decodeQueueSize > DECODE_QUEUE_BACKPRESSURE_LIMIT) {
+          decoderRef.awaitingKeyframe = true;
+          requestKeyframe();
+          return;
+        }
       }
 
       try {
@@ -286,8 +287,10 @@ export function WebCodecsCanvas({
       } else {
         unlisten = fn;
         publishTelemetry("attached");
-        // Request an immediate keyframe on attach in case the initial IDR arrived before mount.
-        requestKeyframe();
+        // Request an immediate keyframe on attach only if a cached IDR was not already replayed.
+        if (decoderRef.awaitingKeyframe) {
+          requestKeyframe();
+        }
       }
     }).catch(() => { if (!disposed) {
       fail("attach-error", "视频通道连接失败");
@@ -302,8 +305,12 @@ export function WebCodecsCanvas({
       const stalledMs = Date.now() - (decoderRef.lastDecodedFrameAtMs || startedAt);
       if (stalledMs >= DECODER_STALL_THRESHOLD_MS) {
         updateFrameState(false);
-        setWaitingTooLong(true);
-        decoderRef.awaitingKeyframe = true;
+        if (!decoderRef.hasRendered) {
+          setWaitingTooLong(true);
+          decoderRef.awaitingKeyframe = true;
+        } else if (!decoderRef.decoder || decoderRef.decoder.state === "closed") {
+          decoderRef.awaitingKeyframe = true;
+        }
       }
       if (!isControlFocusedRef.current) {
         decoderRef.stallReported = false;
