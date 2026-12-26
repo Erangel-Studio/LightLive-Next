@@ -32,6 +32,7 @@ use crate::peer::{
     RemoteAudioCallback, RoomMediaAuth,
 };
 use crate::video::{needs_turn_refresh, VideoTapHandle};
+use ll_proto::VideoEncoderPreference;
 
 const MAX_REMOTE_PEERS: usize = MAX_ROOM_PEERS - 1; // Full-mesh up to 3 room members = 2 remote PCs
 
@@ -51,6 +52,7 @@ struct RuntimeState {
     inbound_generation: (u64, u64),
     share_preset: QualityPresetId,
     video_source: Option<NativeVideoSource>,
+    video_encoder_preference: VideoEncoderPreference,
 }
 
 /// Production WebRTC media & DataChannel engine for LightLive-Next.
@@ -133,6 +135,7 @@ impl MediaEngine {
                 inbound_generation: inbound_queue.generation(),
                 share_preset: config.share_preset,
                 video_source: None,
+                video_encoder_preference: VideoEncoderPreference::Hardware,
             })),
             peers: Arc::new(Mutex::new(HashMap::new())),
             chat_session: Arc::new(StdMutex::new(ChatDcSession::new())),
@@ -205,6 +208,12 @@ impl MediaEngine {
         let peers = self.peers.lock().await;
         for session in peers.values() {
             let _ = session.set_configuration(cfg.clone());
+        }
+    }
+
+    pub fn set_video_encoder_preference(&self, preference: VideoEncoderPreference) {
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.video_encoder_preference = preference;
         }
     }
 
@@ -464,12 +473,17 @@ impl MediaEngine {
             ));
         }
         let source = NativeVideoSource::new(VideoResolution { width, height }, true);
-        let (old_source, old_preset, auth) = {
+        let (old_source, old_preset, auth, encoder_preference) = {
             let rt = self
                 .runtime
                 .read()
                 .map_err(|_| LlError::new(ErrorCode::Internal))?;
-            (rt.video_source.clone(), rt.share_preset, rt.auth.clone())
+            (
+                rt.video_source.clone(),
+                rt.share_preset,
+                rt.auth.clone(),
+                rt.video_encoder_preference,
+            )
         };
         let mut peers = self.peers.lock().await;
         let mut staged = Vec::new();
@@ -477,7 +491,7 @@ impl MediaEngine {
         let result = async {
             for (peer_id, session) in peers.iter_mut() {
                 attempted.push(peer_id.clone());
-                session.attach_video_track(&self.factory, &source, preset)?;
+                session.attach_video_track(&self.factory, &source, preset, encoder_preference)?;
                 if session.connection_state()
                     != libwebrtc::peer_connection::PeerConnectionState::New
                 {
@@ -507,7 +521,7 @@ impl MediaEngine {
                 if let Some(session) = peers.get_mut(&id) {
                     let negotiation = session.rollback_local_offer().await;
                     let restore = if let Some(old) = &old_source {
-                        session.attach_video_track(&self.factory, old, old_preset)
+                        session.attach_video_track(&self.factory, old, old_preset, encoder_preference)
                     } else {
                         session.detach_video_track()
                     };
@@ -808,13 +822,14 @@ impl MediaEnginePort for MediaEngine {
 
     async fn connect_peer(&self, peer_id: &PeerId, polite: bool) -> Result<(), LlError> {
         let rtc_config = self.build_rtc_config();
-        let (auth, share_preset, video_source, inbound_generation) = {
+        let (auth, share_preset, video_source, inbound_generation, encoder_preference) = {
             let rt = self.runtime.read().expect("runtime rwlock poisoned");
             (
                 rt.auth.clone(),
                 rt.share_preset,
                 rt.video_source.clone(),
                 rt.inbound_generation,
+                rt.video_encoder_preference,
             )
         };
 
@@ -873,7 +888,7 @@ impl MediaEnginePort for MediaEngine {
         )?;
 
         if let Some(src) = &video_source {
-            session.attach_video_track(&self.factory, src, share_preset)?;
+            session.attach_video_track(&self.factory, src, share_preset, encoder_preference)?;
         }
 
         // Impolite peer (`self_id < remote_id`) initiates the Offer per § 5.1.
@@ -937,6 +952,10 @@ impl MediaEnginePort for MediaEngine {
             session.apply_bitrate_allocation(&alloc, eff_preset, source_res.clone())?;
         }
         Ok(())
+    }
+
+    fn set_video_encoder_preference(&self, preference: VideoEncoderPreference) {
+        self.set_video_encoder_preference(preference);
     }
 
     async fn set_viewer_preset(

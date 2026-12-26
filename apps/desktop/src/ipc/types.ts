@@ -444,6 +444,7 @@ export interface LocalSettings {
   advanced: {
     customSignalingUrl: string | null;
     customTurnUrls: string[];
+    videoEncoder: "hardware" | "software";
   };
   updater: {
     channel: UpdateChannel;
@@ -600,6 +601,7 @@ export const DEFAULT_LOCAL_SETTINGS: LocalSettings = {
   advanced: {
     customSignalingUrl: null,
     customTurnUrls: [],
+    videoEncoder: "hardware",
   },
   updater: {
     channel: "stable",

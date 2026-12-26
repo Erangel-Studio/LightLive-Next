@@ -34,7 +34,7 @@ use ll_proto::{
     CtrlRealtimePacket, CtrlRealtimePayload, CtrlReliableMsg, EncoderImplementationKind,
     EncoderLimitation, ErrorCode, IceAddressKind, IceCandidateKind, IcePortKind, IceRouteProtocol,
     LlError, MediaEncoderDetails, MediaEpoch, MediaIceRouteDetails, MediaStatsSummary, PeerId,
-    QualityPresetId, VoiceCodecKind, VoiceTransportStats,
+    QualityPresetId, VideoEncoderPreference, VoiceCodecKind, VoiceTransportStats,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -68,18 +68,41 @@ const CTRL_MOTION_MAX_BUFFER_BYTES: u64 = 512;
 const CTRL_REALTIME_MAX_BUFFER_BYTES: u64 = 4096;
 
 #[cfg(target_os = "windows")]
-fn configure_windows_hardware_encoder(factory: &PeerConnectionFactory, sender: &RtpSender) {
+fn configure_windows_encoder(
+    factory: &PeerConnectionFactory,
+    sender: &RtpSender,
+    preference: VideoEncoderPreference,
+) {
+    let backend = match preference {
+        VideoEncoderPreference::Hardware => libwebrtc::rtp_sender::VideoEncoderBackend::Hardware,
+        VideoEncoderPreference::Software => libwebrtc::rtp_sender::VideoEncoderBackend::Software,
+    };
+    if matches!(preference, VideoEncoderPreference::Software) {
+        sender.set_video_encoder_backend(backend);
+        return;
+    }
     // The selector must be installed before SetTrack so replacement tracks do
-    // not keep the previous OpenH264 encoder. An unavailable MFT is handled by
-    // the native encoder factory's explicit fallback and reported by RTP stats.
-    let codecs = factory.video_encoder_codecs(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware);
+    // not keep the previous OpenH264 encoder. An unavailable MFT is reported
+    // as a hard failure; software must be selected explicitly by the user.
+    let codecs = factory.video_encoder_codecs(backend);
     if !codecs.contains(&libwebrtc::video_codec::VideoCodec::H264) {
-        warn!("Windows Media Foundation H.264 encoder is unavailable; using software fallback");
+        warn!("Windows Media Foundation H.264 encoder is unavailable; hardware share will fail unless software is selected explicitly");
     }
     // Always install the preference, even when capability discovery is empty.
-    // The native factory attempts the MFT and performs its explicit software
-    // fallback, while RTP stats remain the source of truth for what actually ran.
-    sender.set_video_encoder_backend(libwebrtc::rtp_sender::VideoEncoderBackend::Hardware);
+    sender.set_video_encoder_backend(backend);
+}
+
+#[cfg(target_os = "windows")]
+fn reselect_windows_hardware_encoder(sender: &RtpSender) -> Result<(), LlError> {
+    // SetEncoderSelector is consulted on the next encoder creation. Re-applying
+    // the current track forces that creation immediately instead of waiting for
+    // a later bitrate/resolution callback, which otherwise leaves OpenH264 active.
+    if let Some(track) = sender.track() {
+        sender
+            .set_track(Some(track))
+            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("reselect Windows encoder: {e}")))?;
+    }
+    Ok(())
 }
 
 fn control_buffer_has_capacity(buffered: u64, message_len: usize, limit: u64) -> bool {
@@ -1002,6 +1025,7 @@ impl PeerSession {
         factory: &PeerConnectionFactory,
         source: &NativeVideoSource,
         share_preset: QualityPresetId,
+        encoder_preference: VideoEncoderPreference,
     ) -> Result<(), LlError> {
         if let Ok(mut rate) = self.sent_video_rate.lock() {
             rate.reset();
@@ -1018,8 +1042,6 @@ impl PeerSession {
                 .lock()
                 .map_err(|_| LlError::new(ErrorCode::Internal))?;
             if let Some(sender) = guard.as_ref() {
-                #[cfg(target_os = "windows")]
-                configure_windows_hardware_encoder(factory, sender);
                 sender
                     .set_track(Some(MediaStreamTrack::Video(track)))
                     .map_err(|e| {
@@ -1028,6 +1050,11 @@ impl PeerSession {
                             format!("replace video track: {e}"),
                         )
                     })?;
+                #[cfg(target_os = "windows")]
+                {
+                    configure_windows_encoder(factory, sender, encoder_preference);
+                    reselect_windows_hardware_encoder(sender)?;
+                }
             }
             drop(guard);
             self.prefer_h264_on_video_transceivers(factory);
@@ -1043,7 +1070,10 @@ impl PeerSession {
             })?;
 
         #[cfg(target_os = "windows")]
-        configure_windows_hardware_encoder(factory, &sender);
+        {
+            configure_windows_encoder(factory, &sender, encoder_preference);
+            reselect_windows_hardware_encoder(&sender)?;
+        }
         self.prefer_h264_on_video_transceivers(factory);
         if let Ok(mut guard) = self.video_sender.lock() {
             *guard = Some(sender);

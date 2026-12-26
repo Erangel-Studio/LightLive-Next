@@ -621,6 +621,16 @@ pub struct AudioSettings {
 pub struct AdvancedSettings {
     pub custom_signaling_url: Option<String>,
     pub custom_turn_urls: Vec<String>,
+    #[serde(default)]
+    pub video_encoder: VideoEncoderPreference,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoEncoderPreference {
+    #[default]
+    Hardware,
+    Software,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

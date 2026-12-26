@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::errors::LlError;
 use crate::types::{
     DisplayBounds, MediaStatsSummary, MicPermState, PeerId, QualityPresetId, ShareSourceKind,
-    UpdateChannel, UpdateManifest,
+    UpdateChannel, UpdateManifest, VideoEncoderPreference,
 };
 use crate::wire::{CtrlRealtimePacket, CtrlReliableMsg, MouseButton, VideoFramePacket};
 
@@ -90,6 +90,7 @@ pub trait MediaEnginePort: Send + Sync {
     async fn connect_peer(&self, peer_id: &PeerId, polite: bool) -> Result<(), LlError>;
     async fn disconnect_peer(&self, peer_id: &PeerId) -> Result<(), LlError>;
     async fn set_share_preset(&self, preset: QualityPresetId) -> Result<(), LlError>;
+    fn set_video_encoder_preference(&self, preference: VideoEncoderPreference);
     async fn set_viewer_preset(
         &self,
         viewer_peer_id: &PeerId,

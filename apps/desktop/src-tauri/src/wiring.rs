@@ -429,6 +429,8 @@ impl MediaEnginePort for MockMediaEngine {
         Ok(())
     }
 
+    fn set_video_encoder_preference(&self, _preference: ll_proto::VideoEncoderPreference) {}
+
     async fn set_viewer_preset(
         &self,
         _viewer_peer_id: &PeerId,
@@ -632,6 +634,7 @@ impl AppRuntime {
         };
         let (media, real_media, outbound_signal_rx, inbound_media_rx) = if enable_os_hooks {
             let engine = Arc::new(MediaEngine::new(MediaEngineConfig::default()));
+            engine.set_video_encoder_preference(settings.advanced.video_encoder);
             let out_rx = engine
                 .take_outbound_signals()
                 .map(|rx| Arc::new(AsyncMutex::new(rx)));

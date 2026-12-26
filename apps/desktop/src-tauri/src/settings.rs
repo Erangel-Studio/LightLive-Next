@@ -39,6 +39,7 @@ pub struct PartialVoiceProcessingSettings {
 pub struct PartialAdvancedSettings {
     pub custom_signaling_url: Option<Option<String>>,
     pub custom_turn_urls: Option<Vec<String>>,
+    pub video_encoder: Option<ll_proto::VideoEncoderPreference>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -183,6 +184,9 @@ pub fn apply_partial_settings(target: &mut LocalSettings, patch: PartialLocalSet
         }
         if let Some(turns) = adv.custom_turn_urls {
             target.advanced.custom_turn_urls = turns;
+        }
+        if let Some(encoder) = adv.video_encoder {
+            target.advanced.video_encoder = encoder;
         }
     }
     if let Some(upd) = patch.updater {

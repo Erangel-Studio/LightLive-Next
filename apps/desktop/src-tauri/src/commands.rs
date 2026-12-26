@@ -176,6 +176,9 @@ pub fn settings_update_impl(
             updated.updater.snooze_until_ms,
         );
     }
+    runtime
+        .media
+        .set_video_encoder_preference(updated.advanced.video_encoder);
     Ok(updated)
 }
 

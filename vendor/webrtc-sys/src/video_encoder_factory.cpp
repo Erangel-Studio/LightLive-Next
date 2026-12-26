@@ -664,6 +664,20 @@ VideoEncoderFactory::InternalFactory::Create(
       return nullptr;
     }
 
+    // Hardware is an explicit user/runtime policy on the desktop sender. Do
+    // not silently switch to OpenH264: that defeats the high-fps policy and
+    // makes the UI report a surprising software encoder. The caller receives
+    // a failed encoder creation and the diagnostic log identifies the reason;
+    // selecting VideoEncoderBackend::Software remains the explicit opt-in
+    // path for machines without a usable hardware encoder.
+    if (*requested_backend == VideoEncoderBackend::Hardware) {
+      RTC_LOG(LS_ERROR)
+          << "Hardware video encoder requested but unavailable for "
+          << stripped_format.name
+          << "; refusing silent OpenH264 fallback.";
+      return nullptr;
+    }
+
     requested_backend_unavailable = true;
   }
 

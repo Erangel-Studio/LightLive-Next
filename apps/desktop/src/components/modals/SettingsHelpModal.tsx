@@ -77,6 +77,16 @@ export function SettingsHelpModal() {
     }
   };
 
+  const handleVideoEncoderChange = async (videoEncoder: "hardware" | "software") => {
+    try {
+      const next = await ipcClient.settingsUpdate({ advanced: { videoEncoder } });
+      setSettings(next);
+      showToast(videoEncoder === "hardware" ? "Ĭ��ʹ��Ӳ������" : "�ѻ���Ϊ�������", "success");
+    } catch (err) {
+      showToast(extractErrorMessage(err), "warn");
+    }
+  };
+
   const handleChannelChange = async (channel: UpdateChannel) => {
     try {
       const next = await ipcClient.settingsUpdate({
@@ -178,6 +188,21 @@ export function SettingsHelpModal() {
                   <div>
                     <ThemeSwitcher />
                   </div>
+                </div>
+
+                <div className="ll-field">
+                  <label className="ll-field-label" htmlFor="ll-video-encoder">
+                    ��Ļ��������
+                  </label>
+                  <select
+                    id="ll-video-encoder"
+                    className="ll-select"
+                    value={settings.advanced.videoEncoder}
+                    onChange={(e) => void handleVideoEncoderChange(e.target.value as "hardware" | "software")}
+                  >
+                    <option value="hardware">Ӳ�� (����ʧ��ʱ��ʾ����)</option>
+                    <option value="software">���� (OpenH264)</option>
+                  </select>
                 </div>
 
                 <div className="ll-field">
