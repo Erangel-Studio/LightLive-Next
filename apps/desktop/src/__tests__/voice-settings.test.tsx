@@ -65,13 +65,19 @@ describe("voice preferences and local microphone test", () => {
     expect(screen.getAllByText("等待实际状态")).toHaveLength(3);
     act(() => useAppStore.getState().setAudioLevels({
       roomSessionId: "test-room-a", selfRms: .05, selfSpeaking: true, peerSpeaking: {},
-      voiceProcessing: { aecActive: true, nsActive: false, agcActive: true, rawRms: 0.1, processedRms: 0.05, processingMs: 1.24, degraded: true },
+      voiceProcessing: { aecActive: true, nsActive: false, agcActive: true, rawRms: 0.1, processedRms: 0.05, processingMs: 1.24, degraded: true, captureDropped: 8, captureQueueFull: 2, captureStale: 3, captureInvalidPcm: 1, captureNativeSendFailed: 2, referenceDropped: 7, processorResets: 1, referenceGapMs: 20, playout: { mixerUnderrunEvents: 2, skippedClockTicks: 1, mixerOverflowSamples: 480, mixerClockDiscardedSamples: 960, deviceUnderrunSamples: 240, deviceOverflowSamples: 480, nativeReferenceDrops: 3 } },
     }));
     expect(screen.getAllByText("运行中")).toHaveLength(2);
     expect(screen.getByText("未运行（已请求开启）")).toBeInTheDocument();
     expect(screen.getByText("-20.0 dBFS")).toBeInTheDocument();
     expect(screen.getByText("-26.0 dBFS")).toBeInTheDocument();
     expect(screen.getByText("1.24 ms")).toBeInTheDocument();
+    expect(screen.getByText("采集队列满 / 过期").parentElement).toHaveTextContent("2 / 3");
+    expect(screen.getByText("无效 PCM / 发送失败").parentElement).toHaveTextContent("1 / 2");
+    expect(screen.getByText("回声参考丢帧 / DSP 重置").parentElement).toHaveTextContent("7 / 1");
+    expect(screen.getByText("最近回声参考间隔").parentElement).toHaveTextContent("20 ms");
+    expect(screen.getByText("设备补静音 / 丢弃（samples）").parentElement).toHaveTextContent("240 / 480");
+    expect(screen.getByText("混音溢出 / 时钟丢弃（samples）").parentElement).toHaveTextContent("480 / 960");
     const snapshot = structuredClone(useAppStore.getState().snapshot);
     snapshot.localVoice.muted = true;
     act(() => useAppStore.getState().setSnapshot(snapshot));
@@ -158,13 +164,22 @@ describe("voice preferences and local microphone test", () => {
       control: { status: "none", controlEpoch: 0, hostPeerId: null, controllerPeerId: null, grantedScope: 0, gamepadSlots: [], pendingRequest: null },
     };
     useAppStore.getState().setSnapshot(snapshot);
-    useAppStore.getState().setMediaStats({ roomSessionId: "test-room-a", connectionType: "direct", rttMs: 30, lossPct: 0, width: 0, height: 0, fps: 0, bitrateKbps: 0, qualityState: "stable", voiceTransport: { txKbps: 47, rxJitterMs: 0, txLossPct: 1.5, txCodec: "opus" } });
+    useAppStore.getState().setMediaStats({ roomSessionId: "test-room-a", connectionType: "direct", rttMs: 30, lossPct: 0, width: 0, height: 0, fps: 0, bitrateKbps: 0, qualityState: "stable", voiceTransport: { txKbps: 47, txRttMs: 47.333, rxJitterMs: 0, rxJitterBufferMs: 135.3488372093, txLossPct: 1.5, rxLossPct: 0, rxConcealedSamples: 6601, txCodec: "opus", txOpusFecSignaled: true, rxOpusFecSignaled: false, txOpusDtxSignaled: false, rxOpusDtxSignaled: null } });
     useAppStore.getState().openModal("details");
     render(<ShareDetailsModal />);
     const voice = within(screen.getByRole("region", { name: "实时语音传输指标" }));
     expect(voice.getByText("47 kbps")).toBeInTheDocument();
     expect(voice.getByText("0 ms")).toBeInTheDocument();
     expect(voice.getByText("1.5%")).toBeInTheDocument();
+    expect(voice.getByText("0.0%")).toBeInTheDocument();
+    expect(voice.getByText("47.33 ms")).toBeInTheDocument();
+    expect(voice.getByText("135.35 ms")).toBeInTheDocument();
+    expect(voice.getByText("6601 samples")).toBeInTheDocument();
+    expect(voice.getByText("发送语音丢包（对端 RTCP）")).toBeInTheDocument();
+    expect(voice.getByText("接收语音丢包（区间采样）")).toBeInTheDocument();
+    expect(voice.getByText("Opus FEC（发送 / 接收协商）").parentElement).toHaveTextContent("开 / 关");
+    expect(voice.getByText("Opus DTX（发送 / 接收协商）").parentElement).toHaveTextContent("关 / --");
+    expect(voice.getByText(/时间窗口可能不同/)).toBeInTheDocument();
     expect(voice.getAllByText("--").length).toBeGreaterThan(0);
   });
 });

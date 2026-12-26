@@ -20,6 +20,7 @@ use libwebrtc::peer_connection::{
 };
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::peer_connection_factory::{PeerConnectionFactory, RtcConfiguration};
+use libwebrtc::rtp_parameters::{Priority, RtpEncodingParameters};
 use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::stats::{
@@ -39,7 +40,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
-use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
+use crate::bitrate::{
+    MultiViewerBitrateController, ViewerBitrateAllocation, AUDIO_TRANSPORT_RESERVE_KBPS,
+};
 use crate::chat_dc::{ChatDcJsonMsg, ChatDcSession, ChatInboundAction, CompletedChatImage};
 use crate::latency::{inject_playout_delay_ext, verify_zero_playout_delay};
 use crate::video::{
@@ -532,19 +535,23 @@ impl PeerSession {
 
         // Attach local Opus voice track upfront so initial SDP negotiates bidirectional audio.
         let local_voice = factory.create_audio_track("voice", audio_source);
-        pc.add_track(MediaStreamTrack::Audio(local_voice), &["voice-stream"])
+        let voice_sender = pc
+            .add_track(MediaStreamTrack::Audio(local_voice), &["voice-stream"])
             .map_err(|e| {
                 LlError::with_detail(ErrorCode::Internal, format!("add voice track failed: {e}"))
             })?;
+        set_audio_network_priority(&voice_sender, Priority::High);
 
         let share_track = factory.create_audio_track("share-audio", share_audio_source);
-        pc.add_track(
-            MediaStreamTrack::Audio(share_track),
-            &["share-audio-stream"],
-        )
-        .map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("add share audio track: {e}"))
-        })?;
+        let share_sender = pc
+            .add_track(
+                MediaStreamTrack::Audio(share_track),
+                &["share-audio-stream"],
+            )
+            .map_err(|e| {
+                LlError::with_detail(ErrorCode::Internal, format!("add share audio track: {e}"))
+            })?;
+        set_audio_network_priority(&share_sender, Priority::Medium);
 
         // Subscribe to inbound remote Opus audio tracks and pump decoded 48 kHz mono PCM.
         let track_peer = peer_id.clone();
@@ -1183,14 +1190,15 @@ impl PeerSession {
             apply_allocation_to_sender(sender, alloc, effective_preset, source_resolution)?;
         }
 
-        let spec = effective_preset.spec();
-        let min_bps = spec.min_bitrate_kbps.min(alloc.target_bitrate_kbps) as u64 * 1000;
-        let max_bps = alloc.target_bitrate_kbps as u64 * 1000;
-        let _ = self.pc.set_bitrate(BitrateSettings {
-            min_bitrate_bps: Some(min_bps),
-            start_bitrate_bps: None,
-            max_bitrate_bps: Some(max_bps),
-        });
+        // The per-track allocation caps video payload only. The connection
+        // also carries voice, shared audio and protocol/FEC traffic. Do not
+        // force the estimator to keep sending a preset's minimum video rate.
+        if let Err(error) = self
+            .pc
+            .set_bitrate(voice_first_connection_bitrate(alloc.target_bitrate_kbps))
+        {
+            warn!(peer = %self.peer_id, %error, "failed to apply connection bitrate headroom");
+        }
 
         Ok(())
     }
@@ -1869,6 +1877,69 @@ fn select_known_remote_hardware_codecs(
     }
 }
 
+/// Apply transport priority as best effort: the exposed SDK field maps to
+/// `network_priority`, not an encoder bitrate reservation. OS/network QoS may
+/// ignore it, so do not make room negotiation depend on this setting.
+fn set_audio_network_priority(sender: &RtpSender, priority: Priority) {
+    let mut params = sender.parameters();
+    for encoding in &mut params.encodings {
+        encoding.priority = priority;
+    }
+    if !params.encodings.is_empty() {
+        if let Err(error) = sender.set_parameters(params) {
+            warn!(%error, "audio network priority unavailable");
+        }
+    }
+}
+
+fn voice_first_connection_bitrate(video_kbps: u32) -> BitrateSettings {
+    BitrateSettings {
+        min_bitrate_bps: Some(0),
+        start_bitrate_bps: None,
+        max_bitrate_bps: Some(
+            (u64::from(video_kbps) + u64::from(AUDIO_TRANSPORT_RESERVE_KBPS)) * 1000,
+        ),
+    }
+}
+
+#[test]
+fn video_connection_budget_reserves_audio_without_forcing_video_floor() {
+    for video in [0, 350, 1_200, 12_000] {
+        let settings = voice_first_connection_bitrate(video);
+        assert_eq!(settings.min_bitrate_bps, Some(0));
+        assert_eq!(
+            settings.max_bitrate_bps,
+            Some((u64::from(video) + u64::from(AUDIO_TRANSPORT_RESERVE_KBPS)) * 1000)
+        );
+        assert_eq!(settings.start_bitrate_bps, None);
+    }
+}
+
+fn apply_video_encoding_budget(encoding: &mut RtpEncodingParameters, video_kbps: u32) {
+    // SetParameters operates on this sender's existing negotiated encoding;
+    // suspend it when starved, and reactivate when budget returns. Preserve
+    // its existing network priority (normally Low) to avoid a QoS-only
+    // SetParameters rejection turning into a video quality update failure.
+    encoding.active = video_kbps > 0;
+    encoding.max_bitrate = (video_kbps > 0).then_some(u64::from(video_kbps) * 1000);
+}
+
+#[test]
+fn video_encoding_suspends_at_zero_and_reactivates_without_replacing_track() {
+    let mut encoding = RtpEncodingParameters::default();
+    let original_priority = encoding.priority;
+    apply_video_encoding_budget(&mut encoding, 350);
+    assert!(encoding.active);
+    assert_eq!(encoding.max_bitrate, Some(350_000));
+    apply_video_encoding_budget(&mut encoding, 0);
+    assert!(!encoding.active);
+    assert_eq!(encoding.max_bitrate, None);
+    apply_video_encoding_budget(&mut encoding, 1_200);
+    assert!(encoding.active);
+    assert_eq!(encoding.max_bitrate, Some(1_200_000));
+    assert_eq!(encoding.priority, original_priority);
+}
+
 /// Applies per-viewer bitrate, framerate, resolution downscaling, and degradation preference
 /// directly to a single remote peer's video `RtpSender`.
 fn apply_allocation_to_sender(
@@ -1888,8 +1959,7 @@ fn apply_allocation_to_sender(
     let scale_down = (combined_scale > 1.001).then_some(combined_scale);
 
     for enc in &mut params.encodings {
-        enc.active = true;
-        enc.max_bitrate = Some(alloc.target_bitrate_kbps as u64 * 1000);
+        apply_video_encoding_budget(enc, alloc.target_bitrate_kbps);
         enc.max_framerate = Some(alloc.target_fps as f64);
         enc.scale_resolution_down_by = scale_down;
     }

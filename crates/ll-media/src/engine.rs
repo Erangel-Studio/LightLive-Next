@@ -1862,6 +1862,161 @@ mod tests {
         assert!(v > 0 && s > 0, "voice frames {v}, share frames {s}");
     }
     #[tokio::test]
+    async fn loopback_voice_survives_video_budget_suspend_and_recovery() {
+        use crate::bitrate::AUDIO_TRANSPORT_RESERVE_KBPS;
+
+        let a = Arc::new(MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("VoiceVideoBudgetRoom#2026", "peer_a")),
+            ..Default::default()
+        }));
+        let b = Arc::new(MediaEngine::new(MediaEngineConfig {
+            auth: Some(make_auth("VoiceVideoBudgetRoom#2026", "peer_b")),
+            ..Default::default()
+        }));
+        let peer_a = "peer_a".to_owned();
+        let peer_b = "peer_b".to_owned();
+        a.set_share_owner(17, Some(&peer_a));
+        a.set_local_share_allowed(true);
+        b.set_share_owner(17, Some(&peer_a));
+        let voice = Arc::new(AtomicU64::new(0));
+        let voice_count = Arc::clone(&voice);
+        b.set_remote_audio_callback(Some(Arc::new(move |peer, pcm, rate, channels| {
+            if peer == "peer_a"
+                && rate == 48_000
+                && channels == 1
+                && pcm.iter().any(|sample| sample.unsigned_abs() > 100)
+            {
+                voice_count.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+        let video = Arc::new(AtomicU64::new(0));
+        let video_count = Arc::clone(&video);
+        b.set_encoded_video_callback(Some(Arc::new(move |packet| {
+            if packet.share_epoch == 17 && packet.codec == VIDEO_CODEC_H264_ANNEXB {
+                video_count.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+        let a_rx = a.take_outbound_signals().unwrap();
+        let b_rx = b.take_outbound_signals().unwrap();
+        let _source = a
+            .start_screen_video(640, 360, QualityPresetId::Game720p60)
+            .await
+            .unwrap();
+        b.connect_peer(&peer_a, true).await.unwrap();
+        a.connect_peer(&peer_b, false).await.unwrap();
+        let (h1, h2) = spawn_signal_bridge(
+            Arc::clone(&a),
+            Arc::clone(&b),
+            a_rx,
+            b_rx,
+            peer_a,
+            peer_b.clone(),
+        );
+
+        // Synthetic mono tone and synthetic I420 video only. Use separate
+        // transport counters to observe real received media (not sender intent).
+        async fn pump(a: &MediaEngine, step: &mut u64, ticks: usize) {
+            let mut image = I420Buffer::new(640, 360);
+            for _ in 0..ticks {
+                let mut pcm = [0i16; 480];
+                for (i, sample) in pcm.iter_mut().enumerate() {
+                    *sample = (((*step * 480 + i as u64) as f64 * 440.0 * std::f64::consts::TAU
+                        / 48000.0)
+                        .sin()
+                        * 10000.0) as i16;
+                }
+                assert!(a.push_mic_audio_frame(&pcm).await);
+                if (*step).is_multiple_of(4) {
+                    let (y, u, v) = image.data_mut();
+                    y.fill(80 + (*step % 100) as u8);
+                    u.fill(100);
+                    v.fill(160);
+                    a.push_video_frame(&VideoFrame {
+                        rotation: VideoRotation::VideoRotation0,
+                        timestamp_us: (*step as i64 + 1) * 10_000,
+                        buffer: &image,
+                        frame_metadata: None,
+                    });
+                }
+                *step += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let mut step = 0;
+        let outcome = async {
+            // Wait generously for ICE/SDP and initial keyframe on CI. Do not
+            // claim delivery from a start-up packet or a stale fixture count.
+            for _ in 0..10 {
+                pump(&a, &mut step, 50).await;
+                if voice.load(Ordering::Acquire) >= 20 && video.load(Ordering::Acquire) >= 2 {
+                    break;
+                }
+            }
+            let voice_before = voice.load(Ordering::Acquire);
+            let video_before = video.load(Ordering::Acquire);
+            assert!(
+                voice_before >= 20 && video_before >= 2,
+                "warmup voice={voice_before} video={video_before}"
+            );
+            pump(&a, &mut step, 80).await;
+            assert!(voice.load(Ordering::Acquire) >= voice_before + 15);
+            assert!(video.load(Ordering::Acquire) > video_before);
+
+            // Synthetic allocation, not real imposed network congestion.
+            let net = [(peer_b.clone(), 0.0, 20)];
+            let suspended = a
+                .evaluate_viewer_isolation(AUDIO_TRANSPORT_RESERVE_KBPS, &net)
+                .await
+                .unwrap();
+            assert_eq!(suspended[0].target_bitrate_kbps, 0);
+            // Drain pre-existing media; then require substantial new voice
+            // delivery while the test continues feeding the video source.
+            pump(&a, &mut step, 50).await;
+            let suspended_voice = voice.load(Ordering::Acquire);
+            let suspended_video = video.load(Ordering::Acquire);
+            pump(&a, &mut step, 80).await;
+            assert!(
+                voice.load(Ordering::Acquire) >= suspended_voice + 15,
+                "voice stalled when video encoding was suspended"
+            );
+            assert_eq!(
+                video.load(Ordering::Acquire),
+                suspended_video,
+                "video encoding remained active with zero allocation"
+            );
+
+            let resumed = a
+                .evaluate_viewer_isolation(3000 + AUDIO_TRANSPORT_RESERVE_KBPS, &net)
+                .await
+                .unwrap();
+            assert!(resumed[0].target_bitrate_kbps > 0);
+            let recovery_voice = voice.load(Ordering::Acquire);
+            let recovery_video = video.load(Ordering::Acquire);
+            for _ in 0..6 {
+                pump(&a, &mut step, 50).await;
+                if voice.load(Ordering::Acquire) >= recovery_voice + 15
+                    && video.load(Ordering::Acquire) > recovery_video
+                {
+                    break;
+                }
+            }
+            assert!(
+                voice.load(Ordering::Acquire) >= recovery_voice + 15,
+                "voice stalled on video recovery"
+            );
+            assert!(
+                video.load(Ordering::Acquire) > recovery_video,
+                "video did not resume"
+            );
+        };
+        outcome.await;
+        a.shutdown_all().await;
+        b.shutdown_all().await;
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
     async fn native_video_sender_detach_and_restart_are_safe() {
         let engine = MediaEngine::new(MediaEngineConfig {
             auth: Some(make_auth("VideoDetachRoomKey7", "peer_a")),
@@ -2256,10 +2411,10 @@ mod tests {
         engine.connect_peer(&viewer_a, true).await.unwrap();
         engine.connect_peer(&viewer_b, true).await.unwrap();
 
-        // Both healthy on 20 Mbps uplink
+        // Both healthy with 20 Mbps video budget plus audio headroom.
         let initial = engine
             .evaluate_viewer_isolation(
-                20_000,
+                20_000 + 2 * crate::bitrate::AUDIO_TRANSPORT_RESERVE_KBPS,
                 &[(viewer_a.clone(), 0.1, 18), (viewer_b.clone(), 0.2, 20)],
             )
             .await
@@ -2277,7 +2432,7 @@ mod tests {
         for tick in 0..5 {
             let allocs = engine
                 .evaluate_viewer_isolation(
-                    20_000,
+                    20_000 + 2 * crate::bitrate::AUDIO_TRANSPORT_RESERVE_KBPS,
                     &[(viewer_a.clone(), 0.1, 18), (viewer_b.clone(), 8.0, 170)],
                 )
                 .await
@@ -2308,7 +2463,7 @@ mod tests {
         for _ in 0..15 {
             let allocs = engine
                 .evaluate_viewer_isolation(
-                    20_000,
+                    20_000 + 2 * crate::bitrate::AUDIO_TRANSPORT_RESERVE_KBPS,
                     &[(viewer_a.clone(), 0.0, 18), (viewer_b.clone(), 0.2, 22)],
                 )
                 .await

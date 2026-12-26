@@ -12,6 +12,10 @@ use ll_proto::VoiceProcessingSettings;
 const SAMPLES: usize = 480;
 const MAX_REFERENCE_FRAMES: usize = 20;
 const MAX_REFERENCE_AGE: Duration = Duration::from_millis(200);
+// An isolated 10ms gap is not a reason to relearn the acoustic path. Only
+// rebuild on a substantial observed break in render continuity.
+const RESET_REFERENCE_GAP: Duration = Duration::from_millis(100);
+const RESET_REFERENCE_DROPS: u64 = 10;
 const MAX_MIC_QUEUE_AGE: Duration = Duration::from_millis(80);
 const MAX_STATUS_AGE: Duration = Duration::from_millis(500);
 
@@ -48,6 +52,12 @@ impl RenderReference {
             self.discontinuity.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        // Preserve audio order even when delivery is batched. Future frames
+        // must never hide an older frame behind them in the queue.
+        if queue.back().is_some_and(|frame| frame.at > at) {
+            self.discontinuity.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if queue.len() == MAX_REFERENCE_FRAMES {
             queue.pop_front();
             self.discontinuity.fetch_add(1, Ordering::Relaxed);
@@ -57,16 +67,16 @@ impl RenderReference {
 
     fn take(&self, now: Instant, pending: &mut Vec<RenderFrame>) -> u64 {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stale = false;
+        let mut stale = 0u64;
         while queue
             .front()
             .is_some_and(|frame| now.saturating_duration_since(frame.at) > MAX_REFERENCE_AGE)
         {
             queue.pop_front();
-            stale = true;
+            stale += 1;
         }
-        if stale {
-            self.discontinuity.fetch_add(1, Ordering::Relaxed);
+        if stale != 0 {
+            self.discontinuity.fetch_add(stale, Ordering::Relaxed);
         }
         // Future timestamps are intentionally kept for a later capture frame.
         while queue.front().is_some_and(|frame| frame.at <= now) {
@@ -78,11 +88,23 @@ impl RenderReference {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum CaptureDropReason {
+    QueueFull,
+    Stale,
+    InvalidPcm,
+    NativeSendFailed,
+}
+
 #[derive(Default)]
 pub struct VoiceRuntime {
     reference: Mutex<Option<Arc<RenderReference>>>,
     latest: Mutex<Option<VoiceTelemetry>>,
     capture_dropped: AtomicU64,
+    capture_queue_full: AtomicU64,
+    capture_stale: AtomicU64,
+    capture_invalid_pcm: AtomicU64,
+    capture_native_send_failed: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +115,10 @@ pub struct VoiceTelemetry {
     pub result: VoiceProcessingResult,
     pub requested: VoiceProcessingConfig,
     pub capture_dropped: u64,
+    pub capture_queue_full: u64,
+    pub capture_stale: u64,
+    pub capture_invalid_pcm: u64,
+    pub capture_native_send_failed: u64,
 }
 
 impl VoiceTelemetry {
@@ -109,6 +135,14 @@ impl VoiceTelemetry {
             render_reference: r.render_reference,
             delay_known: r.delay_known,
             capture_dropped: self.capture_dropped,
+            capture_queue_full: self.capture_queue_full,
+            capture_stale: self.capture_stale,
+            capture_invalid_pcm: self.capture_invalid_pcm,
+            capture_native_send_failed: self.capture_native_send_failed,
+            reference_gap_ms: r.reference_gap_ms,
+            reference_dropped: r.reference_dropped,
+            processor_resets: r.processor_resets,
+            playout: None,
             degraded: (self.requested.echo_cancellation && !r.aec_active)
                 || (self.requested.noise_suppression && !r.ns_active)
                 || (self.requested.automatic_gain && !r.agc_active),
@@ -135,9 +169,20 @@ impl VoiceRuntime {
 
     pub fn reset_capture_drops(&self) {
         self.capture_dropped.store(0, Ordering::Relaxed);
+        self.capture_queue_full.store(0, Ordering::Relaxed);
+        self.capture_stale.store(0, Ordering::Relaxed);
+        self.capture_invalid_pcm.store(0, Ordering::Relaxed);
+        self.capture_native_send_failed.store(0, Ordering::Relaxed);
     }
 
-    pub fn capture_dropped(&self) {
+    pub fn capture_dropped(&self, reason: CaptureDropReason) {
+        match reason {
+            CaptureDropReason::QueueFull => &self.capture_queue_full,
+            CaptureDropReason::Stale => &self.capture_stale,
+            CaptureDropReason::InvalidPcm => &self.capture_invalid_pcm,
+            CaptureDropReason::NativeSendFailed => &self.capture_native_send_failed,
+        }
+        .fetch_add(1, Ordering::Relaxed);
         self.capture_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -155,6 +200,10 @@ impl VoiceRuntime {
             result,
             requested,
             capture_dropped: self.capture_dropped.load(Ordering::Relaxed),
+            capture_queue_full: self.capture_queue_full.load(Ordering::Relaxed),
+            capture_stale: self.capture_stale.load(Ordering::Relaxed),
+            capture_invalid_pcm: self.capture_invalid_pcm.load(Ordering::Relaxed),
+            capture_native_send_failed: self.capture_native_send_failed.load(Ordering::Relaxed),
         };
         *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample);
         sample
@@ -171,20 +220,25 @@ impl VoiceRuntime {
 
 pub struct MicFrame {
     pub at: Instant,
+    enqueued_at: Instant,
     pub pcm: Frame,
 }
 
 impl MicFrame {
-    pub fn new(pcm: &[i16]) -> Option<Self> {
+    /// Capture timestamps select the correct render references; queue expiry
+    /// measures worker delay separately, not native audio buffer latency.
+    pub fn new_at(pcm: &[i16], captured_at: Instant) -> Option<Self> {
         let pcm = *<&Frame>::try_from(pcm).ok()?;
+        let enqueued_at = Instant::now();
         Some(Self {
-            at: Instant::now(),
+            at: captured_at.min(enqueued_at),
+            enqueued_at,
             pcm,
         })
     }
 
     pub fn expired(&self) -> bool {
-        self.at.elapsed() > MAX_MIC_QUEUE_AGE
+        self.enqueued_at.elapsed() > MAX_MIC_QUEUE_AGE
     }
 }
 
@@ -208,6 +262,9 @@ pub struct VoiceWorker {
     config: VoiceProcessingConfig,
     reference: Option<Arc<RenderReference>>,
     discontinuity: u64,
+    reference_dropped: u64,
+    drops_since_render: u64,
+    processor_resets: u64,
     pending: Vec<RenderFrame>,
     last_render: Option<Instant>,
 }
@@ -219,6 +276,9 @@ impl VoiceWorker {
             config,
             reference: None,
             discontinuity: 0,
+            reference_dropped: 0,
+            drops_since_render: 0,
+            processor_resets: 0,
             pending: Vec::with_capacity(MAX_REFERENCE_FRAMES),
             last_render: None,
         }
@@ -241,27 +301,67 @@ impl VoiceWorker {
         let discontinuity = reference
             .as_ref()
             .map_or(0, |r| r.take(frame.at, &mut self.pending));
-        if changed || config != self.config || discontinuity != self.discontinuity {
+        let dropped = if changed {
+            // A speaker may have been running while this microphone was
+            // muted. Its historical queue drops predate this DSP generation.
+            0
+        } else {
+            discontinuity.saturating_sub(self.discontinuity)
+        };
+        self.discontinuity = discontinuity;
+        self.reference_dropped = self.reference_dropped.saturating_add(dropped);
+        self.drops_since_render = self.drops_since_render.saturating_add(dropped);
+        if changed || config != self.config {
             self.processor = VoiceProcessor::new(config);
+            self.processor_resets = self.processor_resets.saturating_add(1);
             self.config = config;
             self.reference = reference;
-            self.discontinuity = discontinuity;
             self.last_render = None;
+            self.drops_since_render = 0;
         }
         for render in self.pending.drain(..) {
-            if self.processor.process_render(&render.pcm) {
+            // Never feed retrograde references after later audio was processed.
+            if self.last_render.is_some_and(|at| render.at < at) {
+                self.reference_dropped = self.reference_dropped.saturating_add(1);
+                self.drops_since_render = self.drops_since_render.saturating_add(1);
+                continue;
+            }
+            // Reset once on recovery, not every capture frame during a gap.
+            // A missing frame is never replaced with invented render audio.
+            let prolonged_gap = self
+                .last_render
+                .is_some_and(|at| render.at.saturating_duration_since(at) >= RESET_REFERENCE_GAP);
+            if config.echo_cancellation
+                && (prolonged_gap || self.drops_since_render >= RESET_REFERENCE_DROPS)
+            {
+                self.processor = VoiceProcessor::new(config);
+                self.processor_resets = self.processor_resets.saturating_add(1);
+                self.last_render = None;
+                self.drops_since_render = 0;
+            }
+            if self.processor.process_render_at(&render.pcm, render.at) {
                 self.last_render = Some(render.at);
+                self.drops_since_render = 0;
+            } else {
+                self.reference_dropped = self.reference_dropped.saturating_add(1);
+                self.drops_since_render = self.drops_since_render.saturating_add(1);
             }
         }
-        // Local callback time alone cannot establish acoustic/OS I/O delay.
-        // Use the AEC3 internal estimator; expose delayKnown=false honestly.
-        let mut result = self.processor.process_capture(&mut frame.pcm, None);
-        if !self
-            .last_render
-            .is_some_and(|at| frame.at.saturating_duration_since(at) <= MAX_REFERENCE_AGE)
-        {
-            result.aec_active = false;
-            result.render_reference = false;
+        // Device timestamps establish ordering, not physical acoustic delay.
+        // AEC3 estimates the latter internally; never substitute network RTT.
+        let mut result = self
+            .processor
+            .process_capture_at(&mut frame.pcm, None, frame.at);
+        result.reference_dropped = self.reference_dropped;
+        result.processor_resets = self.processor_resets;
+        // Preserve the measured age even when APM rejected a reference.
+        if config.echo_cancellation {
+            result.reference_gap_ms = self.last_render.and_then(|at| {
+                frame
+                    .at
+                    .checked_duration_since(at)
+                    .map(|age| age.as_millis().min(u128::from(u64::MAX)) as u64)
+            });
         }
         result.processing_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         result
@@ -303,6 +403,7 @@ mod tests {
         reference.push(&[300; SAMPLES], at);
         let mut first = MicFrame {
             at,
+            enqueued_at: at,
             pcm: [1234; SAMPLES],
         };
         let result = worker.process(&runtime, &mut first, config);
@@ -312,11 +413,140 @@ mod tests {
         runtime.replace_reference(Some(Arc::new(RenderReference::default())));
         let mut after = MicFrame {
             at: Instant::now(),
+            enqueued_at: Instant::now(),
             pcm: [1234; SAMPLES],
         };
         let result = worker.process(&runtime, &mut after, config);
         assert!(!result.aec_active && !result.render_reference);
         assert!(result.ns_active && result.agc_active);
+    }
+
+    #[test]
+    fn reference_gaps_do_not_reinitialize_apm_until_sustained_recovery() {
+        let runtime = VoiceRuntime::default();
+        let reference = Arc::new(RenderReference::default());
+        runtime.replace_reference(Some(reference.clone()));
+        let config = VoiceProcessingConfig::default();
+        let mut worker = VoiceWorker::new(config);
+        let start = Instant::now();
+        let capture = |worker: &mut VoiceWorker, ms| {
+            let at = start + Duration::from_millis(ms);
+            let mut frame = MicFrame {
+                at,
+                enqueued_at: at,
+                pcm: [1234; SAMPLES],
+            };
+            worker.process(&runtime, &mut frame, config)
+        };
+        reference.push(&[300; SAMPLES], start);
+        let first = capture(&mut worker, 0);
+        let initial_resets = first.processor_resets;
+        assert!(first.aec_active);
+        // Force a single known queue contention, then normal render recovery.
+        {
+            let _guard = reference.queue.lock().unwrap();
+            reference.push(&[300; SAMPLES], start + Duration::from_millis(10));
+        }
+        let missing = capture(&mut worker, 10);
+        assert_eq!(missing.reference_dropped, 1);
+        assert_eq!(missing.reference_gap_ms, Some(10));
+        assert_eq!(missing.processor_resets, initial_resets);
+        reference.push(&[300; SAMPLES], start + Duration::from_millis(20));
+        let recovered = capture(&mut worker, 20);
+        assert!(recovered.aec_active);
+        assert_eq!(recovered.processor_resets, initial_resets);
+        // Long absence is marked stale; don't repeatedly reset on capture.
+        for ms in [130, 140, 180] {
+            let stale = capture(&mut worker, ms);
+            assert!(!stale.aec_active && !stale.render_reference);
+            assert_eq!(stale.reference_gap_ms, Some(ms - 20));
+            assert_eq!(stale.processor_resets, initial_resets);
+        }
+        reference.push(&[300; SAMPLES], start + Duration::from_millis(190));
+        let resumed = capture(&mut worker, 190);
+        assert!(resumed.aec_active);
+        assert_eq!(resumed.processor_resets, initial_resets + 1);
+        reference.push(&[300; SAMPLES], start + Duration::from_millis(200));
+        assert_eq!(
+            capture(&mut worker, 200).processor_resets,
+            resumed.processor_resets
+        );
+    }
+
+    #[test]
+    fn batched_references_follow_capture_timestamps_and_keep_future_frames() {
+        let runtime = VoiceRuntime::default();
+        let reference = Arc::new(RenderReference::default());
+        runtime.replace_reference(Some(reference.clone()));
+        let config = VoiceProcessingConfig::default();
+        let mut worker = VoiceWorker::new(config);
+        let start = Instant::now() - Duration::from_millis(100);
+        for ms in [0, 10, 20, 30] {
+            reference.push(&[300; SAMPLES], start + Duration::from_millis(ms));
+        }
+        // Captured long ago but enqueued now: this is not worker queue delay.
+        let mut early =
+            MicFrame::new_at(&[1234; SAMPLES], start + Duration::from_millis(15)).unwrap();
+        assert!(!early.expired());
+        let result = worker.process(&runtime, &mut early, config);
+        assert_eq!(result.reference_gap_ms, Some(5));
+        assert_eq!(reference.queue.lock().unwrap().len(), 2);
+        let mut later =
+            MicFrame::new_at(&[1234; SAMPLES], start + Duration::from_millis(30)).unwrap();
+        let result = worker.process(&runtime, &mut later, config);
+        assert!(result.aec_active);
+        assert_eq!(result.reference_gap_ms, Some(0));
+        assert!(reference.queue.lock().unwrap().is_empty());
+        let disabled = VoiceProcessingConfig {
+            echo_cancellation: false,
+            ..config
+        };
+        let mut next =
+            MicFrame::new_at(&[1234; SAMPLES], start + Duration::from_millis(40)).unwrap();
+        let result = worker.process(&runtime, &mut next, disabled);
+        assert!(!result.aec_active && !result.render_reference);
+        assert!(result.ns_active && result.agc_active);
+        assert_eq!(result.reference_gap_ms, None);
+    }
+
+    #[test]
+    fn capture_drop_reasons_are_separate_and_reset_for_new_generation() {
+        let runtime = VoiceRuntime::default();
+        runtime.capture_dropped(CaptureDropReason::QueueFull);
+        runtime.capture_dropped(CaptureDropReason::Stale);
+        runtime.capture_dropped(CaptureDropReason::Stale);
+        runtime.capture_dropped(CaptureDropReason::InvalidPcm);
+        runtime.capture_dropped(CaptureDropReason::NativeSendFailed);
+        let summary = runtime
+            .publish(
+                1,
+                7,
+                VoiceProcessingConfig::default(),
+                VoiceProcessingResult::default(),
+            )
+            .summary();
+        assert_eq!(summary.capture_dropped, 5);
+        assert_eq!(summary.capture_queue_full, 1);
+        assert_eq!(summary.capture_stale, 2);
+        assert_eq!(summary.capture_invalid_pcm, 1);
+        assert_eq!(summary.capture_native_send_failed, 1);
+        runtime.reset_capture_drops();
+        let summary = runtime
+            .publish(
+                1,
+                8,
+                VoiceProcessingConfig::default(),
+                VoiceProcessingResult::default(),
+            )
+            .summary();
+        assert_eq!(summary.capture_dropped, 0);
+        assert_eq!(
+            summary.capture_queue_full
+                + summary.capture_stale
+                + summary.capture_invalid_pcm
+                + summary.capture_native_send_failed,
+            0
+        );
     }
 
     #[test]

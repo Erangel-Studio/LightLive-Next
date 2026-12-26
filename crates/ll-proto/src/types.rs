@@ -875,7 +875,36 @@ pub struct VoiceDspSummary {
     pub render_reference: bool,
     pub delay_known: bool,
     pub capture_dropped: u64,
+    #[serde(default)]
+    pub capture_queue_full: u64,
+    #[serde(default)]
+    pub capture_stale: u64,
+    #[serde(default)]
+    pub capture_invalid_pcm: u64,
+    #[serde(default)]
+    pub capture_native_send_failed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_gap_ms: Option<u64>,
+    #[serde(default)]
+    pub reference_dropped: u64,
+    #[serde(default)]
+    pub processor_resets: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playout: Option<VoicePlayoutSummary>,
     pub degraded: bool,
+}
+
+/// Local playback counters, scoped to an output generation, not network loss.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePlayoutSummary {
+    pub mixer_underrun_events: u64,
+    pub mixer_overflow_samples: u64,
+    pub mixer_clock_discarded_samples: u64,
+    pub skipped_clock_ticks: u64,
+    pub device_underrun_samples: u64,
+    pub device_overflow_samples: u64,
+    pub native_reference_drops: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -2408,9 +2408,6 @@ impl AppRuntime {
                                     .round() as i16
                             })
                             .collect();
-                        if let Some(pipeline) = rt.native_audio.as_ref() {
-                            pipeline.observe_render_pcm(&scaled);
-                        }
                         if Self::compute_pcm_i16_rms(&scaled) >= 0.015 {
                             if let Ok(mut map) = rt.peer_speaking_until_ms.lock() {
                                 map.insert(peer_id.clone(), Self::now_ms().saturating_add(300));
@@ -2462,9 +2459,6 @@ impl AppRuntime {
                             .iter()
                             .map(|s| (f32::from(*s) * gain).clamp(-32768.0, 32767.0) as i16)
                             .collect();
-                        if let Some(pipeline) = rt.native_audio.as_ref() {
-                            pipeline.observe_render_pcm(&scaled);
-                        }
                         if let Ok(guard) = rt.native_speaker.lock() {
                             if *rt.room_generation.borrow() != generation
                                 || rt.audio_playout_generation.load(Ordering::Acquire)
@@ -2493,7 +2487,7 @@ impl AppRuntime {
             let Some(engine) = self.real_media.clone() else {
                 return Ok(());
             };
-            use crate::voice_runtime::{voice_config, MicFrame, VoiceWorker};
+            use crate::voice_runtime::{voice_config, CaptureDropReason, MicFrame, VoiceWorker};
             let (mic_tx, mut mic_rx) = mpsc::channel::<MicFrame>(8);
             let generation = *self.room_generation.borrow();
             let identity = self.ui_snapshot().img_base_url;
@@ -2514,7 +2508,7 @@ impl AppRuntime {
                         break;
                     };
                     if frame.expired() {
-                        rt.voice_runtime.capture_dropped();
+                        rt.voice_runtime.capture_dropped(CaptureDropReason::Stale);
                         continue;
                     }
                     // DSP work is outside the sender authorization lock. Validate
@@ -2536,6 +2530,8 @@ impl AppRuntime {
                             .unwrap_or_default(),
                     );
                     let result = worker.process(&rt.voice_runtime, &mut frame, config);
+                    // VoiceWorker is the only microphone DSP path. The
+                    // generation/consent gate below still enforces hard mute.
                     let telemetry = match rt.with_current_pcm_gate(
                         generation,
                         mic_generation,
@@ -2544,7 +2540,8 @@ impl AppRuntime {
                             let delivered =
                                 poll_native_once(engine.push_mic_audio_frame(&frame.pcm));
                             if delivered != Some(true) {
-                                rt.voice_runtime.capture_dropped();
+                                rt.voice_runtime
+                                    .capture_dropped(CaptureDropReason::NativeSendFailed);
                             }
                             rt.voice_runtime
                                 .publish(generation, mic_generation, config, result)
@@ -2572,13 +2569,13 @@ impl AppRuntime {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        rt.emit_custom_event(EVENT_AUDIO_LEVELS, json!({"roomSessionId":identity,"selfRms":rms,"selfSpeaking":rms>=0.004,"peerSpeaking":peers,"voiceProcessing":telemetry.summary()}));
+                        rt.emit_custom_event(EVENT_AUDIO_LEVELS, json!({"roomSessionId":identity,"selfRms":rms,"selfSpeaking":rms>=0.004,"peerSpeaking":peers,"voiceProcessing":rt.voice_summary(&telemetry)}));
                     }
                 }
             });
-            let cap = ll_audio::NativeMicCapture::start(
+            let cap = ll_audio::NativeMicCapture::start_with_timestamps(
                 device_id,
-                Arc::new(move |pcm| {
+                Arc::new(move |pcm, captured_at| {
                     let Some(rt) = weak.upgrade() else {
                         return;
                     };
@@ -2588,12 +2585,14 @@ impl AppRuntime {
                     {
                         return;
                     }
-                    if let Some(frame) = MicFrame::new(pcm) {
+                    if let Some(frame) = MicFrame::new_at(pcm, captured_at) {
                         if mic_tx.try_send(frame).is_err() {
-                            rt.voice_runtime.capture_dropped();
+                            rt.voice_runtime
+                                .capture_dropped(CaptureDropReason::QueueFull);
                         }
                     } else {
-                        rt.voice_runtime.capture_dropped();
+                        rt.voice_runtime
+                            .capture_dropped(CaptureDropReason::InvalidPcm);
                     }
                 }),
             )
@@ -2670,6 +2669,31 @@ impl AppRuntime {
             .ok_or_else(|| LlError::new(ErrorCode::InvalidState))??;
         drop(previous);
         Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn voice_summary(
+        &self,
+        sample: &crate::voice_runtime::VoiceTelemetry,
+    ) -> ll_proto::VoiceDspSummary {
+        let mut summary = sample.summary();
+        // Avoid waiting for device replacement and never fabricate zero counts.
+        // The next telemetry tick can sample again.
+        summary.playout = self.native_speaker.try_lock().ok().and_then(|speaker| {
+            speaker.as_ref().map(|speaker| {
+                let stats = speaker.stats();
+                ll_proto::VoicePlayoutSummary {
+                    mixer_underrun_events: stats.mixer.underrun_events,
+                    mixer_overflow_samples: stats.mixer.overflow_samples,
+                    mixer_clock_discarded_samples: stats.mixer.clock_discarded_samples,
+                    skipped_clock_ticks: stats.mixer.skipped_clock_ticks,
+                    device_underrun_samples: stats.device_underrun_samples,
+                    device_overflow_samples: stats.device_overflow_samples,
+                    native_reference_drops: stats.native_reference_drops,
+                }
+            })
+        });
+        summary
     }
 
     pub fn stop_mic_test(&self) {
@@ -2785,7 +2809,7 @@ impl AppRuntime {
                     *self.room_generation.borrow(),
                     self.mic_generation.load(Ordering::Acquire),
                 )
-                .map(|sample| sample.summary())
+                .map(|sample| self.voice_summary(&sample))
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let processing: Option<ll_proto::VoiceDspSummary> = None;

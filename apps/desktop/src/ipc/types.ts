@@ -319,6 +319,22 @@ export interface VoiceProcessingDiagnostics {
   renderReference?: boolean;
   delayKnown?: boolean;
   captureDropped?: number;
+  captureQueueFull?: number;
+  captureStale?: number;
+  captureInvalidPcm?: number;
+  captureNativeSendFailed?: number;
+  referenceDropped?: number;
+  referenceGapMs?: number | null;
+  processorResets?: number;
+  playout?: {
+    mixerUnderrunEvents: number;
+    mixerOverflowSamples: number;
+    mixerClockDiscardedSamples: number;
+    skippedClockTicks: number;
+    deviceUnderrunSamples: number;
+    deviceOverflowSamples: number;
+    nativeReferenceDrops: number;
+  };
   degraded?: boolean;
 }
 

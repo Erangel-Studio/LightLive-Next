@@ -10,6 +10,15 @@ use crate::{soft_clip, MONO_SAMPLES_10MS};
 
 const FRAME: usize = MONO_SAMPLES_10MS;
 const MAX_PENDING_FRAMES: usize = 6;
+const MAX_PENDING_SAMPLES: usize = MAX_PENDING_FRAMES * FRAME;
+// Target roughly one extra quantum as a drift/jitter reserve. WebRTC already
+// provides packet jitter buffering; do not add a second long pre-roll.
+const RESERVE_DEADBAND: usize = 24;
+const RESERVE_SAMPLES: usize = FRAME + RESERVE_DEADBAND;
+// Correct at most 4 source samples per 480 output samples (0.83%). This
+// avoids whole-frame repetition/discard for ordinary independent clocks.
+const MAX_DRIFT_CORRECTION: usize = 4;
+const STABLE_TICKS: usize = 2;
 const MAX_SOURCES: usize = 8; // 3-person room: voice plus independent share tracks.
 const IDLE_TICKS: usize = 100;
 type Frame = [i16; FRAME];
@@ -33,16 +42,32 @@ pub(crate) fn dispatch_render_reference(
 
 #[derive(Default)]
 struct Source {
-    frames: VecDeque<Frame>,
+    samples: VecDeque<i16>,
     idle_ticks: usize,
+    consecutive_ticks: usize,
+}
+
+/// Aggregate local PCM mixer counters, independent of network RTP loss.
+/// Counters are cumulative for one output mixer lifetime; no PCM is exposed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcmPlayoutStats {
+    /// Transitions from active audio to starvation, not idle room ticks.
+    pub underrun_events: u64,
+    pub overflow_samples: u64,
+    pub clock_discarded_samples: u64,
+    pub stretched_samples: u64,
+    pub compressed_samples: u64,
+    pub skipped_clock_ticks: u64,
+    pub queued_samples: usize,
 }
 
 /// A 48 kHz mono mixer that yields a single 480-sample frame per tick.
-/// Each source has at most 60 ms of backlog; stale frames are evicted rather than
-/// introducing indefinitely increasing latency.
+/// Each source has at most 60 ms of backlog; stale samples are evicted rather
+/// than introducing indefinitely increasing latency.
 #[derive(Default)]
 pub struct PcmPlayoutMixer {
     sources: BTreeMap<String, Source>,
+    stats: PcmPlayoutStats,
 }
 
 impl PcmPlayoutMixer {
@@ -57,12 +82,10 @@ impl PcmPlayoutMixer {
         }
         let source = self.sources.entry(source_id.to_owned()).or_default();
         source.idle_ticks = 0;
-        if source.frames.len() == MAX_PENDING_FRAMES {
-            source.frames.pop_front();
-        }
-        let mut frame = [0; FRAME];
-        frame.copy_from_slice(samples);
-        source.frames.push_back(frame);
+        let overflow = (source.samples.len() + samples.len()).saturating_sub(MAX_PENDING_SAMPLES);
+        source.samples.drain(..overflow);
+        self.stats.overflow_samples = self.stats.overflow_samples.saturating_add(overflow as u64);
+        source.samples.extend(samples.iter().copied());
         true
     }
 
@@ -70,20 +93,117 @@ impl PcmPlayoutMixer {
         self.sources.remove(source_id);
     }
 
+    pub fn stats(&self) -> PcmPlayoutStats {
+        PcmPlayoutStats {
+            queued_samples: self
+                .sources
+                .values()
+                .map(|source| source.samples.len())
+                .sum(),
+            ..self.stats
+        }
+    }
+
+    // Missed software-clock deadlines are not replayed. Keep a single ready
+    // quantum plus the normal drift reserve, dropping only excess stale data.
+    fn skip_clock_ticks(&mut self, ticks: u64) {
+        self.stats.skipped_clock_ticks = self.stats.skipped_clock_ticks.saturating_add(ticks);
+        for source in self.sources.values_mut() {
+            let discard = source.samples.len().saturating_sub(FRAME + RESERVE_SAMPLES);
+            source.samples.drain(..discard);
+            self.stats.clock_discarded_samples = self
+                .stats
+                .clock_discarded_samples
+                .saturating_add(discard as u64);
+        }
+    }
+
     pub fn tick(&mut self) -> Frame {
         let mut mixed = [0.0f32; FRAME];
+        let stats = &mut self.stats;
         self.sources.retain(|_, source| {
-            if let Some(frame) = source.frames.pop_front() {
-                source.idle_ticks = 0;
-                for (acc, sample) in mixed.iter_mut().zip(frame) {
-                    *acc += f32::from(sample) / 32768.0;
+            let available = source.samples.len();
+            // The first complete frame is never delayed. Once a stream is
+            // flowing, gently steer its sample occupancy toward a 10 ms
+            // reserve and absorb small clock drift without losing 10 ms chunks.
+            let consume = if source.consecutive_ticks >= STABLE_TICKS {
+                if available < FRAME + RESERVE_SAMPLES - RESERVE_DEADBAND {
+                    FRAME - MAX_DRIFT_CORRECTION
+                } else if available > FRAME + RESERVE_SAMPLES + RESERVE_DEADBAND {
+                    FRAME + MAX_DRIFT_CORRECTION
+                } else {
+                    FRAME
                 }
             } else {
+                FRAME
+            };
+            if available >= consume {
+                let mut samples = [0i16; FRAME + MAX_DRIFT_CORRECTION];
+                for (slot, sample) in samples.iter_mut().zip(source.samples.drain(..consume)) {
+                    *slot = sample;
+                }
+                // Linear interpolation across this short quantum. Identity at
+                // nominal rate; no discontinuous sample drop or repetition.
+                for (i, acc) in mixed.iter_mut().enumerate() {
+                    let pos = i * (consume - 1);
+                    let index = pos / (FRAME - 1);
+                    let frac = (pos % (FRAME - 1)) as f32 / (FRAME - 1) as f32;
+                    let first = f32::from(samples[index]);
+                    let second = f32::from(samples[(index + 1).min(consume - 1)]);
+                    *acc += (first + (second - first) * frac) / 32768.0;
+                }
+                stats.stretched_samples = stats
+                    .stretched_samples
+                    .saturating_add(FRAME.saturating_sub(consume) as u64);
+                stats.compressed_samples = stats
+                    .compressed_samples
+                    .saturating_add(consume.saturating_sub(FRAME) as u64);
+                source.consecutive_ticks = source.consecutive_ticks.saturating_add(1);
+                source.idle_ticks = 0;
+            } else {
+                // A genuinely starved source contributes what remains, then
+                // fades out over at most 16 samples; never replay remote voice.
+                if source.consecutive_ticks > 0 {
+                    stats.underrun_events = stats.underrun_events.saturating_add(1);
+                }
+                let fade = available.min(16);
+                for (i, (acc, sample)) in mixed.iter_mut().zip(source.samples.drain(..)).enumerate()
+                {
+                    let gain = if i >= available.saturating_sub(fade) && fade > 0 {
+                        (available - i - 1) as f32 / fade as f32
+                    } else {
+                        1.0
+                    };
+                    *acc += f32::from(sample) / 32768.0 * gain;
+                }
+                source.consecutive_ticks = 0;
                 source.idle_ticks += 1;
             }
             source.idle_ticks < IDLE_TICKS
         });
         mixed.map(|v| (soft_clip(v) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+    }
+}
+
+/// Preserve the original 10 ms phase after a delayed callback: the next
+/// deadline is the first grid point in the future, not 'now + period'.
+fn advance_deadline(deadline: Instant, now: Instant, period: Duration) -> (Instant, u64) {
+    let next = deadline + period;
+    let skipped = if next > now {
+        0
+    } else {
+        let elapsed = now.duration_since(next);
+        (elapsed.as_nanos() / period.as_nanos() + 1).min(u64::MAX as u128) as u64
+    };
+    let offset = period.saturating_mul(skipped.min(u64::from(u32::MAX)) as u32);
+    let aligned = next + offset;
+    // A delayed callback must not be followed by a near-immediate catch-up
+    // quantum, even if the next deadline has not yet passed. Skip one more
+    // original-phase grid point when it is less than half a period away.
+    if aligned.saturating_duration_since(now) < period / 2 {
+        (aligned + period, skipped.saturating_add(1))
+    } else {
+        (aligned, skipped)
     }
 }
 
@@ -118,9 +238,13 @@ impl ClockedPcmOutput {
                         .unwrap_or_else(|e| e.into_inner())
                         .tick();
                     sink(&mixed);
-                    next += period;
-                    if next <= Instant::now() {
-                        next = Instant::now() + period;
+                    let (scheduled, skipped) = advance_deadline(next, Instant::now(), period);
+                    next = scheduled;
+                    if skipped > 0 {
+                        thread_mixer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .skip_clock_ticks(skipped);
                     }
                 }
             })
@@ -137,6 +261,10 @@ impl ClockedPcmOutput {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(source_id, samples)
+    }
+
+    pub fn stats(&self) -> PcmPlayoutStats {
+        self.mixer.lock().unwrap_or_else(|e| e.into_inner()).stats()
     }
 
     pub fn clear_source(&self, source_id: &str) {
@@ -182,6 +310,101 @@ mod tests {
         mixer.clear_source("a");
         assert_eq!(mixer.tick(), [0; FRAME]);
         assert!(!mixer.push("a", &[1; FRAME * 2]));
+    }
+
+    #[test]
+    fn two_frame_bursts_do_not_cause_periodic_silence() {
+        let mut mixer = PcmPlayoutMixer::default();
+        for tick in 0..500 {
+            if tick % 2 == 0 {
+                mixer.push("voice", &[8000; FRAME]);
+                mixer.push("voice", &[8000; FRAME]);
+            }
+            assert!(mixer
+                .tick()
+                .iter()
+                .all(|&sample| (sample - 8000).abs() <= 2));
+            assert!(mixer.stats().queued_samples <= FRAME + RESERVE_SAMPLES);
+        }
+        assert_eq!(mixer.stats().underrun_events, 0);
+        assert_eq!(mixer.stats().overflow_samples, 0);
+    }
+
+    #[test]
+    fn independent_clocks_absorb_positive_and_negative_drift_without_frame_drops() {
+        for ppm in [-1000i64, 1000] {
+            let mut mixer = PcmPlayoutMixer::default();
+            // The first missing or extra producer quantum occurs after the
+            // mixer has accumulated its bounded 10 ms drift reserve.
+            let mut phase = 500_000i64;
+            for _ in 0..12_000 {
+                phase += 1_000_000 + ppm;
+                while phase >= 1_000_000 {
+                    assert!(mixer.push("voice", &[6000; FRAME]));
+                    phase -= 1_000_000;
+                }
+                let mixed = mixer.tick();
+                assert!(mixed.iter().all(|&sample| (sample - 6000).abs() <= 2));
+                assert!(mixer.stats().queued_samples <= MAX_PENDING_SAMPLES);
+            }
+            let stats = mixer.stats();
+            assert_eq!(stats.underrun_events, 0, "drift {ppm}");
+            assert_eq!(stats.overflow_samples, 0, "drift {ppm}");
+            assert!(stats.stretched_samples > 0);
+            if ppm > 0 {
+                assert!(stats.compressed_samples > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn source_starvation_and_overflow_are_distinct_from_network_loss() {
+        let mut mixer = PcmPlayoutMixer::default();
+        for _ in 0..MAX_PENDING_FRAMES + 2 {
+            mixer.push("voice", &[6000; FRAME]);
+        }
+        assert_eq!(mixer.stats().overflow_samples, (2 * FRAME) as u64);
+        for _ in 0..MAX_PENDING_FRAMES + 3 {
+            mixer.tick();
+        }
+        assert_eq!(mixer.stats().underrun_events, 1);
+        assert_eq!(mixer.stats().queued_samples, 0);
+        assert_eq!(mixer.tick(), [0; FRAME]);
+        mixer.clear_source("voice");
+        assert_eq!(mixer.stats().underrun_events, 1);
+    }
+
+    #[test]
+    fn delayed_clock_preserves_phase_and_bounds_backlog_without_catchup_burst() {
+        let start = Instant::now();
+        let period = Duration::from_millis(10);
+        let (next, skipped) = advance_deadline(start, start + Duration::from_millis(4), period);
+        assert_eq!(next, start + Duration::from_millis(10));
+        assert_eq!(skipped, 0);
+        let (next, skipped) = advance_deadline(start, start + Duration::from_millis(5), period);
+        assert_eq!(next, start + Duration::from_millis(10));
+        assert_eq!(skipped, 0);
+        let (next, skipped) = advance_deadline(start, start + Duration::from_millis(9), period);
+        assert_eq!(next, start + Duration::from_millis(20));
+        assert_eq!(skipped, 1);
+        let (next, skipped) = advance_deadline(start, start + Duration::from_millis(36), period);
+        assert_eq!(next, start + Duration::from_millis(50));
+        assert_eq!(skipped, 4);
+        let (next, skipped) = advance_deadline(start, start + Duration::from_millis(34), period);
+        assert_eq!(next, start + Duration::from_millis(40));
+        assert_eq!(skipped, 3);
+        let mut mixer = PcmPlayoutMixer::default();
+        for _ in 0..MAX_PENDING_FRAMES {
+            mixer.push("voice", &[5000; FRAME]);
+        }
+        mixer.skip_clock_ticks(skipped);
+        let stats = mixer.stats();
+        assert_eq!(stats.skipped_clock_ticks, 3);
+        assert_eq!(stats.queued_samples, FRAME + RESERVE_SAMPLES);
+        assert_eq!(
+            stats.clock_discarded_samples as usize,
+            MAX_PENDING_SAMPLES - stats.queued_samples
+        );
     }
 
     #[test]

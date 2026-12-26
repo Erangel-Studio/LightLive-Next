@@ -58,6 +58,15 @@ pub struct VoiceProcessingResult {
     pub clipped_samples: u16,
     pub render_reference: bool,
     pub delay_known: bool,
+    /// Age of the last successful render reference in the capture clock domain.
+    #[serde(default)]
+    pub reference_gap_ms: Option<u64>,
+    /// Cumulative reference frames discarded by the runtime (if any).
+    #[serde(default)]
+    pub reference_dropped: u64,
+    /// Cumulative processor resets during this microphone generation.
+    #[serde(default)]
+    pub processor_resets: u64,
 }
 
 pub struct VoiceProcessor {
@@ -93,6 +102,11 @@ impl VoiceProcessor {
     /// Call once per render quantum, including real output silence, and reset
     /// the processor on device/room changes or discontinuities.
     pub fn process_render(&mut self, pcm: &[i16]) -> bool {
+        self.process_render_at(pcm, Instant::now())
+    }
+
+    /// The timestamp describes this actual render frame, not the later DSP call.
+    pub fn process_render_at(&mut self, pcm: &[i16], rendered_at: Instant) -> bool {
         let Ok(frame) = <&[i16; VOICE_FRAME_SAMPLES]>::try_from(pcm) else {
             self.last_render_at = None;
             return false;
@@ -106,7 +120,7 @@ impl VoiceProcessor {
             apm.process_reverse_stream(&mut reference, SAMPLE_RATE, CHANNELS)
                 .is_ok()
         });
-        self.last_render_at = success.then(Instant::now);
+        self.last_render_at = success.then_some(rendered_at);
         success
     }
 
@@ -120,14 +134,26 @@ impl VoiceProcessor {
         pcm: &mut [i16],
         delay_ms: Option<u32>,
     ) -> VoiceProcessingResult {
+        self.process_capture_at(pcm, delay_ms, Instant::now())
+    }
+
+    /// Used for captured PCM delivered in batches; reference freshness is based
+    /// on the audio timeline rather than the worker's scheduling time.
+    pub fn process_capture_at(
+        &mut self,
+        pcm: &mut [i16],
+        delay_ms: Option<u32>,
+        captured_at: Instant,
+    ) -> VoiceProcessingResult {
         let Ok(frame) = <&mut [i16; VOICE_FRAME_SAMPLES]>::try_from(pcm) else {
             return VoiceProcessingResult::default();
         };
         let start = Instant::now();
         let raw_rms = rms(frame);
-        let render_reference = self
+        let reference_age = self
             .last_render_at
-            .is_some_and(|at| start.saturating_duration_since(at) <= MAX_REFERENCE_AGE);
+            .and_then(|at| captured_at.checked_duration_since(at));
+        let render_reference = reference_age.is_some_and(|age| age <= MAX_REFERENCE_AGE);
         let valid_delay = delay_ms.filter(|delay| *delay <= MAX_STREAM_DELAY_MS);
         let mut clipping = [false; VOICE_FRAME_SAMPLES];
         let mut processed = *frame;
@@ -177,6 +203,9 @@ impl VoiceProcessor {
             clipped_samples,
             render_reference,
             delay_known,
+            reference_gap_ms: reference_age
+                .map(|age| age.as_millis().min(u128::from(u64::MAX)) as u64),
+            ..Default::default()
         }
     }
 }

@@ -5,7 +5,6 @@
 //! across `stop_share_audio` -> `start_share_audio`, and hot-plug / source-loss event forwarding.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ll_proto::ports::AudioDeviceList;
@@ -33,11 +32,6 @@ struct PipelineState {
     output_switched_count: u32,
     share_audio_active: bool,
     last_devices: Option<AudioDeviceList>,
-    // The native speaker path is external to WebRTC's ADM. Keep a short-lived
-    // render reference so the capture path can apply a conservative echo gate
-    // instead of sending obvious speaker bleed back to the room.
-    render_rms: f32,
-    render_active_until: Option<Instant>,
 }
 
 /// Thread-safe native audio pipeline implementing [`AudioPipelinePort`].
@@ -70,8 +64,6 @@ impl<B: AudioOsBackend> AudioPipeline<B> {
             output_switched_count: 0,
             share_audio_active: initial_share,
             last_devices: None,
-            render_rms: 0.0,
-            render_active_until: None,
         }));
         let user_callback: Arc<Mutex<Option<AudioEventCallback>>> = Arc::new(Mutex::new(None));
 
@@ -182,54 +174,6 @@ impl<B: AudioOsBackend> AudioPipeline<B> {
         self.backend.processing_status()
     }
 
-    /// Records a far-end frame played through the native speaker path.
-    ///
-    /// The current Windows/macOS speaker implementation is an external PCM
-    /// sink, so libwebrtc's ADM AEC cannot see its render reference. This
-    /// bounded reference is intentionally conservative: it is only used to
-    /// attenuate low-level mic frames that arrive while the far end is loud.
-    pub fn observe_render_pcm(&self, pcm: &[i16]) {
-        if pcm.is_empty() {
-            return;
-        }
-        let rms = (pcm
-            .iter()
-            .map(|&sample| {
-                let value = f32::from(sample) / 32768.0;
-                value * value
-            })
-            .sum::<f32>()
-            / pcm.len() as f32)
-            .sqrt();
-        if let Ok(mut state) = self.state.lock() {
-            state.render_rms = state.render_rms * 0.35 + rms * 0.65;
-            state.render_active_until = Some(Instant::now() + Duration::from_millis(140));
-        }
-    }
-
-    fn apply_echo_gate(&self, frame: &mut AudioFrame10ms) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        let Some(until) = state.render_active_until else {
-            return;
-        };
-        if Instant::now() >= until {
-            state.render_active_until = None;
-            state.render_rms = 0.0;
-            return;
-        }
-        let mic_rms = frame.rms();
-        // Preserve clear local speech. Only attenuate mic bleed that is much
-        // quieter than the currently playing far-end signal.
-        if mic_rms >= 0.004 && mic_rms <= (state.render_rms * 1.35).max(0.02) {
-            let gain = 0.18;
-            for sample in &mut frame.samples {
-                *sample *= gain;
-            }
-        }
-    }
-
     /// Mixes one 10ms render frame (peers + remote share), pushes AEC3 reference, and returns it.
     pub fn mix_render_frame(
         &self,
@@ -242,15 +186,16 @@ impl<B: AudioOsBackend> AudioPipeline<B> {
             .mix_render_frame(peer_frames, remote_share)
     }
 
-    /// Processes one 10ms outgoing microphone capture frame (respects mute gate & updates RMS).
+    /// Applies the hard mute gate, PCM range limiting, and level metering.
+    /// Voice DSP is owned by the live microphone worker using the actual
+    /// playout reference. Do not attenuate speech based on a far-end RMS
+    /// threshold here: that also suppresses valid double-talk and bypasses
+    /// the user's AEC/NS/AGC settings.
     pub fn process_capture_mic(&self, mic_frame: &AudioFrame10ms) -> AudioFrame10ms {
-        let mut processed = self
-            .mixer
+        self.mixer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .process_capture_mic(mic_frame);
-        self.apply_echo_gate(&mut processed);
-        processed
+            .process_capture_mic(mic_frame)
     }
 
     /// Processes one 10ms outgoing share audio frame with `send_share_gain`.
@@ -648,15 +593,27 @@ mod tests {
     }
 
     #[test]
-    fn render_reference_echo_gate_attenuates_quiet_mic_bleed() {
+    fn loud_remote_render_does_not_gate_post_dsp_mic_even_during_double_talk() {
         let pipeline = AudioPipeline::new_with_backend(MockAudioBackend::new());
         block_on(pipeline.set_muted(false)).unwrap();
-        pipeline.observe_render_pcm(&vec![16_000_i16; 480]);
-
-        let mic = AudioFrame10ms::constant(ChannelLayout::Mono, 0.05);
-        let filtered = pipeline.process_capture_mic(&mic);
-
-        assert!(filtered.rms() < mic.rms() * 0.3);
+        let peer = "alice".to_owned();
+        // Both raw (DSP disabled) and processed (DSP enabled) input can be
+        // quiet valid speech. Only the upstream voice processor may decide
+        // how to attenuate echoes; the post-DSP gate must preserve both.
+        for render_level in [0.0, 0.5, 0.8, 0.0] {
+            let remote = AudioFrame10ms::constant(ChannelLayout::Mono, render_level);
+            let _ = pipeline.mix_render_frame(&[(&peer, &remote)], None);
+            for voice_level in [0.005, 0.05, 0.2] {
+                let mic = AudioFrame10ms::constant(ChannelLayout::Mono, voice_level);
+                let output = pipeline.process_capture_mic(&mic);
+                assert_eq!(output.samples, mic.samples);
+            }
+        }
+        block_on(pipeline.set_muted(true)).unwrap();
+        let remote = AudioFrame10ms::constant(ChannelLayout::Mono, 0.8);
+        let _ = pipeline.mix_render_frame(&[(&peer, &remote)], None);
+        let mic = AudioFrame10ms::constant(ChannelLayout::Mono, 0.2);
+        assert_eq!(pipeline.process_capture_mic(&mic).rms(), 0.0);
     }
 
     #[test]

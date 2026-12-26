@@ -12,9 +12,11 @@ use ll_proto::ports::MacAppAudioSource;
 use ll_proto::MicPermState;
 
 pub type PcmCallback = Arc<dyn Fn(&[i16]) + Send + Sync>;
+pub type TimedPcmCallback = Arc<dyn Fn(&[i16], Instant) + Send + Sync>;
 pub type EndCallback = Arc<dyn Fn() + Send + Sync>;
 
 type RawPcm = extern "C" fn(usize, *const i16, usize);
+type RawTimedPcm = extern "C" fn(usize, *const i16, usize, i64);
 type RawEnd = extern "C" fn(usize);
 type RawApp = extern "C" fn(usize, u32, *const c_char);
 
@@ -24,7 +26,7 @@ extern "C" {
     fn ll_mac_mic_start(
         device: u32,
         token: usize,
-        cb: RawPcm,
+        cb: RawTimedPcm,
         error: *mut c_char,
         cap: usize,
     ) -> *mut c_void;
@@ -40,8 +42,14 @@ extern "C" {
         handle: *mut c_void,
         samples: *mut i16,
         count: usize,
-        age_ns: *mut u64,
+        age_ns: *mut i64,
     ) -> c_int;
+    fn ll_mac_spk_stats(
+        handle: *mut c_void,
+        underrun: *mut u64,
+        overflow: *mut u64,
+        reference_drops: *mut u64,
+    );
     fn ll_mac_spk_stop(handle: *mut c_void);
     fn ll_mac_running_apps(token: usize, cb: RawApp);
     fn ll_mac_share_start(
@@ -73,8 +81,13 @@ pub fn request_mic_permission() -> MicPermState {
     map_permission(unsafe { ll_mac_request_mic_permission() })
 }
 
+#[derive(Clone)]
+enum CallbackPcm {
+    Untimed(PcmCallback),
+    Timed(TimedPcmCallback),
+}
 struct CallbackPair {
-    pcm: PcmCallback,
+    pcm: CallbackPcm,
     end: Option<EndCallback>,
 }
 fn registry() -> &'static Mutex<BTreeMap<usize, CallbackPair>> {
@@ -94,7 +107,7 @@ pub(crate) fn next_token(counter: &AtomicUsize) -> Option<usize> {
 
 struct CallbackToken(usize);
 impl CallbackToken {
-    fn register(pcm: PcmCallback, end: Option<EndCallback>) -> Result<Self, String> {
+    fn register(pcm: CallbackPcm, end: Option<EndCallback>) -> Result<Self, String> {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         let token = next_token(&NEXT).ok_or_else(|| "audio callback token exhausted".to_owned())?;
         registry()
@@ -121,10 +134,40 @@ extern "C" fn on_pcm(token: usize, samples: *const i16, count: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .get(&token)
         .map(|p| p.pcm.clone());
-    if let Some(cb) = cb {
+    if let Some(CallbackPcm::Untimed(cb)) = cb {
         // SAFETY: bridge supplies exactly 480 initialized samples until callback returns.
         let pcm = unsafe { std::slice::from_raw_parts(samples, count) };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(pcm)));
+    }
+}
+
+// Use a signed host-clock age to map either a completed capture quantum or an
+// already-scheduled future render quantum onto Rust's monotonic clock.
+fn instant_from_host_age(now: Instant, age_ns: i64) -> Option<Instant> {
+    let magnitude = Duration::from_nanos(age_ns.unsigned_abs());
+    if age_ns < 0 {
+        now.checked_add(magnitude)
+    } else {
+        now.checked_sub(magnitude)
+    }
+}
+
+extern "C" fn on_timed_pcm(token: usize, samples: *const i16, count: usize, age_ns: i64) {
+    if samples.is_null() || count != crate::MONO_SAMPLES_10MS {
+        return;
+    }
+    let Some(at) = instant_from_host_age(Instant::now(), age_ns) else {
+        return;
+    };
+    let cb = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&token)
+        .map(|p| p.pcm.clone());
+    if let Some(CallbackPcm::Timed(cb)) = cb {
+        // SAFETY: bridge supplies exactly 480 initialized samples until callback returns.
+        let pcm = unsafe { std::slice::from_raw_parts(samples, count) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(pcm, at)));
     }
 }
 extern "C" fn on_end(token: usize) {
@@ -156,13 +199,23 @@ pub struct MacMicCapture {
 unsafe impl Send for MacMicCapture {}
 impl MacMicCapture {
     pub fn start(device_id: Option<&str>, on_frame: PcmCallback) -> Result<Self, String> {
+        Self::start_with_timestamps(device_id, Arc::new(move |pcm, _| on_frame(pcm)))
+    }
+
+    /// The timestamp is the estimated host-clock end of the captured 10-ms
+    /// quantum, not the tap callback delivery time or a measured acoustic delay.
+    pub fn start_with_timestamps(
+        device_id: Option<&str>,
+        on_frame: TimedPcmCallback,
+    ) -> Result<Self, String> {
         if mic_permission_state() != MicPermState::Granted {
             return Err("Microphone permission not granted".to_owned());
         }
         let device = crate::mac_audio::resolve_coreaudio_device(device_id, true)?;
-        let token = CallbackToken::register(on_frame, None)?;
+        let token = CallbackToken::register(CallbackPcm::Timed(on_frame), None)?;
         let mut err = [0; 512];
-        let raw = unsafe { ll_mac_mic_start(device, token.0, on_pcm, err.as_mut_ptr(), err.len()) };
+        let raw =
+            unsafe { ll_mac_mic_start(device, token.0, on_timed_pcm, err.as_mut_ptr(), err.len()) };
         let handle = NonNull::new(raw).ok_or_else(|| error_text(&err))?;
         Ok(Self {
             handle,
@@ -175,6 +228,14 @@ impl Drop for MacMicCapture {
         self.token.take();
         unsafe { ll_mac_mic_stop(self.handle.as_ptr()) };
     }
+}
+
+/// Local device drop counters (not RTP packet-loss statistics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MacPlayoutStats {
+    pub underrun_samples: u64,
+    pub overflow_samples: u64,
+    pub reference_drops: u64,
 }
 
 pub struct MacSpeakerPlayback {
@@ -209,6 +270,19 @@ impl MacSpeakerPlayback {
             unsafe { ll_mac_spk_push(self.handle.as_ptr(), pcm.as_ptr(), pcm.len()) };
         }
     }
+    pub fn stats(&self) -> MacPlayoutStats {
+        let mut stats = MacPlayoutStats::default();
+        unsafe {
+            ll_mac_spk_stats(
+                self.handle.as_ptr(),
+                &mut stats.underrun_samples,
+                &mut stats.overflow_samples,
+                &mut stats.reference_drops,
+            )
+        };
+        stats
+    }
+
     /// Drain the bounded native source-render ring on the non-RT mixer worker.
     /// The timestamp marks source render, not the physical speaker's sound.
     pub(crate) fn drain_render_reference(
@@ -216,9 +290,9 @@ impl MacSpeakerPlayback {
         callback: &mut crate::pcm_playout::RenderReferenceCallback,
     ) {
         let mut pcm = [0; crate::MONO_SAMPLES_10MS];
-        // Native ring has at most eight frames; do not drain forever if a
+        // Native ring has at most sixteen frames; do not drain forever if a
         // render callback arrives during collection.
-        for _ in 0..8 {
+        for _ in 0..16 {
             let mut age_ns = 0;
             let ok = unsafe {
                 ll_mac_spk_pop_reference(
@@ -234,7 +308,7 @@ impl MacSpeakerPlayback {
             // SAFETY: native function initialized all samples and returns a
             // locally measured age using a monotonic uptime clock.
             let now = Instant::now();
-            if let Some(rendered_at) = now.checked_sub(Duration::from_nanos(age_ns)) {
+            if let Some(rendered_at) = instant_from_host_age(now, age_ns) {
                 crate::pcm_playout::dispatch_render_reference(callback, &pcm, rendered_at);
             }
         }
@@ -255,7 +329,7 @@ pub struct MacShareCapture {
 unsafe impl Send for MacShareCapture {}
 impl MacShareCapture {
     pub fn start(pid: u32, on_frame: PcmCallback, on_stopped: EndCallback) -> Result<Self, String> {
-        let token = CallbackToken::register(on_frame, Some(on_stopped))?;
+        let token = CallbackToken::register(CallbackPcm::Untimed(on_frame), Some(on_stopped))?;
         let mut err = [0; 512];
         let raw = unsafe {
             ll_mac_share_start(pid, token.0, on_pcm, on_end, err.as_mut_ptr(), err.len())
@@ -318,10 +392,10 @@ mod tests {
         let called = Arc::new(AtomicUsize::new(0));
         let count = called.clone();
         let token = CallbackToken::register(
-            Arc::new(move |pcm| {
+            CallbackPcm::Untimed(Arc::new(move |pcm| {
                 assert_eq!(pcm, &[123; 480]);
                 count.fetch_add(1, Ordering::Relaxed);
-            }),
+            })),
             None,
         )
         .unwrap();
@@ -332,5 +406,27 @@ mod tests {
         drop(token);
         on_pcm(id, pcm.as_ptr(), 480);
         assert_eq!(called.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod host_timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn signed_host_age_retains_future_render_and_past_capture() {
+        let now = Instant::now();
+        let quantum = Duration::from_millis(10);
+        let first = instant_from_host_age(now, 30_000_000).unwrap();
+        let second = instant_from_host_age(now, 20_000_000).unwrap();
+        let third = instant_from_host_age(now, 10_000_000).unwrap();
+        assert_eq!(second.duration_since(first), quantum);
+        assert_eq!(third.duration_since(second), quantum);
+        assert_eq!(
+            instant_from_host_age(now, -10_000_000)
+                .unwrap()
+                .duration_since(now),
+            quantum
+        );
     }
 }

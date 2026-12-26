@@ -22,6 +22,16 @@ pub const MAX_DEGRADED_STEP: u8 = 4;
 /// Absolute minimum video bitrate floor (kbps) even at maximum degradation (matches `Saver720p30`).
 pub const ABSOLUTE_MIN_BITRATE_KBPS: u32 = 350;
 
+/// Conservative per-peer allowance for simultaneous mono voice and share Opus
+/// payloads plus packet headers, SRTP, RTCP, audio FEC and control traffic. It
+/// is planning headroom, not a measured throughput guarantee.
+pub const AUDIO_TRANSPORT_RESERVE_KBPS: u32 = 192;
+
+fn video_budget_from_total(total_kbps: u32, peers: usize) -> u32 {
+    let reserve = u64::from(AUDIO_TRANSPORT_RESERVE_KBPS).saturating_mul(peers as u64);
+    u64::from(total_kbps).saturating_sub(reserve) as u32
+}
+
 /// Tunable congestion-detection and hysteresis recovery thresholds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BitrateControlConfig {
@@ -161,7 +171,8 @@ fn step_demand(
     }
 }
 
-/// Pure, order-independent fair uplink budget allocator.
+/// Pure, order-independent fair **video-only** uplink budget allocator.
+/// For a total link budget, subtract [`AUDIO_TRANSPORT_RESERVE_KBPS`] per peer first.
 ///
 /// Guarantees each viewer's `min_bitrate_kbps` floor (bounded by its degraded cap) first,
 /// then water-fills any remaining uplink equally across viewers with headroom.
@@ -432,7 +443,8 @@ impl MultiViewerBitrateController {
     }
 
     /// Advances per-viewer weak-network isolation & hysteresis recovery for one telemetry tick
-    /// and allocates `estimated_uplink_kbps` fairly across all tracked viewers regardless of join order.
+    /// and allocates the video portion of `estimated_uplink_kbps` fairly across all tracked
+    /// viewers regardless of join order, reserving audio/transport headroom per peer.
     ///
     /// `peer_net` supplies `(peer_id, loss_pct, rtt_ms)` samples observed in this interval.
     pub fn evaluate(
@@ -465,7 +477,10 @@ impl MultiViewerBitrateController {
             demands.push(d);
         }
 
-        let bitrates = water_fill_uplink(estimated_uplink_kbps, &demands);
+        let bitrates = water_fill_uplink(
+            video_budget_from_total(estimated_uplink_kbps, keys.len()),
+            &demands,
+        );
         let mut allocations = Vec::with_capacity(keys.len());
 
         for (idx, peer_id) in keys.into_iter().enumerate() {
@@ -632,14 +647,14 @@ mod tests {
         ctrl_ba.set_viewer_quality_pref(&"viewer_b".to_owned(), QualityPresetId::Saver720p30);
 
         let res_ab = ctrl_ab.evaluate(
-            6_000,
+            6_000 + 2 * AUDIO_TRANSPORT_RESERVE_KBPS,
             &[
                 ("viewer_a".to_owned(), 0.1, 18),
                 ("viewer_b".to_owned(), 0.2, 22),
             ],
         );
         let res_ba = ctrl_ba.evaluate(
-            6_000,
+            6_000 + 2 * AUDIO_TRANSPORT_RESERVE_KBPS,
             &[
                 ("viewer_b".to_owned(), 0.2, 22),
                 ("viewer_a".to_owned(), 0.1, 18),
@@ -659,9 +674,9 @@ mod tests {
         ctrl.register_viewer(peer_a.clone());
         ctrl.register_viewer(peer_b.clone());
 
-        // Phase 1: Both healthy on 20 Mbps uplink -> both locked at 1440p60 / 10 Mbps
+        // Phase 1: Both healthy with 20 Mbps video budget plus audio headroom.
         let healthy = ctrl.evaluate(
-            20_000,
+            20_000 + 2 * AUDIO_TRANSPORT_RESERVE_KBPS,
             &[(peer_a.clone(), 0.0, 18), (peer_b.clone(), 0.1, 20)],
         );
         assert_eq!(healthy[0].target_bitrate_kbps, 10_000);
@@ -676,7 +691,7 @@ mod tests {
         let mut last_b = None;
         for _ in 0..3 {
             let allocs = ctrl.evaluate(
-                20_000,
+                20_000 + 2 * AUDIO_TRANSPORT_RESERVE_KBPS,
                 &[(peer_a.clone(), 0.1, 19), (peer_b.clone(), 8.0, 165)],
             );
             let a = &allocs[0];
@@ -704,7 +719,7 @@ mod tests {
         // Phase 3: Hysteresis dead-band (1.5% loss, 70ms RTT) -> must NOT flap upward prematurely
         for _ in 0..4 {
             let allocs = ctrl.evaluate(
-                20_000,
+                20_000 + 2 * AUDIO_TRANSPORT_RESERVE_KBPS,
                 &[(peer_a.clone(), 0.1, 19), (peer_b.clone(), 1.5, 70)],
             );
             assert_eq!(allocs[0].target_bitrate_kbps, 10_000);
@@ -718,7 +733,7 @@ mod tests {
         let mut prev_b_bitrate = 0u32;
         for _ in 0..16 {
             let allocs = ctrl.evaluate(
-                20_000,
+                20_000 + 2 * AUDIO_TRANSPORT_RESERVE_KBPS,
                 &[(peer_a.clone(), 0.0, 18), (peer_b.clone(), 0.2, 22)],
             );
             // Viewer A remains rock-solid throughout recovery
@@ -743,13 +758,32 @@ mod tests {
 
         // Next clean tick settles cleanly into "stable"
         let final_allocs = ctrl.evaluate(
-            20_000,
+            20_000 + 2 * AUDIO_TRANSPORT_RESERVE_KBPS,
             &[(peer_a.clone(), 0.0, 18), (peer_b.clone(), 0.0, 20)],
         );
         assert_eq!(final_allocs[1].target_bitrate_kbps, 10_000);
         assert_eq!(final_allocs[1].target_fps, 60);
         assert_eq!(final_allocs[1].scale_resolution_down_by, 1.0);
         assert_eq!(final_allocs[1].quality_state, QUALITY_STATE_STABLE);
+    }
+
+    #[test]
+    fn total_budget_reserves_audio_first_even_on_starved_links() {
+        let mut ctrl = MultiViewerBitrateController::new(QualityPresetId::High1440p60);
+        ctrl.register_viewer("a".into());
+        ctrl.register_viewer("b".into());
+        let reserve = 2 * AUDIO_TRANSPORT_RESERVE_KBPS;
+        for total in [0, reserve - 1, reserve, reserve + 250, 10_000] {
+            let video: u32 = ctrl
+                .evaluate(total, &[])
+                .iter()
+                .map(|a| a.target_bitrate_kbps)
+                .sum();
+            assert!(video <= total.saturating_sub(reserve));
+            if total <= reserve {
+                assert_eq!(video, 0);
+            }
+        }
     }
 
     #[test]

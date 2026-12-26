@@ -10,7 +10,7 @@ function Metric({ label, value }: { label: string; value: string }) {
 }
 
 const signaled = (value: boolean | null | undefined) => value == null ? "--" : value ? "开" : "关";
-const optionalNumber = (value: number | null | undefined, unit: string) => value == null || !Number.isFinite(value) ? "--" : `${value} ${unit}`;
+const optionalNumber = (value: number | null | undefined, unit: string, precision?: number) => value == null || !Number.isFinite(value) ? "--" : `${precision == null ? value : Number(value.toFixed(precision))} ${unit}`;
 
 
 export function ShareDetailsModal() {
@@ -122,17 +122,17 @@ export function ShareDetailsModal() {
               <div className="ll-stats-grid">
                 <Metric label="语音发送码率" value={formatRate(voice?.txKbps)} />
                 <Metric label="语音接收码率" value={formatRate(voice?.rxKbps)} />
-                <Metric label="语音往返延迟" value={optionalNumber(voice?.txRttMs, "ms")} />
-                <Metric label="发送端语音丢包" value={voice?.txLossPct != null && Number.isFinite(voice.txLossPct) ? `${voice.txLossPct.toFixed(1)}%` : "--"} />
-                <Metric label="接收端语音丢包" value={voice?.rxLossPct != null && Number.isFinite(voice.rxLossPct) ? `${voice.rxLossPct.toFixed(1)}%` : "--"} />
-                <Metric label="接收抖动" value={optionalNumber(voice?.rxJitterMs, "ms")} />
-                <Metric label="接收抖动缓冲" value={optionalNumber(voice?.rxJitterBufferMs, "ms")} />
-                <Metric label="接收丢包补偿（区间采样）" value={optionalNumber(voice?.rxConcealedSamples, "samples")} />
+                <Metric label="语音往返延迟" value={optionalNumber(voice?.txRttMs, "ms", 2)} />
+                <Metric label="发送语音丢包（对端 RTCP）" value={voice?.txLossPct != null && Number.isFinite(voice.txLossPct) ? `${voice.txLossPct.toFixed(1)}%` : "--"} />
+                <Metric label="接收语音丢包（区间采样）" value={voice?.rxLossPct != null && Number.isFinite(voice.rxLossPct) ? `${voice.rxLossPct.toFixed(1)}%` : "--"} />
+                <Metric label="接收抖动" value={optionalNumber(voice?.rxJitterMs, "ms", 2)} />
+                <Metric label="接收抖动缓冲（区间平均）" value={optionalNumber(voice?.rxJitterBufferMs, "ms", 2)} />
+                <Metric label="接收缺失音频补偿（区间采样）" value={optionalNumber(voice?.rxConcealedSamples, "samples")} />
                 <Metric label="收发编码" value={`${voice?.txCodec ?? "--"} / ${voice?.rxCodec ?? "--"}`} />
-                <Metric label="Opus FEC（收发协商）" value={`${signaled(voice?.rxOpusFecSignaled)} / ${signaled(voice?.txOpusFecSignaled)}`} />
-                <Metric label="Opus DTX（收发协商）" value={`${signaled(voice?.rxOpusDtxSignaled)} / ${signaled(voice?.txOpusDtxSignaled)}`} />
+                <Metric label="Opus FEC（发送 / 接收协商）" value={`${signaled(voice?.txOpusFecSignaled)} / ${signaled(voice?.rxOpusFecSignaled)}`} />
+                <Metric label="Opus DTX（发送 / 接收协商）" value={`${signaled(voice?.txOpusDtxSignaled)} / ${signaled(voice?.rxOpusDtxSignaled)}`} />
               </div>
-              <p className="ll-diagnostic-note">仅当前对端的麦克风语音流，不含共享系统/应用声音，也不是多人语音总和。不可用指标显示 --。</p>
+              <p className="ll-diagnostic-note">仅当前对端的麦克风语音流，不含共享系统/应用声音，也不是多人语音总和。发送丢包来自对端最近一次 RTCP 报告，接收丢包和缓冲为本地采样区间，时间窗口可能不同；补偿单位为音频采样点（samples），不是丢包数量。FEC / DTX 表示协商结果，不代表每个包实际使用。不可用指标显示 --。</p>
             </section>
             <section aria-label="实时视频指标">
               <h3 className="ll-diagnostic-heading">视频 · {isSharer ? "本端发送" : "本端接收"}</h3>
