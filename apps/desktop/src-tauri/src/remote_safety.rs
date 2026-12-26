@@ -2,13 +2,149 @@
 //! eligibility decision and delivery or release, so a stale down cannot execute
 //! after an emergency stop. Never hold the write lock across async or UI calls.
 
-use std::sync::RwLock;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, RwLock};
+use std::time::Instant;
+
+use serde::Serialize;
 
 use ll_input::{execute_guard_action, execute_releases};
 use ll_proto::{
     CtrlRealtimePacket, CtrlReliableMsg, ErrorCode, InputInjectorPort, LlError, PeerId,
 };
 use ll_room::{GuardAction, ReleaseAction, RevokeReason, RoomSession};
+
+// Fixed-size, privacy-safe local diagnostics. No peer IDs, positions, key
+// codes, text, wall-clock timestamps or event payloads enter this store.
+const HOST_LATENCY_WINDOW: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HostInputTiming {
+    pub(crate) ingress_queue_us: Option<u64>,
+    pub(crate) room_lock_wait_us: Option<u64>,
+    pub(crate) permission_check_us: Option<u64>,
+    pub(crate) window_visibility_us: Option<u64>,
+    pub(crate) session_lock_wait_us: Option<u64>,
+    pub(crate) guard_and_inject_us: Option<u64>,
+    pub(crate) native_delivery_us: Option<u64>,
+    pub(crate) dequeue_to_done_us: Option<u64>,
+    pub(crate) handled: bool,
+    pub(crate) failed: bool,
+}
+
+pub(crate) fn elapsed_us(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLatencyPercentiles {
+    samples: usize,
+    p50_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+}
+
+fn percentiles(mut samples: Vec<u64>) -> Option<HostLatencyPercentiles> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    let rank = |p: usize| samples[(n * p).div_ceil(100) - 1];
+    Some(HostLatencyPercentiles {
+        samples: n,
+        p50_us: rank(50),
+        p95_us: rank(95),
+        p99_us: rank(99),
+    })
+}
+
+#[derive(Default)]
+struct HostLatencyWindow {
+    generation: Option<u64>,
+    samples: BTreeMap<&'static str, VecDeque<HostInputTiming>>,
+}
+
+#[derive(Default)]
+pub(crate) struct HostInputLatency(Mutex<HostLatencyWindow>);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLatencySummary {
+    samples: usize,
+    handled: usize,
+    failed: usize,
+    ignored: usize,
+    ingress_queue: Option<HostLatencyPercentiles>,
+    room_lock_wait: Option<HostLatencyPercentiles>,
+    permission_check: Option<HostLatencyPercentiles>,
+    window_visibility: Option<HostLatencyPercentiles>,
+    session_lock_wait: Option<HostLatencyPercentiles>,
+    guard_and_inject: Option<HostLatencyPercentiles>,
+    native_delivery: Option<HostLatencyPercentiles>,
+    dequeue_to_done: Option<HostLatencyPercentiles>,
+}
+
+impl HostInputLatency {
+    pub(crate) fn record(&self, generation: u64, kind: &'static str, timing: HostInputTiming) {
+        // Diagnostics never block the input worker on snapshot serialization.
+        let Ok(mut window) = self.0.try_lock() else {
+            return;
+        };
+        if window.generation.is_some_and(|g| g > generation) {
+            return;
+        }
+        if window.generation != Some(generation) {
+            window.generation = Some(generation);
+            window.samples.clear();
+        }
+        let samples = window.samples.entry(kind).or_default();
+        if samples.len() == HOST_LATENCY_WINDOW {
+            samples.pop_front();
+        }
+        samples.push_back(timing);
+    }
+
+    pub(crate) fn snapshot(&self, generation: u64) -> BTreeMap<&'static str, HostLatencySummary> {
+        // Sorting is deliberately performed outside the telemetry lock.
+        let samples = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|window| {
+                (window.generation == Some(generation)).then(|| window.samples.clone())
+            })
+            .unwrap_or_default();
+        samples
+            .into_iter()
+            .map(|(kind, samples)| {
+                let stats = |f: fn(&HostInputTiming) -> Option<u64>| {
+                    percentiles(samples.iter().filter_map(f).collect())
+                };
+                let handled = samples.iter().filter(|s| s.handled && !s.failed).count();
+                let failed = samples.iter().filter(|s| s.failed).count();
+                (
+                    kind,
+                    HostLatencySummary {
+                        samples: samples.len(),
+                        handled,
+                        failed,
+                        ignored: samples.len() - handled - failed,
+                        ingress_queue: stats(|s| s.ingress_queue_us),
+                        room_lock_wait: stats(|s| s.room_lock_wait_us),
+                        permission_check: stats(|s| s.permission_check_us),
+                        window_visibility: stats(|s| s.window_visibility_us),
+                        session_lock_wait: stats(|s| s.session_lock_wait_us),
+                        guard_and_inject: stats(|s| s.guard_and_inject_us),
+                        native_delivery: stats(|s| s.native_delivery_us),
+                        dequeue_to_done: stats(|s| s.dequeue_to_done_us),
+                    },
+                )
+            })
+            .collect()
+    }
+}
 
 fn lock_error() -> LlError {
     LlError::new(ErrorCode::Internal)
@@ -193,7 +329,27 @@ pub fn handle_native_reliable_locked(
     msg: &CtrlReliableMsg,
     now_ms: u64,
 ) -> Result<Option<CtrlReliableMsg>, LlError> {
+    handle_native_reliable_timed(
+        session,
+        input,
+        peer,
+        msg,
+        now_ms,
+        &mut HostInputTiming::default(),
+    )
+}
+
+pub(crate) fn handle_native_reliable_timed(
+    session: &RwLock<RoomSession>,
+    input: &dyn InputInjectorPort,
+    peer: &PeerId,
+    msg: &CtrlReliableMsg,
+    now_ms: u64,
+    timing: &mut HostInputTiming,
+) -> Result<Option<CtrlReliableMsg>, LlError> {
+    let waiting = Instant::now();
     let mut session = session.write().map_err(|_| lock_error())?;
+    timing.session_lock_wait_us = Some(elapsed_us(waiting));
     enforce_lease_locked(&mut session, input, now_ms)?;
     if !validate_native_guard_locked(&mut session, input)? {
         return Ok(None);
@@ -229,11 +385,17 @@ pub fn handle_native_reliable_locked(
                 "native relative input is not verified",
             ));
         }
-        if let Err(error) = release_locked(&mut session, input, &releases) {
+        let started = Instant::now();
+        let result = release_locked(&mut session, input, &releases);
+        if !releases.is_empty() {
+            timing.native_delivery_us = Some(elapsed_us(started));
+        }
+        if let Err(error) = result {
             let extra = session.on_emergency_hotkey();
             let _ = release_locked(&mut session, input, &extra);
             return Err(error);
         }
+        timing.handled = true;
         return Ok(Some(CtrlReliableMsg::FocusAck {
             control_epoch: *control_epoch,
             focus_generation: *focus_generation,
@@ -260,12 +422,12 @@ pub fn handle_native_reliable_locked(
         return Ok(None);
     }
     // Authenticate the platform pair before interpreting physical modifier keys.
-    let mut validated = msg.clone();
+    let mut validated = std::borrow::Cow::Borrowed(msg);
     if let CtrlReliableMsg::Key {
         code,
         smart_cross_os_map,
         ..
-    } = &mut validated
+    } = msg
     {
         let Some(coord) = session.coord.as_ref() else {
             return Ok(None);
@@ -280,15 +442,23 @@ pub fn handle_native_reliable_locked(
         else {
             return Ok(None);
         };
-        *smart_cross_os_map = ll_input::should_smart_map(
+        let smart = ll_input::should_smart_map(
             controller.platform,
             host.platform,
             *smart_cross_os_map,
             false,
         );
-        let mapped = ll_input::map_key_code_cross_os(code, *smart_cross_os_map, host.platform);
+        let mapped = ll_input::map_key_code_cross_os(code, smart, host.platform);
         if !ll_input::is_supported_key(mapped, host.platform) {
             return Ok(None);
+        }
+        if smart != *smart_cross_os_map {
+            if let CtrlReliableMsg::Key {
+                smart_cross_os_map, ..
+            } = validated.to_mut()
+            {
+                *smart_cross_os_map = smart;
+            }
         }
     }
     if let Some(action) = session.guard.handle_reliable(peer, &validated, now_ms) {
@@ -302,7 +472,11 @@ pub fn handle_native_reliable_locked(
             } => GuardAction::Release(vec![ReleaseAction::MouseUp(button)]),
             other => other,
         };
-        deliver_locked(&mut session, input, action)?;
+        let started = Instant::now();
+        let result = deliver_locked(&mut session, input, action);
+        timing.native_delivery_us = Some(elapsed_us(started));
+        timing.handled = result.is_ok();
+        result?;
     }
     Ok(None)
 }
@@ -314,8 +488,28 @@ pub fn handle_native_realtime_locked(
     msg: &CtrlRealtimePacket,
     now_ms: u64,
 ) -> Result<Option<GuardAction>, LlError> {
+    handle_native_realtime_timed(
+        session,
+        input,
+        peer,
+        msg,
+        now_ms,
+        &mut HostInputTiming::default(),
+    )
+}
+
+pub(crate) fn handle_native_realtime_timed(
+    session: &RwLock<RoomSession>,
+    input: &dyn InputInjectorPort,
+    peer: &PeerId,
+    msg: &CtrlRealtimePacket,
+    now_ms: u64,
+    timing: &mut HostInputTiming,
+) -> Result<Option<GuardAction>, LlError> {
     use ll_proto::CtrlRealtimePayload;
+    let waiting = Instant::now();
     let mut session = session.write().map_err(|_| lock_error())?;
+    timing.session_lock_wait_us = Some(elapsed_us(waiting));
     enforce_lease_locked(&mut session, input, now_ms)?;
     if !validate_native_guard_locked(&mut session, input)? {
         return Ok(None);
@@ -347,7 +541,16 @@ pub fn handle_native_realtime_locked(
         return Ok(None);
     }
     match session.guard.handle_realtime(peer, msg, now_ms) {
-        Some(action) => deliver_locked(&mut session, input, action),
+        Some(action) => {
+            let is_pong = matches!(action, GuardAction::Pong { .. });
+            let started = Instant::now();
+            let result = deliver_locked(&mut session, input, action);
+            if !is_pong {
+                timing.native_delivery_us = Some(elapsed_us(started));
+            }
+            timing.handled = result.is_ok();
+            result
+        }
         None => Ok(None),
     }
 }
@@ -589,6 +792,108 @@ mod tests {
     use super::*;
     use ll_input::MockInputInjector;
     use ll_proto::{DisplayBounds, DisplayCoordSpace, SCOPE_KM};
+
+    #[test]
+    fn host_latency_is_bounded_generation_scoped_and_sanitized() {
+        let latency = HostInputLatency::default();
+        assert!(latency.snapshot(1).is_empty());
+        for n in 0..=128 {
+            latency.record(
+                1,
+                "mouseMove",
+                HostInputTiming {
+                    ingress_queue_us: Some(n),
+                    native_delivery_us: (n != 128).then_some(n),
+                    handled: n != 128,
+                    ..Default::default()
+                },
+            );
+        }
+        let summary = latency.snapshot(1);
+        let motion = &summary["mouseMove"];
+        assert_eq!(motion.samples, 128);
+        assert_eq!((motion.handled, motion.ignored, motion.failed), (127, 1, 0));
+        assert_eq!(
+            motion.ingress_queue,
+            Some(HostLatencyPercentiles {
+                samples: 128,
+                p50_us: 64,
+                p95_us: 122,
+                p99_us: 127
+            })
+        );
+        assert_eq!(motion.native_delivery.as_ref().unwrap().samples, 127);
+        let json = serde_json::to_value(summary).unwrap();
+        assert_eq!(json["mouseMove"]["ingressQueue"]["p95Us"], 122);
+        assert!(json["mouseMove"]["windowVisibility"].is_null());
+        assert!(latency.snapshot(2).is_empty());
+        latency.record(
+            2,
+            "heartbeat",
+            HostInputTiming {
+                handled: true,
+                ..Default::default()
+            },
+        );
+        latency.record(1, "mouseMove", HostInputTiming::default());
+        assert!(latency.snapshot(1).is_empty());
+        assert_eq!(
+            latency.snapshot(2).keys().copied().collect::<Vec<_>>(),
+            vec!["heartbeat"]
+        );
+    }
+
+    #[test]
+    fn host_timing_distinguishes_accepted_motion_stale_packets_and_heartbeats() {
+        let (mut session, coord, consent) = grant_fixture();
+        let input = MockInputInjector::default();
+        activate_confirmed_grant(&mut session, &input, consent, &coord, 100).unwrap();
+        session.coord = Some(coord);
+        let session = RwLock::new(session);
+        let peer = "controller".into();
+        handle_native_reliable_locked(
+            &session,
+            &input,
+            &peer,
+            &CtrlReliableMsg::FocusRequest {
+                control_epoch: 9,
+                focus_generation: 1,
+                seq: 1,
+                focused: true,
+                relative_mouse: false,
+            },
+            101,
+        )
+        .unwrap();
+        let motion = CtrlRealtimePacket {
+            flags: 0,
+            control_epoch: 9,
+            seq: 2,
+            payload: ll_proto::CtrlRealtimePayload::AbsMove {
+                x_u16: 20_000,
+                y_u16: 20_000,
+            },
+        };
+        let mut accepted = HostInputTiming::default();
+        handle_native_realtime_timed(&session, &input, &peer, &motion, 102, &mut accepted).unwrap();
+        assert!(accepted.handled && accepted.native_delivery_us.is_some());
+        let mut stale = HostInputTiming::default();
+        handle_native_realtime_timed(&session, &input, &peer, &motion, 103, &mut stale).unwrap();
+        assert!(!stale.handled && stale.native_delivery_us.is_none());
+        let ping = CtrlRealtimePacket {
+            flags: 2,
+            control_epoch: 9,
+            seq: 3,
+            payload: ll_proto::CtrlRealtimePayload::Ping { sent_ts_ms: 100 },
+        };
+        let mut heartbeat = HostInputTiming::default();
+        assert!(matches!(
+            handle_native_realtime_timed(&session, &input, &peer, &ping, 104, &mut heartbeat)
+                .unwrap(),
+            Some(GuardAction::Pong { .. })
+        ));
+        assert!(heartbeat.handled && heartbeat.native_delivery_us.is_none());
+    }
 
     fn grant_fixture() -> (RoomSession, ll_proto::RoomCoordSnapshot, LocalGrantConsent) {
         use ll_proto::{

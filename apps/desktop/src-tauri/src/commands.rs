@@ -2939,6 +2939,133 @@ fn send_video_packet(
     channel.send(Response::new(packet.encode()))
 }
 
+// Tauri's Channel queues raw bodies before the WebView fetch completes and
+// delivers strictly in index order. Keep the native outstanding window
+// bounded independently of WebCodecs' decoder queue.
+const VIDEO_IPC_MAX_PENDING: usize = 4;
+const VIDEO_IPC_MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+const VIDEO_IPC_STUCK_MS: u64 = 500;
+
+#[derive(Default)]
+pub struct VideoIpcFlow {
+    subscription: u32,
+    pending: std::collections::VecDeque<(std::time::Instant, usize)>,
+    pending_bytes: usize,
+    sent: u64,
+    consumed: u64,
+    dropped_frames: u64,
+    max_ack_age_ms: u64,
+    awaiting_keyframe: bool,
+    poisoned: bool,
+}
+
+impl VideoIpcFlow {
+    fn new(subscription: u32) -> Self {
+        Self {
+            subscription,
+            awaiting_keyframe: true,
+            ..Self::default()
+        }
+    }
+
+    fn admit(&mut self, keyframe: bool, bytes: usize) -> bool {
+        if self.poisoned
+            || self.pending.len() >= VIDEO_IPC_MAX_PENDING
+            || self.pending_bytes.saturating_add(bytes) > VIDEO_IPC_MAX_PENDING_BYTES
+            || (self.awaiting_keyframe && !keyframe)
+        {
+            self.awaiting_keyframe = true;
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
+            return false;
+        }
+        true
+    }
+
+    fn mark_sent(&mut self, at: std::time::Instant, keyframe: bool, bytes: usize) {
+        self.pending.push_back((at, bytes));
+        self.pending_bytes += bytes;
+        self.sent = self.sent.saturating_add(1);
+        if keyframe {
+            self.awaiting_keyframe = false;
+        }
+    }
+
+    fn acknowledge(&mut self, consumed: u64, now: std::time::Instant) -> Result<(), LlError> {
+        // A cumulative acknowledgement may repeat but may not acknowledge a
+        // message that was never sent on this subscription.
+        if consumed > self.sent {
+            return Err(LlError::new(ErrorCode::InvalidState));
+        }
+        if consumed <= self.consumed {
+            return Ok(());
+        }
+        for _ in self.consumed..consumed {
+            if let Some((at, bytes)) = self.pending.pop_front() {
+                self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
+                self.max_ack_age_ms = self
+                    .max_ack_age_ms
+                    .max(now.saturating_duration_since(at).as_millis() as u64);
+            }
+        }
+        self.consumed = consumed;
+        Ok(())
+    }
+
+    fn oldest_pending_ms(&self, now: std::time::Instant) -> Option<u64> {
+        self.pending
+            .front()
+            .map(|(at, _)| now.saturating_duration_since(*at).as_millis() as u64)
+    }
+
+    fn diagnostics(&self, now: std::time::Instant) -> serde_json::Value {
+        let age = self.oldest_pending_ms(now);
+        json!({
+            "consumed":self.consumed,
+            "inFlight":self.pending.len(),
+            "pendingBytes":self.pending_bytes,
+            "oldestPendingMs":age,
+            "maxAckAgeMs":self.max_ack_age_ms,
+            "droppedFrames":self.dropped_frames,
+            "awaitingKeyframe":self.awaiting_keyframe,
+            "needsReattach":self.poisoned || age.is_some_and(|age| age >= VIDEO_IPC_STUCK_MS),
+        })
+    }
+}
+
+pub fn video_ipc_diagnostics(runtime: &AppRuntime) -> serde_json::Value {
+    runtime
+        .video_ipc_flow
+        .lock()
+        .ok()
+        .filter(|flow| {
+            flow.subscription == runtime.video_channel_generation.load(Ordering::Acquire)
+        })
+        .map(|flow| flow.diagnostics(std::time::Instant::now()))
+        .unwrap_or(serde_json::Value::Null)
+}
+
+#[tauri::command]
+pub fn video_ack_channel(
+    runtime: State<'_, Arc<AppRuntime>>,
+    share_epoch: ShareEpoch,
+    subscription: u32,
+    consumed: u64,
+) -> Result<serde_json::Value, LlError> {
+    runtime.validate_video_epoch(share_epoch)?;
+    let mut flow = runtime
+        .video_ipc_flow
+        .lock()
+        .map_err(|_| LlError::new(ErrorCode::Internal))?;
+    if subscription != flow.subscription
+        || subscription != runtime.video_channel_generation.load(Ordering::Acquire)
+    {
+        return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    let now = std::time::Instant::now();
+    flow.acknowledge(consumed, now)?;
+    Ok(flow.diagnostics(now))
+}
+
 fn video_attach_channel_impl(
     runtime: &Arc<AppRuntime>,
     share_epoch: ShareEpoch,
@@ -2956,10 +3083,23 @@ fn video_attach_channel_impl(
         .wrapping_add(1);
     runtime.video_channel_sent.store(0, Ordering::Release);
     runtime.video_channel_failed.store(0, Ordering::Release);
+    *runtime
+        .video_ipc_flow
+        .lock()
+        .map_err(|_| LlError::new(ErrorCode::Internal))? = VideoIpcFlow::new(subscription);
     let weak = Arc::downgrade(runtime);
+    // set_encoded_video_callback may synchronously replay the cached IDR
+    // from an earlier GOP. That is not a continuous stream: its intervening
+    // delta frames were not delivered to this subscription. Wait for a new IDR
+    // after attachment instead of accidentally decoding disconnected deltas.
+    let live_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let callback_live = Arc::clone(&live_only);
     runtime
         .media
-        .set_encoded_video_callback(Some(Arc::new(move |pkt| {
+        .set_encoded_video_callback(Some(Arc::new(move |mut pkt| {
+            if !callback_live.load(Ordering::Acquire) {
+                return;
+            }
             let Some(rt) = weak.upgrade() else {
                 return;
             };
@@ -2970,14 +3110,43 @@ fn video_attach_channel_impl(
             {
                 return;
             }
+            let Ok(mut flow) = rt.video_ipc_flow.lock() else {
+                return;
+            };
+            if flow.subscription != subscription
+                || rt.video_channel_generation.load(Ordering::Acquire) != subscription
+            {
+                return;
+            }
+            let keyframe = pkt.flags & ll_proto::VIDEO_FLAG_KEYFRAME != 0;
+            let bytes = pkt
+                .payload
+                .len()
+                .saturating_add(ll_proto::VIDEO_FRAME_HEADER_LEN);
+            if !flow.admit(keyframe, bytes) {
+                return;
+            }
+            // After dropping an encoded delta, none of its dependent pictures
+            // are safe to decode. A fresh complete keyframe resets the WebView
+            // decoder, including any old queued outputs.
+            if flow.awaiting_keyframe && keyframe {
+                pkt.flags |= ll_proto::VIDEO_FLAG_CONFIG_RESET;
+            }
+            let at = std::time::Instant::now();
             match send_video_packet(&on_frame, &pkt) {
                 Ok(()) => {
+                    flow.mark_sent(at, keyframe, bytes);
                     let sent = rt.video_channel_sent.fetch_add(1, Ordering::Relaxed) + 1;
                     if sent == 1 {
                         eprintln!("[LightLive] video IPC first packet sent (epoch={share_epoch})");
                     }
                 }
                 Err(_) => {
+                    // Channel increments the ordered index even when delivery
+                    // fails. Reusing the same channel could block every later
+                    // frame behind that missing index.
+                    flow.poisoned = true;
+                    flow.awaiting_keyframe = true;
                     let failures = rt.video_channel_failed.fetch_add(1, Ordering::Relaxed) + 1;
                     if failures == 1 {
                         eprintln!("[LightLive] video IPC delivery failed");
@@ -2985,6 +3154,7 @@ fn video_attach_channel_impl(
                 }
             }
         })));
+    live_only.store(true, Ordering::Release);
     Ok(subscription)
 }
 
@@ -4081,14 +4251,99 @@ pub async fn diag_export_sanitized_impl(
     Ok(DiagExportResult { json, saved_path })
 }
 
+// The frontend can contribute only fixed numeric counters and durations.
+// IDs, event payloads, arbitrary strings and raw input are not accepted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendLatencyDurations {
+    count: u64,
+    sampled: u64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: Option<f64>,
+    max_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendControlLatency {
+    active: Option<bool>,
+    enqueued: u64,
+    ipc_completed: u64,
+    ipc_failed: u64,
+    coalesced_motion: u64,
+    stale_motion_dropped: u64,
+    stale_reliable_aborts: u64,
+    queue_overflow_aborts: u64,
+    cancelled_queued: u64,
+    queue_depth: u64,
+    queue_max_depth: u64,
+    queue_age_ms: Option<FrontendLatencyDurations>,
+    ipc_roundtrip_ms: Option<FrontendLatencyDurations>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendVideoLatency {
+    decode_to_output_p95_ms: Option<f64>,
+    canvas_draw_p95_ms: Option<f64>,
+    decode_pending: Option<u64>,
+    decoder_resets: Option<u64>,
+    decode_drops: Option<u64>,
+    stale_outputs: Option<u64>,
+    ipc_reattaches: Option<u64>,
+}
+
+fn append_frontend_latency(
+    json: String,
+    frontend: Option<FrontendControlLatency>,
+    video: Option<FrontendVideoLatency>,
+) -> String {
+    if frontend.is_none() && video.is_none() {
+        return json;
+    }
+    let Ok(mut report) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return json;
+    };
+    if report.get("inRoom").and_then(|v| v.as_bool()) != Some(true) {
+        return json;
+    }
+    if let Some(remote) = report
+        .get_mut("remoteControl")
+        .and_then(|v| v.as_object_mut())
+    {
+        if let Some(frontend) = frontend {
+            remote.insert(
+                "controllerInput".into(),
+                serde_json::to_value(frontend).unwrap_or_default(),
+            );
+        }
+        if let Some(video) = video {
+            remote.insert(
+                "videoRenderer".into(),
+                serde_json::to_value(video).unwrap_or_default(),
+            );
+        }
+    }
+    serde_json::to_string_pretty(&report).unwrap_or(json)
+}
+
 #[tauri::command]
 pub async fn diag_export_sanitized(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     mode: String,
+    frontend_latency: Option<FrontendControlLatency>,
+    video_latency: Option<FrontendVideoLatency>,
 ) -> Result<DiagExportResult, LlError> {
     use tauri_plugin_dialog::DialogExt;
+    let room_generation = *runtime.room_generation.borrow();
     let json = runtime.build_sanitized_diagnostic_json().await;
+    let json = if *runtime.room_generation.borrow() == room_generation {
+        append_frontend_latency(json, frontend_latency, video_latency)
+    } else {
+        json
+    };
     if mode == "clipboard" {
         return Ok(DiagExportResult {
             json,
@@ -4847,11 +5102,51 @@ mod tests {
         let first = video_attach_channel_impl(&rt, epoch, make_channel()).unwrap();
         let second = video_attach_channel_impl(&rt, epoch, make_channel()).unwrap();
         assert_ne!(first, second);
+        assert_eq!(rt.video_ipc_flow.lock().unwrap().subscription, second);
         rt.detach_video_channel(Some(first));
         assert_eq!(rt.video_channel_generation.load(Ordering::Acquire), second);
         rt.detach_video_channel(Some(second));
         assert_ne!(rt.video_channel_generation.load(Ordering::Acquire), second);
+        assert!(video_ipc_diagnostics(&rt).is_null());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn video_ipc_window_ack_is_bounded_and_recovers_only_on_keyframe() {
+        use std::time::{Duration, Instant};
+        let mut flow = VideoIpcFlow::new(1);
+        let now = Instant::now();
+        assert!(!flow.admit(false, 100)); // No GOP base on new subscriber.
+        assert!(flow.admit(true, 100));
+        flow.mark_sent(now, true, 100);
+        for _ in 1..VIDEO_IPC_MAX_PENDING {
+            assert!(flow.admit(false, 100));
+            flow.mark_sent(now, false, 100);
+        }
+        assert!(!flow.admit(false, 100));
+        assert!(!flow.admit(true, 100));
+        assert_eq!(flow.pending.len(), VIDEO_IPC_MAX_PENDING);
+        assert!(flow.acknowledge(flow.sent + 1, now).is_err());
+        let late = now + Duration::from_millis(VIDEO_IPC_STUCK_MS);
+        assert_eq!(flow.diagnostics(late)["needsReattach"], true);
+        flow.acknowledge(2, late).unwrap();
+        flow.acknowledge(1, late).unwrap(); // stale cumulative ACK is harmless
+        assert_eq!(flow.consumed, 2);
+        assert_eq!(flow.pending.len(), VIDEO_IPC_MAX_PENDING - 2);
+        assert_eq!(flow.pending_bytes, (VIDEO_IPC_MAX_PENDING - 2) * 100);
+        assert!(!flow.admit(false, 100)); // Missing dependent frame.
+        assert!(!flow.admit(true, VIDEO_IPC_MAX_PENDING_BYTES));
+        assert!(flow.admit(true, 100));
+        flow.mark_sent(late, true, 100);
+        assert!(!flow.awaiting_keyframe);
+        assert!(flow.admit(false, 100));
+        flow.acknowledge(flow.sent, late).unwrap();
+        assert_eq!(flow.pending.len(), 0);
+        assert_eq!(flow.pending_bytes, 0);
+        assert_eq!(flow.diagnostics(late)["needsReattach"], false);
+        flow.poisoned = true;
+        assert!(!flow.admit(true, 100));
+        assert_eq!(flow.diagnostics(late)["needsReattach"], true);
     }
 
     #[tokio::test]

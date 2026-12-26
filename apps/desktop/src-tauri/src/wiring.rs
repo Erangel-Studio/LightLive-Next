@@ -48,7 +48,7 @@ use ll_proto::{
     QualityPresetId, RoomPhase, ShareCoordStatus, ShareSourceKind, UpdateManifest, UpdaterPort,
     VideoCapturePort,
 };
-use ll_room::{export_sanitized_json, GuardAction, RoomSession, SensitiveSecrets};
+use ll_room::{audit_and_redact, GuardAction, RoomSession, SensitiveSecrets};
 use ll_updater::{CrashReportStore, R2Updater, R2UpdaterConfig, DEFAULT_R2_PUBLIC_BASE_URL};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -532,6 +532,7 @@ pub struct AppRuntime {
     pub video_channel_generation: AtomicU32,
     pub video_channel_sent: AtomicU64,
     pub video_channel_failed: AtomicU64,
+    pub video_ipc_flow: Mutex<crate::commands::VideoIpcFlow>,
     pub app_handle: RwLock<Option<AppHandle>>,
     pub mic_muted: Arc<AtomicBool>,
     pub peer_speaking_until_ms: Arc<Mutex<BTreeMap<PeerId, u64>>>,
@@ -545,10 +546,12 @@ pub struct AppRuntime {
     pub grant_generation: AtomicU64,
     pub active_grant_generation: AtomicU64,
     pub pill_ready: AtomicBool,
+    pub(crate) host_input_latency: crate::remote_safety::HostInputLatency,
 
     pub updater: Arc<dyn UpdaterPort>,
     pub update_op: AsyncMutex<()>,
     pub ctrl_input_seq: AtomicU32,
+    pub(crate) control_latency: Mutex<crate::control_latency::ControlLatency>,
     pub(crate) controller_focus: crate::controller_focus::ControllerFocus,
     pub r2_updater: Option<Arc<R2Updater>>,
     pub wake_lock: Arc<WakeLockGuard>,
@@ -758,6 +761,7 @@ impl AppRuntime {
             video_channel_generation: AtomicU32::new(0),
             video_channel_sent: AtomicU64::new(0),
             video_channel_failed: AtomicU64::new(0),
+            video_ipc_flow: Mutex::new(crate::commands::VideoIpcFlow::default()),
             app_handle: RwLock::new(None),
             mic_muted: Arc::new(AtomicBool::new(true)),
             peer_speaking_until_ms: Arc::new(Mutex::new(BTreeMap::new())),
@@ -771,9 +775,11 @@ impl AppRuntime {
             grant_generation: AtomicU64::new(1),
             active_grant_generation: AtomicU64::new(0),
             pill_ready: AtomicBool::new(false),
+            host_input_latency: crate::remote_safety::HostInputLatency::default(),
             updater,
             update_op: AsyncMutex::new(()),
             ctrl_input_seq: AtomicU32::new(1),
+            control_latency: Mutex::new(crate::control_latency::ControlLatency::default()),
             controller_focus: crate::controller_focus::ControllerFocus::default(),
             r2_updater,
             wake_lock: Arc::new(WakeLockGuard::new(enable_os_hooks)),
@@ -1143,20 +1149,31 @@ impl AppRuntime {
     /// The same fail-closed readiness used on authorization and input
     /// injection, with an actionable diagnostic for local permission failures.
     pub fn host_control_blocker(&self) -> Option<ErrorCode> {
+        self.host_control_blocker_timed(&mut crate::remote_safety::HostInputTiming::default())
+    }
+
+    fn host_control_blocker_timed(
+        &self,
+        timing: &mut crate::remote_safety::HostInputTiming,
+    ) -> Option<ErrorCode> {
         if !self.supports_native_control() {
             return Some(ErrorCode::CtrlHotkeyConflict);
         }
+        let started = Instant::now();
         let screen = self
             .real_capture
             .as_ref()
             .is_some_and(|c| c.has_screen_capture_permission());
         if !screen {
+            timing.permission_check_us = Some(crate::remote_safety::elapsed_us(started));
             return Some(ErrorCode::ScreenPermDenied);
         }
         #[cfg(target_os = "macos")]
         if !ll_input::mac_inject::is_accessibility_trusted() {
+            timing.permission_check_us = Some(crate::remote_safety::elapsed_us(started));
             return Some(ErrorCode::CtrlAccessibilityDenied);
         }
+        timing.permission_check_us = Some(crate::remote_safety::elapsed_us(started));
         let registered = self
             .session
             .read()
@@ -1177,8 +1194,11 @@ impl AppRuntime {
         self.host_control_blocker().is_none()
     }
 
-    pub fn can_accept_native_input(&self) -> bool {
-        if !self.can_host_control()
+    fn can_accept_native_input_timed(
+        &self,
+        timing: &mut crate::remote_safety::HostInputTiming,
+    ) -> bool {
+        if self.host_control_blocker_timed(timing).is_some()
             || self.active_grant_generation.load(Ordering::Acquire)
                 != self.grant_generation.load(Ordering::Acquire)
         {
@@ -1196,7 +1216,11 @@ impl AppRuntime {
         if !active {
             return false;
         }
-        self.app_handle
+        // Preserve the live visibility gate. A cached atomic is not a proof
+        // that the safety UI is still visible; Tauri has no hide event here.
+        let started = Instant::now();
+        let visible = self
+            .app_handle
             .read()
             .ok()
             .and_then(|g| g.clone())
@@ -1204,7 +1228,9 @@ impl AppRuntime {
                 use tauri::Manager;
                 app.get_webview_window(crate::remote_pill::MINI_PILL_LABEL)
             })
-            .is_some_and(|w| w.is_visible().unwrap_or(false))
+            .is_some_and(|w| w.is_visible().unwrap_or(false));
+        timing.window_visibility_us = Some(crate::remote_safety::elapsed_us(started));
+        visible
     }
 
     pub fn hide_control_pill(&self) {
@@ -1644,11 +1670,13 @@ impl AppRuntime {
                 let Some(rt) = weak.upgrade() else {
                     break;
                 };
+                // Only the epoch is needed; do not clone peers/chat/voice/share
+                // 20 times/sec under the shared room read lock.
                 let epoch = rt
-                    .ui_snapshot()
-                    .coord
-                    .as_ref()
-                    .map(|c| c.control.control_epoch)
+                    .session
+                    .read()
+                    .ok()
+                    .and_then(|session| session.coord.as_ref().map(|c| c.control.control_epoch))
                     .unwrap_or(0);
                 match crate::remote_safety::watchdog_tick(
                     &rt.session,
@@ -1695,12 +1723,16 @@ impl AppRuntime {
                 // No network wait on the host watchdog. If a blur is pending,
                 // ready is false, and standby pings cannot renew a focused lease.
                 if rt.controller_focus.ready() && rt.controller_target_is_current(&target) {
+                    rt.track_control_ping(&target, &packet);
                     let sent = tokio::time::timeout(
                         Duration::from_millis(200),
                         rt.media.send_ctrl_realtime(&target.host, &packet),
                     )
                     .await
                     .is_ok_and(|r| r.is_ok());
+                    if !sent {
+                        rt.track_control_ping_failure(&target, packet.seq);
+                    }
                     if !sent
                         && focused
                         && rt.controller_focused()
@@ -2150,6 +2182,12 @@ impl AppRuntime {
             tauri::async_runtime::spawn(async move {
                 while let Some(envelope) = chat.recv().await {
                     let (stamp, event, _permit, receipt) = envelope.into_parts();
+                    // Copy image bytes outside the room/control critical section.
+                    // Membership/room generation are still checked before commit.
+                    let thumb = match &event {
+                        InboundMediaEvent::ChatImage(img) => Some(img.bytes.clone()),
+                        _ => None,
+                    };
                     let accepted = chat_rt
                         .with_current_room_sync(stamp.host_generation(), || {
                             let Ok(mut session) = chat_rt.session.write() else {
@@ -2169,7 +2207,7 @@ impl AppRuntime {
                                     .push_text(msg_id, peer_id, sent_at_ms, body, &[], false)
                                     .ok(),
                                 InboundMediaEvent::ChatImage(img) => {
-                                    let thumb = img.bytes.clone();
+                                    let thumb = thumb?;
                                     session
                                         .chat
                                         .push_image(
@@ -2284,14 +2322,42 @@ impl AppRuntime {
                 }
             });
             while let Some(envelope) = control.recv().await {
+                use crate::remote_safety::{elapsed_us, HostInputTiming};
+                let dequeued = Instant::now();
+                let mut timing = HostInputTiming {
+                    ingress_queue_us: Some(elapsed_us(envelope.queued_at())),
+                    ..Default::default()
+                };
                 let (stamp, event, _permit, _receipt) = envelope.into_parts();
                 let generation = stamp.host_generation();
+                let kind = match &event {
+                    InboundMediaEvent::CtrlReliable { msg, .. } => match msg {
+                        CtrlReliableMsg::Key { .. } => Some("key"),
+                        CtrlReliableMsg::MouseBtn { .. } => Some("mouseButton"),
+                        CtrlReliableMsg::Wheel { .. } => Some("wheel"),
+                        CtrlReliableMsg::ImeCommit { .. } => Some("ime"),
+                        CtrlReliableMsg::FocusRequest { .. }
+                        | CtrlReliableMsg::FocusState { .. } => Some("focus"),
+                        _ => None,
+                    },
+                    InboundMediaEvent::CtrlRealtime { packet, .. } => match packet.payload {
+                        ll_proto::CtrlRealtimePayload::AbsMove { .. } => Some("mouseMove"),
+                        ll_proto::CtrlRealtimePayload::RelDelta { .. } => Some("relativeMove"),
+                        ll_proto::CtrlRealtimePayload::Ping { .. } => Some("heartbeat"),
+                        ll_proto::CtrlRealtimePayload::Gamepad { .. } => Some("gamepad"),
+                        ll_proto::CtrlRealtimePayload::Pong { .. } => None,
+                    },
+                    _ => None,
+                };
                 // No async operation under the generation fence. Native input, including
                 // release, must apply while the exact room generation is held.
                 let mut pong = None;
                 let mut ack = None;
                 let mut reset = false;
+                let mut host_measurement_candidate = false;
+                let waiting = Instant::now();
                 let _=rt.with_current_room_sync(generation,|| {
+                    timing.room_lock_wait_us = Some(elapsed_us(waiting));
                     // Faults originate from an authenticated native peer instance, possibly
                     // before its welcome/StateSync is applied. Never lose that one-shot fault
                     // because the desktop snapshot has not exposed the peer yet.
@@ -2304,7 +2370,12 @@ impl AppRuntime {
                         reset=true;
                         return;
                     }
-                    let valid=rt.session.read().is_ok_and(|s|Self::current_inbound_member(&s,&stamp));
+                    let valid=rt.session.read().is_ok_and(|s| {
+                        let valid = Self::current_inbound_member(&s,&stamp);
+                        // Non-controller peers cannot contaminate the host's performance samples.
+                        host_measurement_candidate = valid && s.guard.controller_peer_id.as_deref() == Some(stamp.peer_id());
+                        valid
+                    });
                     if !valid{return;}
                     match event {
                         InboundMediaEvent::CtrlReliable{peer_id,msg}=>{
@@ -2314,9 +2385,12 @@ impl AppRuntime {
                                 rt.receive_focus_ack(&peer_id,*control_epoch,*focus_generation,*focused);
                                 return;
                             }
-                            if rt.real_media.is_some() && !rt.can_accept_native_input(){if rt.session.read().is_ok_and(|s|s.guard.status==ll_room::GuardStatus::Active){rt.emergency_remote_stop();}return;}
-                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,rt.control_now_ms())}
+                            if rt.real_media.is_some() && !rt.can_accept_native_input_timed(&mut timing){if rt.session.read().is_ok_and(|s|s.guard.status==ll_room::GuardStatus::Active){timing.failed=true;rt.emergency_remote_stop();}return;}
+                            let started = Instant::now();
+                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_reliable_timed(&rt.session,rt.input.as_ref(),&peer_id,&msg,rt.control_now_ms(),&mut timing)}
                                 else{crate::remote_safety::handle_reliable_locked(&rt.session,rt.input.as_ref(),&peer_id,&msg,rt.control_now_ms()).map(|_|None)};
+                            timing.guard_and_inject_us = Some(elapsed_us(started));
+                            timing.failed = result.is_err();
                             match result {
                                 Ok(Some(response))=>{ack=Some((peer_id,response));}
                                 Ok(None)=>{},
@@ -2324,9 +2398,13 @@ impl AppRuntime {
                             }
                         }
                         InboundMediaEvent::CtrlRealtime{peer_id,packet}=>{
-                            if rt.real_media.is_some() && !rt.can_accept_native_input(){if rt.session.read().is_ok_and(|s|s.guard.status==ll_room::GuardStatus::Active){rt.emergency_remote_stop();}return;}
-                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,rt.control_now_ms())}
+                            if rt.record_control_pong(&stamp,&peer_id,&packet) { return; }
+                            if rt.real_media.is_some() && !rt.can_accept_native_input_timed(&mut timing){if rt.session.read().is_ok_and(|s|s.guard.status==ll_room::GuardStatus::Active){timing.failed=true;rt.emergency_remote_stop();}return;}
+                            let started = Instant::now();
+                            let result=if rt.real_media.is_some(){crate::remote_safety::handle_native_realtime_timed(&rt.session,rt.input.as_ref(),&peer_id,&packet,rt.control_now_ms(),&mut timing)}
                                 else{crate::remote_safety::handle_realtime_locked(&rt.session,rt.input.as_ref(),&peer_id,&packet,rt.control_now_ms())};
+                            timing.guard_and_inject_us = Some(elapsed_us(started));
+                            timing.failed = result.is_err();
                             match result {
                                 Ok(Some(GuardAction::Pong{control_epoch,seq,sent_ts_ms}))=>{pong=Some((peer_id,CtrlRealtimePacket{flags:0,control_epoch,seq,payload:ll_proto::CtrlRealtimePayload::Pong{sent_ts_ms}}));}
                                 Ok(_)=>{},
@@ -2340,6 +2418,17 @@ impl AppRuntime {
                         _=>{}
                     }
                 });
+                // Report only aggregate stage timings for the exact current room.
+                // No payload/cursor coordinates/identity or keyboard data is retained.
+                if let Some(kind) = kind.filter(|_| {
+                    host_measurement_candidate
+                        && rt.real_media.is_some()
+                        && stamp.is_current()
+                        && *rt.room_generation.borrow() == generation
+                }) {
+                    timing.dequeue_to_done_us = Some(elapsed_us(dequeued));
+                    rt.host_input_latency.record(generation, kind, timing);
+                }
                 if reset {
                     rt.request_overload_reset(&stamp);
                 }
@@ -2841,6 +2930,7 @@ impl AppRuntime {
 
     /// Generates an allowlisted + second-layer regex-audited diagnostic JSON string.
     pub async fn build_sanitized_diagnostic_json(&self) -> String {
+        let generation = *self.room_generation.borrow();
         let media = self.media.collect_stats().await;
         // A recent frame from the current authorized live mic is required.
         // No mock/configuration inference and no device open for diagnostics.
@@ -2940,7 +3030,18 @@ impl AppRuntime {
             (report, secrets)
         };
 
-        export_sanitized_json(&report, &secrets)
+        // The extra fields are explicit aggregate-only snapshots, never packet
+        // payloads, coordinates, keys or session/peer identifiers.
+        let mut raw = serde_json::to_value(&report).unwrap_or_default();
+        if report.in_room && *self.room_generation.borrow() == generation {
+            raw["remoteControl"] = json!({
+                "controllerRtt": self.control_latency_snapshot(),
+                "hostInput": self.host_input_latency.snapshot(*self.room_generation.borrow()),
+                "videoIpc": crate::commands::video_ipc_diagnostics(self),
+                "transport": self.real_media.as_ref().and_then(|media| media.control_transport_stats()),
+            });
+        }
+        audit_and_redact(&raw.to_string(), &secrets).0
     }
 
     /// Full cleanup on room leave or window close: revokes remote control, stops capture & audio,

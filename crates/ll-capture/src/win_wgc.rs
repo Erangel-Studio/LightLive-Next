@@ -443,7 +443,7 @@ impl CaptureOsBackend for WinWgcBackend {
                     capture
                         .as_mut()
                         .expect("WGC native stream")
-                        .next_frame(preset, timestamp_us)
+                        .next_frame(preset)
                 };
                 let result = if capture.as_ref().is_some_and(|c| c.is_closed()) {
                     Err(LlError::with_detail(

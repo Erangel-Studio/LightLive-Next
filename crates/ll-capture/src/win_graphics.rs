@@ -22,6 +22,7 @@ use windows::Win32::System::WinRT::{
 };
 
 use crate::backend::{fit_dimensions_to_preset, CapturedRawFrame, RawFrameFormat};
+use crate::staging_order::StagingOrder;
 use ll_proto::{ErrorCode, LlError, QualityPresetId};
 
 /// `S_OK` / `windows::core::Error::empty()` returned when `TryGetNextFrame` yields a null frame.
@@ -73,8 +74,7 @@ struct StagingTextures {
     height: u32,
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     textures: [ID3D11Texture2D; 2],
-    write_index: usize,
-    has_previous_copy: bool,
+    order: StagingOrder,
 }
 
 pub(super) struct WgcCapture {
@@ -185,7 +185,6 @@ impl WgcCapture {
     pub(super) fn next_frame(
         &mut self,
         preset: QualityPresetId,
-        timestamp_us: u64,
     ) -> Result<Option<CapturedRawFrame>, LlError> {
         if self.is_closed() {
             return Err(LlError::with_detail(
@@ -196,17 +195,42 @@ impl WgcCapture {
         // TryGetNextFrame returns S_OK with a null WinRT reference until a frame is available.
         // windows-core 0.58 maps a null interface pointer to `Error::empty()` (`HRESULT(0)`),
         // while older bindings map it to `E_POINTER`. Treat both as idle.
-        let frame = match self.pool.TryGetNextFrame() {
-            Ok(f) => f,
-            Err(e) if is_idle_frame_error(&e) => return Ok(None),
+        let mut frame = match self.pool.TryGetNextFrame() {
+            Ok(f) => Some(f),
+            Err(e) if is_idle_frame_error(&e) => None,
             Err(e) => return Err(error("get frame", e)),
         };
+        // The pool contains at most two frames. If the polling thread was late,
+        // prefer the newer snapshot rather than knowingly encoding a stale one.
+        // Bound the drain to one extra frame so a busy producer cannot starve
+        // the capture thread. Keep the pending readback available on idle polls.
+        if let Some(old) = frame.as_ref() {
+            match self.pool.TryGetNextFrame() {
+                Ok(newer) => {
+                    old.Close().map_err(|e| error("close stale frame", e))?;
+                    frame = Some(newer);
+                }
+                Err(e) if is_idle_frame_error(&e) => {}
+                Err(e) => return Err(error("get newest frame", e)),
+            }
+        }
+        if let Some(frame) = frame {
+            self.stage_frame(frame)?;
+        }
+        self.read_ready_frame(preset)
+    }
+
+    fn stage_frame(
+        &mut self,
+        frame: windows::Graphics::Capture::Direct3D11CaptureFrame,
+    ) -> Result<(), LlError> {
         let size = frame
             .ContentSize()
             .map_err(|e| error("frame dimensions", e))?;
         if size.Width <= 1 || size.Height <= 1 {
             let _ = frame.Close();
-            return Ok(None);
+            self.staging = None;
+            return Ok(());
         }
         if size.Width > 8192 || size.Height > 8192 {
             return Err(LlError::with_detail(
@@ -227,7 +251,7 @@ impl WgcCapture {
                 .map_err(|e| error("resize frame pool", e))?;
             self.size = size;
             self.staging = None;
-            return Ok(None);
+            return Ok(());
         }
         let surface = frame.Surface().map_err(|e| error("frame surface", e))?;
         let accessor: IDirect3DDxgiInterfaceAccess =
@@ -274,66 +298,81 @@ impl WgcCapture {
                     staging_a.ok_or_else(|| LlError::new(ErrorCode::Internal))?,
                     staging_b.ok_or_else(|| LlError::new(ErrorCode::Internal))?,
                 ],
-                write_index: 0,
-                has_previous_copy: false,
+                order: StagingOrder::default(),
             });
         }
-        let (staging, has_previous_copy) = {
-            let state = self.staging.as_mut().expect("created staging");
-            let write_index = state.write_index;
-            let read_index = 1usize.saturating_sub(write_index);
-            let write_texture = &state.textures[write_index];
-            unsafe { self.context.CopyResource(write_texture, &texture) };
-            state.write_index = read_index;
-            let read_texture = state.textures[read_index].clone();
-            let ready = state.has_previous_copy;
-            state.has_previous_copy = true;
-            (read_texture, ready)
-        };
-        // Pipeline GPU copies: map the previous staging texture while the next
-        // frame is being copied. The first frame seeds the pipeline only.
-        if !has_previous_copy {
-            let _ = frame.Close();
-            return Ok(None);
-        }
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            if let Err(e) = self.context.Map(
-                &staging,
-                0,
-                D3D11_MAP_READ,
-                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
-                Some(&mut mapped),
-            ) {
-                if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING {
-                    let _ = frame.Close();
-                    return Ok(None);
-                }
-                return Err(error("map texture", e));
-            }
-        }
-        let out = if mapped.pData.is_null() || mapped.RowPitch < sw * 4 {
-            Err(LlError::new(ErrorCode::Internal))
-        } else {
-            let pitch = mapped.RowPitch as usize;
-            let source = unsafe {
-                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * sh as usize)
-            };
-            let (w, h) = fit_dimensions_to_preset(sw, sh, preset);
-            let pixels = resize_bgra(source, pitch, sw, sh, w, h);
-            Ok(Some(CapturedRawFrame {
-                width: w,
-                height: h,
-                timestamp_us,
-                format: RawFrameFormat::Bgra,
-                i420_or_bgra: pixels,
-            }))
-        };
-        unsafe {
-            self.context.Unmap(&staging, 0);
-        }
+        // WinRT gives this frame's QPC-based SystemRelativeTime in 100ns
+        // units. Preserve it in the staging slot, even if it is mapped on a
+        // later poll. Do not substitute the time of the *next* poll.
+        let capture_ticks = frame
+            .SystemRelativeTime()
+            .map_err(|e| error("capture timestamp", e))?
+            .Duration;
+        let timestamp_us =
+            (u64::try_from(capture_ticks).map_err(|_| LlError::new(ErrorCode::InvalidState))? / 10)
+                .max(1);
+        let state = self.staging.as_mut().expect("created staging");
+        let index = state.order.stage(timestamp_us);
+        unsafe { self.context.CopyResource(&state.textures[index], &texture) };
         let _ = frame.Close();
-        out
+        Ok(())
+    }
+
+    fn read_ready_frame(
+        &mut self,
+        preset: QualityPresetId,
+    ) -> Result<Option<CapturedRawFrame>, LlError> {
+        let Some(state) = self.staging.as_mut() else {
+            return Ok(None);
+        };
+        let (sw, sh) = (self.size.Width as u32, self.size.Height as u32);
+        for (index, timestamp_us) in state.order.pending().into_iter().flatten() {
+            let staging = &state.textures[index];
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // Try the newest copy first, with the exact same DO_NOT_WAIT flag
+            // as before. If the GPU is busy, try the previous pending copy;
+            // never synchronously wait for readback, and never replay a stale
+            // frame after a newer one has already been delivered.
+            unsafe {
+                if let Err(e) = self.context.Map(
+                    staging,
+                    0,
+                    D3D11_MAP_READ,
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                    Some(&mut mapped),
+                ) {
+                    if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING {
+                        continue;
+                    }
+                    return Err(error("map texture", e));
+                }
+            }
+            let out = if mapped.pData.is_null() || mapped.RowPitch < sw * 4 {
+                Err(LlError::new(ErrorCode::Internal))
+            } else {
+                let pitch = mapped.RowPitch as usize;
+                let source = unsafe {
+                    std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * sh as usize)
+                };
+                let (w, h) = fit_dimensions_to_preset(sw, sh, preset);
+                let pixels = resize_bgra(source, pitch, sw, sh, w, h);
+                Ok(Some(CapturedRawFrame {
+                    width: w,
+                    height: h,
+                    timestamp_us,
+                    format: RawFrameFormat::Bgra,
+                    i420_or_bgra: pixels,
+                }))
+            };
+            unsafe {
+                self.context.Unmap(staging, 0);
+            }
+            if out.is_ok() {
+                state.order.emitted(timestamp_us);
+            }
+            return out;
+        }
+        Ok(None)
     }
 }
 impl Drop for WgcCapture {

@@ -509,7 +509,7 @@ pub struct PeerSession {
     closed: Arc<AtomicBool>,
     close_tx: tokio::sync::watch::Sender<bool>,
     dc_chat: DataChannel,
-    control_ingress: crate::inbound::PeerIngress,
+    control_sender: ControlSender,
     dc_ctrl_reliable: DataChannel,
     dc_ctrl_realtime: DataChannel,
     dc_file: DataChannel,
@@ -750,7 +750,13 @@ impl PeerSession {
             closed,
             close_tx,
             dc_chat,
-            control_ingress: inbound_event_tx,
+            control_sender: ControlSender {
+                ingress: inbound_event_tx,
+                reliable: dc_ctrl_reliable.clone(),
+                realtime: dc_ctrl_realtime.clone(),
+                gate: Arc::new(Mutex::new(())),
+                counters: Arc::new(ControlTransportCounters::default()),
+            },
             dc_ctrl_reliable,
             dc_ctrl_realtime,
             dc_file,
@@ -1535,121 +1541,23 @@ impl PeerSession {
     }
 
     pub fn request_remote_keyframe(&self, epoch: u32) -> Result<(), LlError> {
-        if !self.control_ingress.is_current()
-            || self.dc_ctrl_reliable.state() != DataChannelState::Open
-        {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                "keyframe request channel not ready",
-            ));
-        }
-        let json = serde_json::json!({"t":"videoKeyframeRequest","shareEpoch":epoch}).to_string();
-        if !control_buffer_has_capacity(
-            self.dc_ctrl_reliable.buffered_amount(),
-            json.len(),
-            CTRL_RELIABLE_MAX_BUFFER_BYTES / 2,
-        ) {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                "keyframe request backpressure",
-            ));
-        }
-        self.dc_ctrl_reliable
-            .send(json.as_bytes(), false)
-            .map_err(|e| {
-                LlError::with_detail(ErrorCode::Internal, format!("request keyframe: {e}"))
-            })
+        self.control_sender.request_remote_keyframe(epoch)
     }
 
     pub fn generate_local_keyframe(&self) -> bool {
         webrtc_sys::encoded_decoder_tap::ffi::generate_tap_sender_keyframe(self.tap_source)
     }
 
+    pub(crate) fn control_sender(&self) -> ControlSender {
+        self.control_sender.clone()
+    }
+
     pub fn send_ctrl_reliable(&self, msg: &CtrlReliableMsg) -> Result<(), LlError> {
-        let is_input = !matches!(msg, CtrlReliableMsg::ViewerQualityPref { .. });
-        let result = (|| {
-            if !self.control_ingress.is_current()
-                || self.dc_ctrl_reliable.state() != DataChannelState::Open
-            {
-                return Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    "ctrl-reliable DataChannel not open",
-                ));
-            }
-            let json = serde_json::to_string(msg).map_err(|e| {
-                LlError::with_detail(ErrorCode::Internal, format!("serialize ctrl-reliable: {e}"))
-            })?;
-            if json.len() > CTRL_RELIABLE_MAX_MESSAGE_BYTES {
-                return Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    "ctrl-reliable message too large",
-                ));
-            }
-            let limit = if is_input {
-                CTRL_RELIABLE_MAX_BUFFER_BYTES
-            } else {
-                CTRL_RELIABLE_MAX_BUFFER_BYTES / 2
-            };
-            if !control_buffer_has_capacity(
-                self.dc_ctrl_reliable.buffered_amount(),
-                json.len(),
-                limit,
-            ) {
-                return Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    "ctrl-reliable backpressure",
-                ));
-            }
-            self.dc_ctrl_reliable
-                .send(json.as_bytes(), false)
-                .map_err(|e| {
-                    LlError::with_detail(ErrorCode::Internal, format!("send ctrl-reliable: {e}"))
-                })
-        })();
-        // Never silently discard a release/focus edge. Fault the exact current
-        // peer independently of the saturated channel so the room watchdog can
-        // revoke input authority and the other end's lease expires on disconnect.
-        if is_input && result.is_err() {
-            self.control_ingress.overload();
-        }
-        result
+        self.control_sender.send_ctrl_reliable(msg)
     }
 
     pub fn send_ctrl_realtime(&self, pkt: &CtrlRealtimePacket) -> Result<(), LlError> {
-        if !self.control_ingress.is_current()
-            || self.dc_ctrl_realtime.state() != DataChannelState::Open
-        {
-            return Err(LlError::with_detail(
-                ErrorCode::InvalidState,
-                "ctrl-realtime DataChannel not open",
-            ));
-        }
-        let encoded = pkt.encode();
-        let motion = matches!(pkt.payload, CtrlRealtimePayload::AbsMove { .. });
-        let limit = if motion {
-            CTRL_MOTION_MAX_BUFFER_BYTES
-        } else {
-            CTRL_REALTIME_MAX_BUFFER_BYTES
-        };
-        if !control_buffer_has_capacity(
-            self.dc_ctrl_realtime.buffered_amount(),
-            encoded.len(),
-            limit,
-        ) {
-            // A dropped absolute snapshot is harmless; a later snapshot replaces
-            // it. Keep buffer room for heartbeats and report non-motion failures.
-            return if motion {
-                Ok(())
-            } else {
-                Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    "ctrl-realtime backpressure",
-                ))
-            };
-        }
-        self.dc_ctrl_realtime.send(&encoded, true).map_err(|e| {
-            LlError::with_detail(ErrorCode::Internal, format!("send ctrl-realtime: {e}"))
-        })
+        self.control_sender.send_ctrl_realtime(pkt)
     }
 
     pub fn send_file_bytes(&self, bytes: &[u8]) -> Result<(), LlError> {
@@ -1831,13 +1739,243 @@ impl PeerSession {
     }
 
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        {
+            // Linearize close against an already-cloned sender. After this point
+            // every new send on this transport fails even if the native channel
+            // has not yet finished closing.
+            let _send = self
+                .control_sender
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, Ordering::Release);
+        }
         self.close_tx.send_replace(true);
         self.dc_chat.close();
         self.dc_ctrl_reliable.close();
         self.dc_ctrl_realtime.close();
         self.dc_file.close();
         self.pc.close();
+    }
+}
+
+/// A cloneable, generation-scoped sender, independent of SDP/ICE's async peer map.
+#[derive(Clone)]
+pub(crate) struct ControlSender {
+    ingress: crate::inbound::PeerIngress,
+    reliable: DataChannel,
+    realtime: DataChannel,
+    gate: Arc<Mutex<()>>,
+    counters: Arc<ControlTransportCounters>,
+}
+
+/// Aggregate, local-only control transport diagnostics. The send duration ends
+/// when the native SDK accepts the enqueue; it is not a remote delivery RTT.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlTransportStats {
+    pub attempts: u64,
+    pub failures: u64,
+    pub motion_drops: u64,
+    pub max_gate_wait_us: u64,
+    pub max_send_us: u64,
+    pub max_buffered_bytes: u64,
+}
+
+impl ControlTransportStats {
+    pub(crate) fn merge(&mut self, peer: Self) {
+        self.attempts = self.attempts.saturating_add(peer.attempts);
+        self.failures = self.failures.saturating_add(peer.failures);
+        self.motion_drops = self.motion_drops.saturating_add(peer.motion_drops);
+        self.max_gate_wait_us = self.max_gate_wait_us.max(peer.max_gate_wait_us);
+        self.max_send_us = self.max_send_us.max(peer.max_send_us);
+        self.max_buffered_bytes = self.max_buffered_bytes.max(peer.max_buffered_bytes);
+    }
+}
+
+#[derive(Default)]
+struct ControlTransportCounters {
+    attempts: AtomicU64,
+    failures: AtomicU64,
+    motion_drops: AtomicU64,
+    max_gate_wait_us: AtomicU64,
+    max_send_us: AtomicU64,
+    max_buffered_bytes: AtomicU64,
+}
+
+fn elapsed_us(start: Instant) -> u64 {
+    start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+impl ControlSender {
+    pub(crate) fn transport_stats(&self) -> Option<ControlTransportStats> {
+        self.ingress
+            .transport_is_current()
+            .then(|| ControlTransportStats {
+                attempts: self.counters.attempts.load(Ordering::Relaxed),
+                failures: self.counters.failures.load(Ordering::Relaxed),
+                motion_drops: self.counters.motion_drops.load(Ordering::Relaxed),
+                max_gate_wait_us: self.counters.max_gate_wait_us.load(Ordering::Relaxed),
+                max_send_us: self.counters.max_send_us.load(Ordering::Relaxed),
+                max_buffered_bytes: self.counters.max_buffered_bytes.load(Ordering::Relaxed),
+            })
+    }
+
+    fn buffered_amount(&self, dc: &DataChannel) -> u64 {
+        let buffered = dc.buffered_amount();
+        self.counters
+            .max_buffered_bytes
+            .fetch_max(buffered, Ordering::Relaxed);
+        buffered
+    }
+
+    fn with_current<T>(&self, send: impl FnOnce() -> Result<T, LlError>) -> Result<T, LlError> {
+        let start = Instant::now();
+        self.counters.attempts.fetch_add(1, Ordering::Relaxed);
+        let result = (|| {
+            let _send = self
+                .gate
+                .lock()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?;
+            self.ingress
+                .with_current_outbound(|| {
+                    self.counters
+                        .max_gate_wait_us
+                        .fetch_max(elapsed_us(start), Ordering::Relaxed);
+                    let send_start = Instant::now();
+                    let result = send();
+                    self.counters
+                        .max_send_us
+                        .fetch_max(elapsed_us(send_start), Ordering::Relaxed);
+                    result
+                })
+                .unwrap_or_else(|| {
+                    Err(LlError::with_detail(
+                        ErrorCode::InvalidState,
+                        "control transport is no longer current",
+                    ))
+                })
+        })();
+        if result.is_err() {
+            self.counters.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn request_remote_keyframe(&self, epoch: u32) -> Result<(), LlError> {
+        self.with_current(|| self.request_remote_keyframe_inner(epoch))
+    }
+
+    fn request_remote_keyframe_inner(&self, epoch: u32) -> Result<(), LlError> {
+        if !self.ingress.is_current() || self.reliable.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "keyframe request channel not ready",
+            ));
+        }
+        let json = serde_json::json!({"t":"videoKeyframeRequest","shareEpoch":epoch}).to_string();
+        if !control_buffer_has_capacity(
+            self.buffered_amount(&self.reliable),
+            json.len(),
+            CTRL_RELIABLE_MAX_BUFFER_BYTES / 2,
+        ) {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "keyframe request backpressure",
+            ));
+        }
+        self.reliable.send(json.as_bytes(), false).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("request keyframe: {e}"))
+        })
+    }
+
+    pub(crate) fn send_ctrl_reliable(&self, msg: &CtrlReliableMsg) -> Result<(), LlError> {
+        let is_input = !matches!(msg, CtrlReliableMsg::ViewerQualityPref { .. });
+        let result = self.with_current(|| {
+            let result = self.send_ctrl_reliable_inner(msg);
+            // Never silently discard a reliable input edge. Fault this exact
+            // peer before permitting another send on the same transport.
+            if is_input && result.is_err() {
+                self.ingress.overload();
+            }
+            result
+        });
+        // A poisoned gate must fail closed as well. A stale sender's overload
+        // is ignored by the transport-generation/peer-instance check.
+        if is_input && result.is_err() {
+            self.ingress.overload();
+        }
+        result
+    }
+
+    fn send_ctrl_reliable_inner(&self, msg: &CtrlReliableMsg) -> Result<(), LlError> {
+        let is_input = !matches!(msg, CtrlReliableMsg::ViewerQualityPref { .. });
+        if !self.ingress.is_current() || self.reliable.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "ctrl-reliable DataChannel not open",
+            ));
+        }
+        let json = serde_json::to_string(msg).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("serialize ctrl-reliable: {e}"))
+        })?;
+        if json.len() > CTRL_RELIABLE_MAX_MESSAGE_BYTES {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "ctrl-reliable message too large",
+            ));
+        }
+        let limit = if is_input {
+            CTRL_RELIABLE_MAX_BUFFER_BYTES
+        } else {
+            CTRL_RELIABLE_MAX_BUFFER_BYTES / 2
+        };
+        if !control_buffer_has_capacity(self.buffered_amount(&self.reliable), json.len(), limit) {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "ctrl-reliable backpressure",
+            ));
+        }
+        self.reliable.send(json.as_bytes(), false).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("send ctrl-reliable: {e}"))
+        })
+    }
+
+    pub(crate) fn send_ctrl_realtime(&self, pkt: &CtrlRealtimePacket) -> Result<(), LlError> {
+        self.with_current(|| self.send_ctrl_realtime_inner(pkt))
+    }
+
+    fn send_ctrl_realtime_inner(&self, pkt: &CtrlRealtimePacket) -> Result<(), LlError> {
+        if !self.ingress.is_current() || self.realtime.state() != DataChannelState::Open {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "ctrl-realtime DataChannel not open",
+            ));
+        }
+        let encoded = pkt.encode();
+        let motion = matches!(pkt.payload, CtrlRealtimePayload::AbsMove { .. });
+        let limit = if motion {
+            CTRL_MOTION_MAX_BUFFER_BYTES
+        } else {
+            CTRL_REALTIME_MAX_BUFFER_BYTES
+        };
+        if !control_buffer_has_capacity(self.buffered_amount(&self.realtime), encoded.len(), limit)
+        {
+            // A dropped absolute snapshot is harmless; a later snapshot replaces
+            // it. Keep buffer room for heartbeats and report non-motion failures.
+            return if motion {
+                self.counters.motion_drops.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            } else {
+                Err(LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    "ctrl-realtime backpressure",
+                ))
+            };
+        }
+        self.realtime.send(&encoded, true).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("send ctrl-realtime: {e}"))
+        })
     }
 }
 

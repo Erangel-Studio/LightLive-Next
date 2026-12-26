@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { PeerCard } from "../components/PeerCard";
 import { ControllerFocusOverlay } from "../features/remote/ControllerFocusOverlay";
+import { getControllerInputDiagnostics } from "../features/remote/controllerInputDiagnostics";
 import { EmergencyStillSharingBanner } from "../features/remote/EmergencyStillSharingBanner";
 import { HostControlBanner } from "../features/remote/HostControlBanner";
 import { HostGrantModal } from "../features/remote/HostGrantModal";
@@ -530,6 +531,102 @@ describe("V2 Remote Control UI, Focus Control & Mini Pill", () => {
     expect(inputSpy.mock.calls.map(([e]) => e.kind)).toEqual(["key", "absMove", "key"]);
     expect(inputSpy.mock.calls[1][0]).toEqual(expect.objectContaining({ xNorm: .5, yNorm: .5 }));
     expect(inputSpy.mock.calls[2][0]).toEqual(expect.objectContaining({ down: false }));
+  });
+
+  it("drops an expired absolute move without delaying reliable edges and records local queue timing", async () => {
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    let finish!: () => void;
+    const inputSpy = vi.spyOn(ipcClient, "ctrlSendInput").mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValue(undefined);
+    const focusSpy = vi.spyOn(ipcClient, "ctrlSetFocus").mockResolvedValue(undefined);
+    const snap = makeSnapshot({ localControl: { viewMode: "l3b_active", relativeMouseLocked: false, smartCrossOsMap: true, emergencyStillSharingBanner: false, miniPillVisible: false, focusGeneration: 8 } });
+    snap.coord!.control = { status: "active", controlEpoch: 5, hostPeerId: FRIEND_PEER.peerId, controllerPeerId: SELF_PEER.peerId, grantedScope: CONTROL_SCOPE_KM, gamepadSlots: [], pendingRequest: null };
+    useAppStore.getState().setSnapshot(snap);
+    render(<ControllerFocusOverlay shareEpoch={1} />);
+    const overlay = screen.getByTestId("controller-focus-overlay");
+    vi.spyOn(overlay, "getBoundingClientRect").mockReturnValue({ x: 0, y: 0, left: 0, top: 0, width: 256, height: 144, right: 256, bottom: 144, toJSON: () => ({}) });
+    fireEvent.keyDown(overlay, { key: "a", code: "KeyA" });
+    for (const x of [32, 64]) fireEvent(overlay, new MouseEvent("pointermove", { bubbles: true, clientX: x, clientY: 72 }));
+    now += 80;
+    fireEvent.keyUp(overlay, { key: "a", code: "KeyA" });
+    now += 30;
+    await act(async () => finish());
+    await waitFor(() => expect(inputSpy).toHaveBeenCalledTimes(2));
+    expect(inputSpy.mock.calls.map(([e]) => e.kind)).toEqual(["key", "key"]);
+    expect(inputSpy.mock.calls[1][0]).toEqual(expect.objectContaining({ down: false }));
+    expect(focusSpy).not.toHaveBeenCalled();
+    expect(getControllerInputDiagnostics()).toMatchObject({
+      enqueued: 4, ipcCompleted: 2, coalescedMotion: 1, staleMotionDropped: 1,
+      staleReliableAborts: 0, queueDepth: 0, queueMaxDepth: 2,
+      queueAgeMs: { count: 3, p99Ms: 110, maxMs: 110 }, ipcRoundtripMs: { count: 2, p99Ms: 110, maxMs: 110 },
+    });
+    expect(JSON.stringify(getControllerInputDiagnostics())).not.toMatch(/KeyA|xNorm|roomSessionId|peer-friend/);
+    // A replacement room must not export the previous room's timing history,
+    // even before an overlay re-render starts its own recorder.
+    await act(async () => {
+      useAppStore.getState().setSnapshot(structuredClone(INITIAL_UI_SNAPSHOT));
+      expect(getControllerInputDiagnostics()).toBeNull();
+    });
+  });
+
+  it("releases focus instead of replaying an expired reliable input transition", async () => {
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    let finish!: () => void;
+    const inputSpy = vi.spyOn(ipcClient, "ctrlSendInput").mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValue(undefined);
+    const focusSpy = vi.spyOn(ipcClient, "ctrlSetFocus").mockResolvedValue(undefined);
+    const snap = makeSnapshot({ localControl: { viewMode: "l3b_active", relativeMouseLocked: false, smartCrossOsMap: true, emergencyStillSharingBanner: false, miniPillVisible: false, focusGeneration: 8 } });
+    snap.coord!.control = { status: "active", controlEpoch: 5, hostPeerId: FRIEND_PEER.peerId, controllerPeerId: SELF_PEER.peerId, grantedScope: CONTROL_SCOPE_KM, gamepadSlots: [], pendingRequest: null };
+    useAppStore.getState().setSnapshot(snap);
+    render(<ControllerFocusOverlay shareEpoch={1} />);
+    const overlay = screen.getByTestId("controller-focus-overlay");
+    fireEvent.keyDown(overlay, { key: "a", code: "KeyA" });
+    fireEvent.keyUp(overlay, { key: "a", code: "KeyA" });
+    fireEvent.keyDown(overlay, { key: "b", code: "KeyB" });
+    now += 501;
+    await act(async () => finish());
+    await waitFor(() => expect(focusSpy).toHaveBeenCalledTimes(1));
+    expect(focusSpy).toHaveBeenCalledWith(expect.objectContaining({ focused: false }));
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    fireEvent.keyUp(overlay, { key: "b", code: "KeyB" });
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    expect(getControllerInputDiagnostics()).toMatchObject({
+      ipcCompleted: 1, staleReliableAborts: 1, cancelledQueued: 1, queueDepth: 0,
+      queueAgeMs: { maxMs: 501 }, ipcRoundtripMs: { maxMs: 501 },
+    });
+  });
+
+  it("keeps recent focus diagnostics after Escape only for the same control grant", async () => {
+    const inputSpy = vi.spyOn(ipcClient, "ctrlSendInput").mockResolvedValue(undefined);
+    const focusSpy = vi.spyOn(ipcClient, "ctrlSetFocus").mockResolvedValue(undefined);
+    const snap = makeSnapshot({ localControl: { viewMode: "l3b_active", relativeMouseLocked: false, smartCrossOsMap: true, emergencyStillSharingBanner: false, miniPillVisible: false, focusGeneration: 8 } });
+    snap.coord!.control = { status: "active", controlEpoch: 5, hostPeerId: FRIEND_PEER.peerId, controllerPeerId: SELF_PEER.peerId, grantedScope: CONTROL_SCOPE_KM, gamepadSlots: [], pendingRequest: null };
+    useAppStore.getState().setSnapshot(snap);
+    render(<ControllerFocusOverlay shareEpoch={1} />);
+    const overlay = screen.getByTestId("controller-focus-overlay");
+    await act(async () => fireEvent.keyDown(overlay, { key: "a", code: "KeyA" }));
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    expect(getControllerInputDiagnostics()).toMatchObject({ active: true, enqueued: 1 });
+    expect(useAppStore.getState().handleEscapeKey().action).toBe("release_control_focus");
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    const standby = structuredClone(snap);
+    standby.localControl.viewMode = "l3a_standby";
+    standby.localControl.focusGeneration = 9;
+    await act(async () => useAppStore.getState().setSnapshot(standby));
+    expect(getControllerInputDiagnostics()).toMatchObject({ active: false, enqueued: 1 });
+    const nextFocus = structuredClone(snap);
+    nextFocus.localControl.focusGeneration = 10;
+    // Entering the next exact focus creates a fresh recorder, not a polluted
+    // previous focus's timings. The actual focus callback clears explicit blur.
+    await act(async () => fireEvent.pointerDown(overlay));
+    await act(async () => useAppStore.getState().setSnapshot(nextFocus));
+    expect(getControllerInputDiagnostics()).toMatchObject({ active: true, enqueued: 0 });
+    const revoked = structuredClone(nextFocus);
+    revoked.coord!.control.status = "none";
+    revoked.coord!.control.grantedScope = CONTROL_SCOPE_NONE;
+    revoked.localControl.viewMode = "l3a_standby";
+    await act(async () => useAppStore.getState().setSnapshot(revoked));
+    expect(getControllerInputDiagnostics()).toBeNull();
   });
 
   it("does not submit additional requests after IPC completion until the room confirms", async () => {

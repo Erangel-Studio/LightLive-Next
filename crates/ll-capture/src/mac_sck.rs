@@ -167,6 +167,19 @@ extern "C" {
     fn ll_sck_stop(handle: *mut c_void);
 }
 
+// Copy tightly packed ScreenCaptureKit buffers in one bulk operation. Keep
+// the existing row-wise path for padded IOSurfaces so no padding escapes.
+fn copy_bgra_rows(src: &[u8], row: usize, height: usize, stride: usize) -> Vec<u8> {
+    if row == stride {
+        return src[..row * height].to_vec();
+    }
+    let mut tight = Vec::with_capacity(row * height);
+    for y in 0..height {
+        tight.extend_from_slice(&src[y * stride..y * stride + row]);
+    }
+    tight
+}
+
 extern "C" fn sck_frame(
     ctx: *mut c_void,
     data: *const u8,
@@ -192,10 +205,7 @@ extern "C" fn sck_frame(
             return;
         }
         let src = unsafe { std::slice::from_raw_parts(data, stride * height as usize) };
-        let mut tight = Vec::with_capacity(row * height as usize);
-        for y in 0..height as usize {
-            tight.extend_from_slice(&src[y * stride..y * stride + row]);
-        }
+        let tight = copy_bgra_rows(src, row, height as usize, stride);
         let context = unsafe { &*ctx.cast::<SckContext>() };
         (context.on_frame)(CapturedRawFrame {
             width,
@@ -534,6 +544,16 @@ impl CaptureOsBackend for MacSckBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sck_tight_and_padded_rows_preserve_exact_pixels() {
+        let tight = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let padded = [
+            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99,
+        ];
+        assert_eq!(copy_bgra_rows(&tight, 8, 2, 8), tight);
+        assert_eq!(copy_bgra_rows(&padded, 8, 2, 12), tight);
+    }
 
     #[test]
     fn scale_factor_calculation_handles_retina_and_standard() {

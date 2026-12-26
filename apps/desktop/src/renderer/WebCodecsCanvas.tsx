@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../store/useAppStore";
-import { ipcClient } from "../ipc/client";
+import { ipcClient, type VideoIpcFlowStats } from "../ipc/client";
 import {
   parseVideoFramePacket,
   resolveCodecString,
@@ -14,8 +14,32 @@ export interface WebCodecsCanvasProps {
 }
 
 const DECODE_QUEUE_BACKPRESSURE_LIMIT = 2;
+const MAX_PENDING_DECODE = 8;
+const MAX_DECODE_AGE_MS = 120;
+const TELEMETRY_INTERVAL_MS = 250;
 const DECODER_STALL_THRESHOLD_MS = 2_000;
 const PLI_THROTTLE_MS = 400;
+
+/** Snapshot last receiver-local sample only for the current video epoch. */
+export function getVideoRendererLatencyDiagnostics(shareEpoch: number) {
+  const node = document.querySelector<HTMLElement>(`[data-testid="video-renderer"][data-video-share-epoch="${shareEpoch}"]`);
+  if (!node) return null;
+  const number = (key: string) => {
+    const raw = node.dataset[key];
+    if (raw === undefined || raw === "") return null;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  };
+  return {
+    decodeToOutputP95Ms: number("videoDecodeToOutputP95Ms"),
+    canvasDrawP95Ms: number("videoCanvasDrawP95Ms"),
+    decodePending: number("videoDecodePending"),
+    decoderResets: number("videoDecoderResets"),
+    decodeDrops: number("videoDecodeDrops"),
+    staleOutputs: number("videoStaleOutputs"),
+    ipcReattaches: number("videoIpcReattaches"),
+  };
+}
 
 export function WebCodecsCanvas({
   shareEpoch,
@@ -42,22 +66,57 @@ export function WebCodecsCanvas({
     setHasFrame(false);
     setWaitingTooLong(false);
     setFailure(null);
-    const counters = { packets: 0, malformed: 0, stale: 0, accepted: 0, keyframes: 0, submitted: 0, rendered: 0, errors: 0, pli: 0, pliFailed: 0 };
-    const publishTelemetry = (stage: string) => {
+    const counters = { packets: 0, malformed: 0, stale: 0, accepted: 0, keyframes: 0, submitted: 0, rendered: 0, errors: 0, pli: 0, pliFailed: 0, decoderResets: 0, decodeDrops: 0, staleOutputs: 0, ipcReattaches: 0 };
+    let stage = "attaching";
+    let telemetryDirty = true;
+    let hasDisplayedFrame = false;
+    let hasFailure = false;
+    let showingWaiting = false;
+    let ipcFlow: VideoIpcFlowStats | null = null;
+    let ipcRecoveryExhausted = false;
+    const decodeTimes: number[] = [];
+    const drawTimes: number[] = [];
+    const pendingDecode: { timestamp: number; at: number }[] = [];
+    const sample = (window: number[], value: number) => {
+      if (!Number.isFinite(value) || value < 0) return;
+      if (window.length >= 60) window.shift();
+      window.push(value);
+    };
+    const p95 = (window: number[]) => window.length
+      ? [...window].sort((a, b) => a - b)[Math.ceil(window.length * .95) - 1].toFixed(1)
+      : "";
+    const publishTelemetry = (next: string) => {
+      // Only remember the hot-path update; actual DOM mutations are batched
+      // below so decode and pointer events do not fight for the UI thread.
+      telemetryDirty = true;
+      stage = next;
+    };
+    const flushTelemetry = () => {
       const node = telemetryRef.current;
-      if (!node || disposed) return;
+      if (!node || disposed || !telemetryDirty) return;
+      telemetryDirty = false;
+      node.dataset.videoShareEpoch = String(shareEpoch);
       for (const [key, count] of Object.entries(counters)) node.dataset["video" + key[0].toUpperCase() + key.slice(1)] = String(count);
       node.dataset.videoStage = stage;
+      // These are receiver-local stage timings, not end-to-end video RTT.
+      node.dataset.videoDecodeToOutputP95Ms = p95(decodeTimes);
+      node.dataset.videoCanvasDrawP95Ms = p95(drawTimes);
+      node.dataset.videoDecodePending = String(pendingDecode.length);
+      node.dataset.videoIpcInFlight = ipcFlow ? String(ipcFlow.inFlight) : "";
+      node.dataset.videoIpcOldestPendingMs = ipcFlow?.oldestPendingMs?.toString() ?? "";
+      node.dataset.videoIpcMaxAckAgeMs = ipcFlow ? String(ipcFlow.maxAckAgeMs) : "";
+      node.dataset.videoIpcDropped = ipcFlow ? String(ipcFlow.droppedFrames) : "";
     };
     const fail = (stage: string, label: string) => {
       counters.errors += 1;
       publishTelemetry(stage);
-      if (!disposed) setFailure(label);
+      if (!disposed) { hasFailure = true; setFailure(label); }
     };
     const startedAt = Date.now();
     const updateFrameState = (available: boolean) => {
       if (!disposed) {
-        if (available) {
+        if (available && !hasDisplayedFrame) {
+          hasDisplayedFrame = true;
           setHasFrame(true);
         }
         useAppStore.getState().setVideoFrameAvailable(shareEpoch, available);
@@ -88,13 +147,15 @@ export function WebCodecsCanvas({
     };
 
     let disposed = false;
+    let decoderGeneration = 0;
     publishTelemetry("attaching");
+    flushTelemetry();
     if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
       fail("webcodecs-unavailable", "当前系统 WebView 不支持视频解码");
     }
     const requestKeyframe = (minimumInterval = PLI_THROTTLE_MS) => {
       const now = Date.now();
-      if (disposed || expectedEpochRef.current !== shareEpoch || now - decoderRef.lastPliAtMs < minimumInterval) return;
+      if (disposed || ipcRecoveryExhausted || expectedEpochRef.current !== shareEpoch || now - decoderRef.lastPliAtMs < minimumInterval) return;
       decoderRef.lastPliAtMs = now;
       counters.pli += 1;
       publishTelemetry("keyframe-request");
@@ -106,16 +167,26 @@ export function WebCodecsCanvas({
     };
 
     const closeDecoder = () => {
-      if (decoderRef.decoder) {
+      const previous = decoderRef.decoder;
+      decoderGeneration++;
+      decoderRef.decoder = null;
+      pendingDecode.length = 0;
+      if (previous) {
         try {
-          if (decoderRef.decoder.state !== "closed") {
-            decoderRef.decoder.close();
+          if (previous.state !== "closed") {
+            previous.close();
           }
         } catch {
           // ignore close errors during teardown
         }
-        decoderRef.decoder = null;
       }
+    };
+
+    const resetForKeyframe = (reason: string) => {
+      if (decoderRef.decoder) counters.decoderResets++;
+      closeDecoder();
+      decoderRef.awaitingKeyframe = true;
+      publishTelemetry(reason);
     };
 
     const ensureDecoder = (codecStr: string, width: number, height: number, forceReconfigure: boolean) => {
@@ -136,11 +207,24 @@ export function WebCodecsCanvas({
         return decoderRef.decoder;
       }
 
-      if (decoderRef.decoder === null || decoderRef.decoder.state === "closed") {
+      // Configure a new generation instead of reconfiguring a decoder that
+      // may still have old GOP pictures queued in the platform codec.
+      if (decoderRef.decoder) resetForKeyframe("decoder-reconfigured");
+      if (decoderRef.decoder === null) {
+        const generation = decoderGeneration;
         decoderRef.decoder = new VideoDecoder({
           output: (frame) => {
             try {
-              if (disposed || expectedEpochRef.current !== shareEpoch) return;
+              if (disposed || expectedEpochRef.current !== shareEpoch || generation !== decoderGeneration) {
+                if (!disposed) { counters.staleOutputs++; publishTelemetry("stale-decoder-output"); }
+                return;
+              }
+              const outputAt = performance.now();
+              const index = pendingDecode.findIndex(entry => entry.timestamp === frame.timestamp);
+              if (index >= 0) {
+                const [entry] = pendingDecode.splice(index, 1);
+                sample(decodeTimes, outputAt - entry.at);
+              }
               const target = canvasRef.current;
               if (!target) return;
               const dw = frame.displayWidth || target.width;
@@ -152,19 +236,22 @@ export function WebCodecsCanvas({
                 target.width = dw;
                 target.height = dh;
               }
+              const drawStarted = performance.now();
               ctx.drawImage(frame, 0, 0, dw, dh);
+              sample(drawTimes, performance.now() - drawStarted);
               counters.rendered += 1;
               publishTelemetry("rendered");
-              setFailure(null);
+              if (hasFailure) { hasFailure = false; setFailure(null); }
+              if (showingWaiting) { showingWaiting = false; setWaitingTooLong(false); }
               decoderRef.hasRendered = true;
               decoderRef.lastDecodedFrameAtMs = Date.now();
               decoderRef.stallReported = false;
               updateFrameState(true);
-              setWaitingTooLong(false);
             } catch {
               fail("canvas-draw-error", "画面绘制失败 · 正在重试");
               updateFrameState(false);
               if (!decoderRef.hasRendered) {
+                showingWaiting = true;
                 setWaitingTooLong(true);
               }
             } finally {
@@ -173,8 +260,9 @@ export function WebCodecsCanvas({
             }
           },
           error: () => {
+            if (disposed || generation !== decoderGeneration || expectedEpochRef.current !== shareEpoch) return;
             fail("decoder-error", "视频解码失败 · 正在等待新关键帧");
-            decoderRef.awaitingKeyframe = true;
+            resetForKeyframe("decoder-error");
             updateFrameState(false);
             requestKeyframe();
           },
@@ -203,7 +291,8 @@ export function WebCodecsCanvas({
       const pkt = parseVideoFramePacket(raw);
       if (!pkt) {
         counters.malformed += 1;
-        publishTelemetry("invalid-packet");
+        resetForKeyframe("invalid-packet");
+        requestKeyframe();
         return;
       }
 
@@ -218,7 +307,25 @@ export function WebCodecsCanvas({
       publishTelemetry(pkt.isKeyframe ? "keyframe-received" : "delta-received");
 
       if (decoderRef.awaitingKeyframe && !pkt.isKeyframe) {
+        counters.decodeDrops++;
         return;
+      }
+
+      const current = decoderRef.decoder;
+      const backlog = current && current.state === "configured" && (
+        current.decodeQueueSize > DECODE_QUEUE_BACKPRESSURE_LIMIT ||
+        pendingDecode.length >= MAX_PENDING_DECODE ||
+        (pendingDecode.length > 0 && performance.now() - pendingDecode[0].at >= MAX_DECODE_AGE_MS)
+      );
+      if (backlog) {
+        // Discard the old GOP and ignore all of its outstanding outputs.
+        // A keyframe can recover immediately; a delta requires a new IDR.
+        resetForKeyframe("decoder-backpressure");
+        if (!pkt.isKeyframe) {
+          counters.decodeDrops++;
+          requestKeyframe();
+          return;
+        }
       }
 
       let decoder: VideoDecoder | null;
@@ -233,7 +340,7 @@ export function WebCodecsCanvas({
           decoder = ensureDecoder(codecStr, pkt.width, pkt.height, pkt.configReset);
         } catch {
           fail("decoder-configure-error", "当前视频格式无法解码 · 正在重试");
-          decoderRef.awaitingKeyframe = true;
+          resetForKeyframe("decoder-configure-error");
           updateFrameState(false);
           requestKeyframe();
           return;
@@ -249,13 +356,6 @@ export function WebCodecsCanvas({
           requestKeyframe();
           return;
         }
-        // Backpressure guard: drop delta frames when queue > 2 and wait for a fresh keyframe
-        // so subsequent delta frames do not reference a dropped picture.
-        if (decoder.decodeQueueSize > DECODE_QUEUE_BACKPRESSURE_LIMIT) {
-          decoderRef.awaitingKeyframe = true;
-          requestKeyframe();
-          return;
-        }
       }
 
       try {
@@ -264,6 +364,7 @@ export function WebCodecsCanvas({
           timestamp: pkt.timestampUs,
           data: pkt.payload,
         });
+        pendingDecode.push({ timestamp: pkt.timestampUs, at: performance.now() });
         decoder.decode(chunk);
         counters.submitted += 1;
         publishTelemetry("decode-submitted");
@@ -272,7 +373,7 @@ export function WebCodecsCanvas({
         }
       } catch {
         fail("decode-submit-error", "视频解码输入失败 · 正在重试");
-        decoderRef.awaitingKeyframe = true;
+        resetForKeyframe("decode-submit-error");
         requestKeyframe();
       }
     };
@@ -281,6 +382,30 @@ export function WebCodecsCanvas({
     void ipcClient.attachVideoChannel(handlePacket, shareEpoch, () => {
       counters.malformed += 1;
       fail("invalid-ipc-body", "视频传输格式异常");
+      resetForKeyframe("invalid-ipc-body");
+      requestKeyframe();
+    }, (stats, recovery) => {
+      if (disposed || expectedEpochRef.current !== shareEpoch) return;
+      ipcFlow = stats;
+      telemetryDirty = true;
+      if (recovery === "exhausted") {
+        ipcRecoveryExhausted = true;
+        resetForKeyframe("ipc-recovery-exhausted");
+        fail("ipc-recovery-exhausted", "画面传输卡住 · 请重新进入观看");
+        hasDisplayedFrame = false;
+        setHasFrame(false);
+        updateFrameState(false);
+      } else if (!stats) {
+        counters.ipcReattaches++;
+        resetForKeyframe("ipc-reattaching");
+        // A frozen canvas is not a valid new-control focus target while the
+        // subscription is being replaced. The next actual draw restores it.
+        updateFrameState(false);
+      } else if (stats.awaitingKeyframe) {
+        // The native window discarded part of a GOP. It will deliver only
+        // a fresh keyframe with CONFIG_RESET once capacity returns.
+        requestKeyframe();
+      }
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -294,6 +419,7 @@ export function WebCodecsCanvas({
       }
     }).catch(() => { if (!disposed) {
       fail("attach-error", "视频通道连接失败");
+      showingWaiting = true;
       setWaitingTooLong(true);
     } });
 
@@ -306,7 +432,7 @@ export function WebCodecsCanvas({
       if (stalledMs >= DECODER_STALL_THRESHOLD_MS) {
         updateFrameState(false);
         if (!decoderRef.hasRendered) {
-          setWaitingTooLong(true);
+          if (!showingWaiting) { showingWaiting = true; setWaitingTooLong(true); }
           decoderRef.awaitingKeyframe = true;
         } else if (!decoderRef.decoder || decoderRef.decoder.state === "closed") {
           decoderRef.awaitingKeyframe = true;
@@ -322,11 +448,13 @@ export function WebCodecsCanvas({
         void ipcClient.ctrlReportDecoderStall(stalledMs).catch(() => {});
       }
     }, 250);
+    const telemetryTimer = setInterval(flushTelemetry, TELEMETRY_INTERVAL_MS);
 
     return () => {
       disposed = true;
       useAppStore.getState().setVideoFrameAvailable(shareEpoch, false);
       clearInterval(stallTimer);
+      clearInterval(telemetryTimer);
       if (unlisten) unlisten();
       closeDecoder();
     };

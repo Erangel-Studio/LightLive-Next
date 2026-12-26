@@ -28,8 +28,8 @@ use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
 use crate::chat_dc::{encode_text_message, prepare_image_transfer, ChatDcSession};
 use crate::latency::{EncoderCapabilities, EncoderFallbackChain, LowLatencyConfig};
 use crate::peer::{
-    now_unix_ms, IceCandidatePayload, OutboundSignal, PeerSession, PeerSessionParams,
-    RemoteAudioCallback, RoomMediaAuth,
+    now_unix_ms, ControlSender, ControlTransportStats, IceCandidatePayload, OutboundSignal,
+    PeerSession, PeerSessionParams, RemoteAudioCallback, RoomMediaAuth,
 };
 use crate::video::{needs_turn_refresh, VideoTapHandle};
 use ll_proto::VideoEncoderPreference;
@@ -70,6 +70,9 @@ pub struct MediaEngine {
     remote_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     runtime: Arc<RwLock<RuntimeState>>,
     peers: Arc<Mutex<HashMap<PeerId, PeerSession>>>,
+    // SDP/ICE negotiation can hold `peers` across an await. Control only
+    // needs a clone of the exact transport-bound channel handle.
+    control_senders: RwLock<HashMap<PeerId, ControlSender>>,
     chat_session: Arc<StdMutex<ChatDcSession>>,
     bitrate_controller: Arc<StdMutex<MultiViewerBitrateController>>,
     low_latency_config: LowLatencyConfig,
@@ -138,6 +141,7 @@ impl MediaEngine {
                 video_encoder_preference: VideoEncoderPreference::Hardware,
             })),
             peers: Arc::new(Mutex::new(HashMap::new())),
+            control_senders: RwLock::new(HashMap::new()),
             chat_session: Arc::new(StdMutex::new(ChatDcSession::new())),
             bitrate_controller: Arc::new(StdMutex::new(MultiViewerBitrateController::new(
                 config.share_preset,
@@ -819,6 +823,32 @@ impl MediaEngine {
             .unwrap_or_default()
     }
 
+    fn control_sender(&self, peer_id: &PeerId) -> Result<ControlSender, LlError> {
+        self.control_senders
+            .read()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?
+            .get(peer_id)
+            .cloned()
+            .ok_or_else(|| {
+                LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    format!("peer not connected: {peer_id}"),
+                )
+            })
+    }
+
+    /// Local control channel counters across currently generation-bound peers.
+    /// No peer identifiers or input contents are included; not a network RTT.
+    pub fn control_transport_stats(&self) -> Option<ControlTransportStats> {
+        let senders = self.control_senders.read().ok()?;
+        let mut current = senders.values().filter_map(ControlSender::transport_stats);
+        let mut stats = current.next()?;
+        for peer in current {
+            stats.merge(peer);
+        }
+        Some(stats)
+    }
+
     /// Returns total keyframe requests issued via `request_keyframe()`.
     pub fn keyframe_request_count(&self) -> u64 {
         self.keyframe_requests.load(Ordering::Acquire)
@@ -855,6 +885,10 @@ impl MediaEnginePort for MediaEngine {
         // Cleanly close previous session if reconnecting same peer_id.
         let next_epoch = if let Some(prev) = peers.remove(peer_id) {
             prev.close();
+            self.control_senders
+                .write()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?
+                .remove(peer_id);
             if let Ok(mut chat) = self.chat_session.lock() {
                 chat.remove_peer(peer_id);
             }
@@ -919,7 +953,13 @@ impl MediaEnginePort for MediaEngine {
             let _ = self.outbound_signal_tx.send(offer_sig);
         }
 
+        let sender = session.control_sender();
+        let mut senders = self
+            .control_senders
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?;
         peers.insert(peer_id.clone(), session);
+        senders.insert(peer_id.clone(), sender);
         Ok(())
     }
 
@@ -928,6 +968,10 @@ impl MediaEnginePort for MediaEngine {
         if let Some(session) = peers.remove(peer_id) {
             session.close();
         }
+        self.control_senders
+            .write()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?
+            .remove(peer_id);
         self.video_tap.unregister_source(peer_id);
         if let Ok(mut chat) = self.chat_session.lock() {
             chat.remove_peer(peer_id);
@@ -1144,14 +1188,7 @@ impl MediaEnginePort for MediaEngine {
         peer_id: &PeerId,
         msg: &CtrlReliableMsg,
     ) -> Result<(), LlError> {
-        let peers = self.peers.lock().await;
-        let session = peers.get(peer_id).ok_or_else(|| {
-            LlError::with_detail(
-                ErrorCode::InvalidState,
-                format!("peer not connected: {peer_id}"),
-            )
-        })?;
-        session.send_ctrl_reliable(msg)
+        self.control_sender(peer_id)?.send_ctrl_reliable(msg)
     }
 
     async fn send_ctrl_realtime(
@@ -1159,14 +1196,7 @@ impl MediaEnginePort for MediaEngine {
         peer_id: &PeerId,
         pkt: &CtrlRealtimePacket,
     ) -> Result<(), LlError> {
-        let peers = self.peers.lock().await;
-        let session = peers.get(peer_id).ok_or_else(|| {
-            LlError::with_detail(
-                ErrorCode::InvalidState,
-                format!("peer not connected: {peer_id}"),
-            )
-        })?;
-        session.send_ctrl_realtime(pkt)
+        self.control_sender(peer_id)?.send_ctrl_realtime(pkt)
     }
 
     async fn collect_stats(&self) -> Option<MediaStatsSummary> {
@@ -1233,6 +1263,9 @@ impl MediaEnginePort for MediaEngine {
         for (peer_id, session) in peers.drain() {
             self.video_tap.unregister_source(&peer_id);
             session.close();
+        }
+        if let Ok(mut senders) = self.control_senders.write() {
+            senders.clear();
         }
         if let Ok(mut chat) = self.chat_session.lock() {
             chat.clear();
@@ -1610,10 +1643,18 @@ mod tests {
             share_epoch: 2,
             max_preset_id: QualityPresetId::Saver720p30,
         };
-        engine_a
-            .send_ctrl_reliable(&peer_b, &rel_msg)
+        // Simulate SDP/ICE negotiation holding the peer map across an await.
+        // Both actual control lanes must remain usable for the existing peer.
+        {
+            let _negotiation = engine_a.peers.lock().await;
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                engine_a.send_ctrl_reliable(&peer_b, &rel_msg),
+            )
             .await
+            .expect("ctrl-reliable blocked on peer negotiation")
             .expect("send ctrl-reliable");
+        }
 
         let got_rel = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(ev) = b_evt_rx.recv().await {
@@ -1637,10 +1678,16 @@ mod tests {
                 y_u16: 54321,
             },
         };
-        engine_a
-            .send_ctrl_realtime(&peer_b, &rt_pkt)
+        {
+            let _negotiation = engine_a.peers.lock().await;
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                engine_a.send_ctrl_realtime(&peer_b, &rt_pkt),
+            )
             .await
+            .expect("ctrl-realtime blocked on peer negotiation")
             .expect("send ctrl-realtime");
+        }
 
         let got_rt = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(ev) = b_evt_rx.recv().await {
@@ -1653,6 +1700,19 @@ mod tests {
         .await
         .expect("ctrl-realtime receive timeout");
         assert_eq!(got_rt, rt_pkt);
+
+        let stats = engine_a
+            .control_transport_stats()
+            .expect("active sender counters");
+        assert_eq!(stats.attempts, 2);
+        assert_eq!(stats.failures, 0);
+        assert_eq!(stats.motion_drops, 0);
+        let old_sender = engine_a.control_sender(&peer_b).unwrap();
+        engine_a.inbound_queue.invalidate();
+        assert!(engine_a.control_transport_stats().is_none());
+        // Channels remain open, but the old room's exact sender is invalid.
+        assert!(old_sender.send_ctrl_realtime(&rt_pkt).is_err());
+        assert!(old_sender.send_ctrl_reliable(&rel_msg).is_err());
 
         h1.abort();
         h2.abort();

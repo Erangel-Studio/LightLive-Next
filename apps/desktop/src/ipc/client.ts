@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { getControllerInputDiagnostics } from "../features/remote/controllerInputDiagnostics";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   CONTROL_SCOPE_KM,
@@ -103,6 +104,21 @@ export function normalizeVideoChannelPacket(raw: unknown): Uint8Array | null {
 }
 
 type VideoPacketListener = (packet: Uint8Array) => void;
+export interface VideoIpcFlowStats {
+  consumed: number;
+  inFlight: number;
+  pendingBytes: number;
+  oldestPendingMs: number | null;
+  maxAckAgeMs: number;
+  droppedFrames: number;
+  awaitingKeyframe: boolean;
+  needsReattach: boolean;
+}
+
+const VIDEO_ACK_INTERVAL_MS = 40;
+const VIDEO_IDLE_POLL_MS = 250;
+const VIDEO_REATTACH_COOLDOWN_MS = 1_000;
+const VIDEO_MAX_AUTO_REATTACH = 2;
 
 class MockDesktopBackend {
   private settings: LocalSettings = structuredClone(DEFAULT_LOCAL_SETTINGS);
@@ -1084,22 +1100,127 @@ export const ipcClient = {
     await invoke("share_set_viewer_preset", { maxPresetId });
   },
 
-  async attachVideoChannel(onPacket: VideoPacketListener, shareEpoch: number, onMalformed?: () => void): Promise<UnlistenFn> {
+  async attachVideoChannel(
+    onPacket: VideoPacketListener,
+    shareEpoch: number,
+    onMalformed?: () => void,
+    onFlow?: (stats: VideoIpcFlowStats | null, recovery?: "reattaching" | "exhausted") => void,
+  ): Promise<UnlistenFn> {
     if (!isTauriRuntime()) {
       return mockBackend.attachVideo(onPacket);
     }
-    const channel = new Channel<unknown>();
-    channel.onmessage = (raw) => {
-      const bytes = normalizeVideoChannelPacket(raw);
-      if (bytes) onPacket(bytes);
-      else onMalformed?.();
+    interface Attachment {
+      channel: Channel<unknown>;
+      subscription: number | null;
+      consumed: number;
+      acknowledged: number;
+      polling: boolean;
+      lastPoll: number;
+    }
+    let active: Attachment | null = null;
+    let disposed = false;
+    let reconnecting = false;
+    let recoveries = 0;
+    let recoveryExhausted = false;
+    let lastReconnectAt = 0;
+    const detach = async (item: Attachment) => {
+      item.channel.onmessage = () => {};
+      if (item.subscription !== null) {
+        await invoke("video_detach_channel", { subscription: item.subscription }).catch(() => {
+          console.warn("Video IPC detach failed");
+        });
+      }
     };
-    const subscription = await invoke<number>("video_attach_channel", { shareEpoch, onFrame: channel });
+    const open = async () => {
+      const channel = new Channel<unknown>();
+      const item: Attachment = { channel, subscription: null, consumed: 0, acknowledged: 0, polling: false, lastPoll: 0 };
+      active = item;
+      channel.onmessage = (raw) => {
+        if (disposed || active !== item) return;
+        try {
+          const bytes = normalizeVideoChannelPacket(raw);
+          if (bytes) onPacket(bytes);
+          else onMalformed?.();
+        } catch {
+          // Never let a consumer exception prevent Tauri from advancing its
+          // strict Channel index, otherwise later frames cannot be delivered.
+          try { onMalformed?.(); } catch { /* recovery is best effort */ }
+        } finally {
+          // Consume when parse/decoder admission finishes (including an
+          // intentional discard), never wait for display of a delta frame.
+          item.consumed++;
+          if (item.consumed - item.acknowledged >= 2) void poll(item);
+        }
+      };
+      try {
+        item.subscription = await invoke<number>("video_attach_channel", { shareEpoch, onFrame: channel });
+      } catch (error) {
+        if (active === item) active = null;
+        channel.onmessage = () => {};
+        throw error;
+      }
+      if (disposed || active !== item) {
+        await detach(item);
+      }
+    };
+    const reconnect = async () => {
+      if (disposed || reconnecting || recoveryExhausted || Date.now() - lastReconnectAt < VIDEO_REATTACH_COOLDOWN_MS) return;
+      if (recoveries >= VIDEO_MAX_AUTO_REATTACH) {
+        // A missing fetch may leave a raw body in Tauri's WebView queue. Bound
+        // the total number of abandoned subscriptions, not only each window.
+        recoveryExhausted = true;
+        const previous = active;
+        active = null;
+        if (previous) void detach(previous);
+        onFlow?.(null, "exhausted");
+        return;
+      }
+      reconnecting = true;
+      recoveries++;
+      lastReconnectAt = Date.now();
+      const previous = active;
+      active = null;
+      onFlow?.(null, "reattaching"); // Fence old decoder outputs immediately.
+      try {
+        if (previous) await detach(previous);
+        if (!disposed) await open();
+      } catch {
+        // The bounded timer may retry; never spin through channel recreation.
+      } finally {
+        reconnecting = false;
+      }
+    };
+    async function poll(item: Attachment) {
+      if (disposed || active !== item || item.polling || item.subscription === null) return;
+      if (item.consumed === item.acknowledged && Date.now() - item.lastPoll < VIDEO_IDLE_POLL_MS) return;
+      item.lastPoll = Date.now();
+      item.polling = true;
+      const consumed = item.consumed;
+      try {
+        const stats = await invoke<VideoIpcFlowStats>("video_ack_channel", { shareEpoch, subscription: item.subscription, consumed });
+        if (disposed || active !== item) return;
+        item.acknowledged = consumed;
+        onFlow?.(stats);
+        if (stats.needsReattach) void reconnect();
+      } catch {
+        // Old room/epoch or detached subscription: do not recreate on an
+        // unverified authority transition. A valid ACK result drives recovery.
+      } finally {
+        item.polling = false;
+      }
+    }
+    await open();
+    const timer = setInterval(() => {
+      if (recoveryExhausted) return;
+      if (active) void poll(active);
+      else if (!reconnecting) void reconnect();
+    }, VIDEO_ACK_INTERVAL_MS);
     return () => {
-      channel.onmessage = () => {};
-      void invoke("video_detach_channel", { subscription }).catch(() => {
-        console.warn("Video IPC detach failed");
-      });
+      disposed = true;
+      clearInterval(timer);
+      const previous = active;
+      active = null;
+      if (previous) void detach(previous);
     };
   },
 
@@ -1201,9 +1322,9 @@ export const ipcClient = {
   },
 
   // --- Diagnostics, Permissions & Updater ---
-  async diagExportSanitized(mode: "clipboard" | "saveFile"): Promise<string | null> {
+  async diagExportSanitized(mode: "clipboard" | "saveFile", videoLatency?: ReturnType<typeof import("../renderer/WebCodecsCanvas").getVideoRendererLatencyDiagnostics>): Promise<string | null> {
     const res = isTauriRuntime()
-      ? await invoke<{ json: string; savedPath?: string | null }>("diag_export_sanitized", { mode })
+      ? await invoke<{ json: string; savedPath?: string | null }>("diag_export_sanitized", { mode, frontendLatency: getControllerInputDiagnostics(), videoLatency: videoLatency ?? null })
       : { json: await mockBackend.exportSanitizedDiag(), savedPath: null };
     if (mode === "saveFile") return res.savedPath ?? null;
     if (typeof navigator === "undefined" || !navigator.clipboard) throw new Error("Clipboard unavailable");

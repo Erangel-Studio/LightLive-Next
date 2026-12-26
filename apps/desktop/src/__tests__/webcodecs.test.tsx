@@ -105,7 +105,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
     const { getByTestId } = render(<WebCodecsCanvas shareEpoch={5} isControlFocused={true} />);
     await vi.advanceTimersByTimeAsync(0);
     expect(packetHandler).not.toBeNull();
-    expect(ipcClient.attachVideoChannel).toHaveBeenCalledWith(expect.any(Function),5,expect.any(Function));
+    expect(ipcClient.attachVideoChannel).toHaveBeenCalledWith(expect.any(Function),5,expect.any(Function),expect.any(Function));
 
     const sps4k = new Uint8Array([
       0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x33,
@@ -153,6 +153,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect(decodedChunks).toHaveLength(1);
 
     // 3. Backpressure: queueSize > 2 drops delta and requests PLI keyframe
+    const oldOutput = mockOutputCb!;
     mockQueueSize = 3;
     packetHandler!(
       encodeVideoFramePacket({
@@ -168,20 +169,32 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect(decodedChunks).toHaveLength(1);
     expect(ipcClient.videoRequestKeyframe).toHaveBeenCalledWith(5);
 
-    // 4. VideoFrame output ALWAYS calls frame.close() in finally
+    // 4. Old queued VideoFrame output is closed but never painted after reset.
     const closeSpy = vi.fn();
     act(() => {
-      mockOutputCb!({
+      oldOutput({
         displayWidth: 3840,
         displayHeight: 2160,
+        timestamp: 200,
         close: closeSpy,
       } as unknown as VideoFrame);
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
-    expect(getByTestId("video-renderer").dataset.videoPackets).toBe("4");
+    // A new IDR starts a fresh decoder, not a continuation of the old GOP.
+    mockQueueSize = 0;
+    packetHandler!(encodeVideoFramePacket({ codec: VIDEO_CODEC_H264_ANNEXB, flags: VIDEO_FLAG_KEYFRAME, shareEpoch: 5, width: 3840, height: 2160, timestampUs: 400, payload: sps4k }));
+    expect(configuredArgs).toHaveLength(2);
+    act(() => {
+      mockOutputCb!({ displayWidth: 3840, displayHeight: 2160, timestamp: 400, close: closeSpy } as unknown as VideoFrame);
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(getByTestId("video-renderer").dataset.videoPackets).toBe("5");
     expect(getByTestId("video-renderer").dataset.videoStale).toBe("2");
-    expect(getByTestId("video-renderer").dataset.videoSubmitted).toBe("1");
+    expect(getByTestId("video-renderer").dataset.videoSubmitted).toBe("2");
     expect(getByTestId("video-renderer").dataset.videoRendered).toBe("1");
+    expect(getByTestId("video-renderer").dataset.videoStaleOutputs).toBe("1");
+    expect(getByTestId("video-renderer").dataset.videoDecoderResets).toBe("1");
 
     const requestsBeforeErrors = vi.mocked(ipcClient.videoRequestKeyframe).mock.calls.length;
     act(() => { for (let i = 0; i < 10; i++) mockErrorCb!(new DOMException("decode")); });
@@ -224,6 +237,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
       mockOutputCb!({
         displayWidth: 1920,
         displayHeight: 1080,
+        timestamp: 100,
         close: vi.fn(),
       } as unknown as VideoFrame);
     });
@@ -247,6 +261,9 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect(canvas.height).toBe(1080);
     expect(decodedChunks).toHaveLength(2);
     expect(decodedChunks[1].type).toBe("delta");
+    act(() => {
+      mockOutputCb!({ displayWidth: 1920, displayHeight: 1080, timestamp: 200, close: vi.fn() } as unknown as VideoFrame);
+    });
 
     // 3. Static screen >2s keeps last rendered frame visible (no black flash) and still decodes next delta
     await act(async () => { await vi.advanceTimersByTimeAsync(2500); });

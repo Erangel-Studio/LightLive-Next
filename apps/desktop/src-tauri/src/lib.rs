@@ -8,6 +8,7 @@
 //!   wake lock) and clean process exit with zero background residue.
 
 pub mod commands;
+mod control_latency;
 mod controller_focus;
 mod mic_test;
 pub mod protocols;
@@ -299,6 +300,7 @@ pub fn run() {
             commands::video_attach_channel,
             commands::video_local_preview,
             commands::video_detach_channel,
+            commands::video_ack_channel,
             commands::video_channel_stats,
             commands::video_request_keyframe,
             commands::ctrl_request,

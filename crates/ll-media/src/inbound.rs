@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ll_proto::{CtrlRealtimePayload, CtrlReliableMsg};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -66,6 +66,7 @@ impl MotionQueue {
                 now,
                 InboundEnvelope {
                     stamp: stamp.clone(),
+                    queued_at: now,
                     event,
                     permit: None,
                     receipt: None,
@@ -103,6 +104,9 @@ const FILE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct Generation {
+    // Serialize synchronous control sends against room/transport generation changes.
+    // Native ingress callback validation remains lock-free.
+    outbound_gate: RwLock<()>,
     host: AtomicU64,
     transport: AtomicU64,
     next_peer: AtomicU64,
@@ -144,6 +148,7 @@ impl InboundStamp {
 }
 
 pub struct InboundEnvelope {
+    queued_at: Instant,
     stamp: InboundStamp,
     event: InboundMediaEvent,
     permit: Option<OwnedSemaphorePermit>,
@@ -151,6 +156,11 @@ pub struct InboundEnvelope {
 }
 
 impl InboundEnvelope {
+    /// Local monotonic time of admission; coalesced motion keeps the newest sample.
+    pub fn queued_at(&self) -> Instant {
+        self.queued_at
+    }
+
     pub fn into_parts(
         self,
     ) -> (
@@ -272,11 +282,25 @@ impl InboundQueue {
     }
 
     pub(crate) fn set_host_generation(&self, host: u64) {
+        let _gate = self
+            .context
+            .outbound_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         self.context.host.store(host, Ordering::Release);
-        self.invalidate();
+        self.invalidate_locked();
     }
 
     pub(crate) fn invalidate(&self) {
+        let _gate = self
+            .context
+            .outbound_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.invalidate_locked();
+    }
+
+    fn invalidate_locked(&self) {
         self.context.transport.fetch_add(1, Ordering::AcqRel);
         self.faults.send_replace(Vec::new());
     }
@@ -319,6 +343,18 @@ pub(crate) struct PeerIngress {
 impl PeerIngress {
     pub(crate) fn is_current(&self) -> bool {
         self.stamp.is_current()
+    }
+
+    /// Keep a faulted-but-not-yet-closed transport's counters observable until teardown.
+    pub(crate) fn transport_is_current(&self) -> bool {
+        self.stamp.transport_current()
+    }
+
+    /// An admitted synchronous outbound send cannot cross transport invalidation.
+    /// Do not hold this guard across an await or invoke a generation change inside.
+    pub(crate) fn with_current_outbound<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        let _gate = self.stamp.context.outbound_gate.read().ok()?;
+        self.is_current().then(send)
     }
 
     pub(crate) fn overload(&self) {
@@ -422,6 +458,7 @@ impl PeerIngress {
             return false;
         }
         slot.send(InboundEnvelope {
+            queued_at: Instant::now(),
             stamp: self.stamp.clone(),
             event,
             permit,
@@ -454,6 +491,7 @@ impl PeerIngress {
             return false;
         }
         slot.send(InboundEnvelope {
+            queued_at: Instant::now(),
             stamp: self.stamp.clone(),
             event: InboundMediaEvent::FileChunk {
                 peer_id: self.stamp.peer_id.to_string(),
@@ -478,6 +516,7 @@ impl InboundControlReceiver {
             }
             if self.seen_faults.insert(fault.stamp.peer_instance) {
                 return Some(InboundEnvelope {
+                    queued_at: Instant::now(),
                     stamp: fault.stamp.clone(),
                     event: InboundMediaEvent::QueueOverload {
                         peer_id: fault.stamp.peer_id.to_string(),
@@ -733,6 +772,36 @@ mod tests {
         assert!(new.is_current());
         queue.invalidate();
         assert!(queue.motion.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn envelope_reports_actual_admission_of_latest_motion() {
+        let (queue, rx) = InboundQueue::new();
+        let (mut control, _, _) = rx.split();
+        let peer = queue.peer("p", queue.generation(), Arc::new(AtomicBool::new(false)));
+        assert!(peer.send(motion("p", 1, 1)));
+        let before = Instant::now();
+        assert!(peer.send(motion("p", 1, 2)));
+        let after = Instant::now();
+        // Out-of-order packet must not replace the current position or timestamp.
+        assert!(peer.send(motion("p", 1, 1)));
+        let envelope = control.recv().await.unwrap();
+        assert!(envelope.queued_at() >= before && envelope.queued_at() <= after);
+        assert_eq!(envelope.event, motion("p", 1, 2));
+    }
+
+    #[test]
+    fn current_outbound_never_admits_old_transport_generation() {
+        let (queue, _rx) = InboundQueue::new();
+        let old = queue.peer("p", queue.generation(), Arc::new(AtomicBool::new(false)));
+        assert_eq!(old.with_current_outbound(|| 7), Some(7));
+        queue.invalidate();
+        assert_eq!(
+            old.with_current_outbound(|| panic!("stale outbound invoked")),
+            None::<()>
+        );
+        let current = queue.peer("p", queue.generation(), Arc::new(AtomicBool::new(false)));
+        assert_eq!(current.with_current_outbound(|| 8), Some(8));
     }
 
     #[tokio::test]

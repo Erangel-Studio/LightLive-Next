@@ -22,6 +22,7 @@ import { CONTROL_SCOPE_KM, extractErrorMessage, type CtrlInputEvent } from "../.
 import { LocalPreviewCanvas } from "../../renderer/LocalPreviewCanvas";
 import { WebCodecsCanvas } from "../../renderer/WebCodecsCanvas";
 import { registerControllerFocusRelease, useAppStore } from "../../store/useAppStore";
+import { beginControllerInputDiagnostics } from "./controllerInputDiagnostics";
 import {
   clampUtf8Bytes,
   computeNormalizedCoords,
@@ -29,7 +30,13 @@ import {
 } from "./utils";
 
 type StampedInput = CtrlInputEvent & { shareEpoch: number; roomSessionId: string | null; focusGeneration: number };
+type QueuedInput = { event: StampedInput; enqueuedAtMs: number };
 const MAX_INPUT_QUEUE = 128;
+// Match the native ingress freshness budget for disposable absolute positions.
+const MAX_MOTION_QUEUE_AGE_MS = 100;
+// Never deliver an arbitrarily delayed key/button/wheel edge. Fail closed
+// rather than silently dropping a release and leaving remote state pressed.
+const MAX_RELIABLE_QUEUE_AGE_MS = 500;
 function isRemoteChrome(target: EventTarget | null) {
   return target instanceof Element && Boolean(target.closest("[data-remote-chrome='true']"));
 }
@@ -55,7 +62,9 @@ export function ControllerFocusOverlay({
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const seqRef = useRef(0);
   const inputBlocked = useRef(true);
-  const inputQueue = useRef<StampedInput[]>([]);
+  const inputQueue = useRef<QueuedInput[]>([]);
+  const diagnostics = useRef<ReturnType<typeof beginControllerInputDiagnostics> | null>(null);
+  const drainInputRef = useRef<() => void>(() => {});
   const sending = useRef(false);
   const releaseGeneration = useRef(0);
   const focusPending = useRef(false);
@@ -122,6 +131,11 @@ export function ControllerFocusOverlay({
 
   const blockInput = useCallback(() => {
     inputBlocked.current = true;
+    if (diagnostics.current) {
+      diagnostics.current.active = false;
+      diagnostics.current.cancelledQueued += inputQueue.current.length;
+      diagnostics.current.setDepth(0);
+    }
     inputQueue.current = [];
     ++releaseGeneration.current;
     lockRequested.current = false;
@@ -250,41 +264,79 @@ export function ControllerFocusOverlay({
 
   const drainInput = () => {
     if (sending.current || inputBlocked.current) return;
-    const event = inputQueue.current.shift();
-    if (!event) return;
-    const current = useAppStore.getState().snapshot;
-    if (current.phase !== "active" || current.coord?.control.controlEpoch !== event.controlEpoch ||
-        current.coord?.share.shareEpoch !== event.shareEpoch || current.imgBaseUrl !== event.roomSessionId ||
-        (current.localControl.focusGeneration ?? 0) !== event.focusGeneration ||
-        current.localControl.viewMode !== "l3b_active") {
-      inputQueue.current = [];
-      return;
+    const stats = diagnostics.current;
+    let next: QueuedInput | undefined;
+    // Skip only disposable expired absolute snapshots, preserving all other
+    // input ordering and the existing per-focus generation validation.
+    while ((next = inputQueue.current.shift())) {
+      stats?.setDepth(inputQueue.current.length);
+      const event = next.event;
+      const current = useAppStore.getState().snapshot;
+      if (current.phase !== "active" || current.coord?.control.controlEpoch !== event.controlEpoch ||
+          current.coord?.share.shareEpoch !== event.shareEpoch || current.imgBaseUrl !== event.roomSessionId ||
+          (current.localControl.focusGeneration ?? 0) !== event.focusGeneration ||
+          current.localControl.viewMode !== "l3b_active") {
+        if (stats) stats.cancelledQueued += 1 + inputQueue.current.length;
+        inputQueue.current = [];
+        stats?.setDepth(0);
+        return;
+      }
+      const age = Math.max(0, performance.now() - next.enqueuedAtMs);
+      stats?.queueAge.record(age);
+      if (next.event.kind === "absMove" && age > MAX_MOTION_QUEUE_AGE_MS) {
+        if (stats) stats.staleMotionDropped += 1;
+        continue;
+      }
+      if (age > MAX_RELIABLE_QUEUE_AGE_MS) {
+        if (stats) stats.staleReliableAborts += 1;
+        showToast("远程输入延迟过高，已释放控制聚焦", "warn");
+        void releaseFocus();
+        return;
+      }
+      break;
     }
+    if (!next) return;
+    const event = next.event;
     const generation = releaseGeneration.current;
     sending.current = true;
-    void ipcClient.ctrlSendInput(event).catch((err) => {
+    const startedAtMs = performance.now();
+    void ipcClient.ctrlSendInput(event).then(() => {
+      if (stats) stats.ipcCompleted += 1;
+    }).catch((err) => {
+      if (stats) stats.ipcFailed += 1;
       if (inputBlocked.current || generation !== releaseGeneration.current) return;
       showToast(extractErrorMessage(err), "warn");
       void releaseFocus();
     }).finally(() => {
+      stats?.ipcRoundtrip.record(performance.now() - startedAtMs);
       sending.current = false;
-      drainInput();
+      // An in-flight IPC from an earlier focus must not drain a new grant
+      // through an old releaseFocus closure after the component re-renders.
+      drainInputRef.current();
     });
   };
+  useLayoutEffect(() => { drainInputRef.current = drainInput; });
 
   const sendInput = (event: CtrlInputEvent) => {
     if (inputBlocked.current || !isFocused) return;
     const stamped: StampedInput = { ...event, shareEpoch, roomSessionId: snapshot.imgBaseUrl,
       focusGeneration: snapshot.localControl.focusGeneration ?? 0 };
+    const queued: QueuedInput = { event: stamped, enqueuedAtMs: performance.now() };
     const queue = inputQueue.current;
+    const stats = diagnostics.current;
     // Coalesce only adjacent absolute motion; do not reorder reliable transitions.
-    if (event.kind === "absMove" && queue.at(-1)?.kind === "absMove") queue[queue.length - 1] = stamped;
-    else if (queue.length >= MAX_INPUT_QUEUE) {
+    if (stats) stats.enqueued += 1;
+    if (event.kind === "absMove" && queue.at(-1)?.event.kind === "absMove") {
+      queue[queue.length - 1] = queued;
+      if (stats) stats.coalescedMotion += 1;
+    } else if (queue.length >= MAX_INPUT_QUEUE) {
       // Never silently drop a key/button transition.
+      if (stats) stats.queueOverflowAborts += 1;
       showToast("远程输入拥塞，已释放控制聚焦", "warn");
       void releaseFocus();
       return;
-    } else queue.push(stamped);
+    } else queue.push(queued);
+    stats?.setDepth(queue.length);
     drainInput();
   };
 
@@ -327,6 +379,26 @@ export function ControllerFocusOverlay({
   // Keep DOM focus on active overlay so keyboard events flow immediately
   useLayoutEffect(() => {
     if (isFocused && !explicitlyReleased.current) {
+      const roomSessionId = snapshot.imgBaseUrl;
+      const focusGeneration = snapshot.localControl.focusGeneration ?? 0;
+      const controllerId = snapshot.selfPeerId;
+      const hostId = snapshot.coord?.control.hostPeerId;
+      const isCurrentGrant = () => {
+        const current = useAppStore.getState().snapshot;
+        const coord = current.coord;
+        return Boolean(current.phase === "active" && current.imgBaseUrl === roomSessionId &&
+          controllerId && hostId && current.selfPeerId === controllerId &&
+          coord?.share.status === "active" && coord.share.shareEpoch === shareEpoch &&
+          coord.share.sharerPeerId === hostId && coord.control.hostPeerId === hostId &&
+          coord.control.controllerPeerId === controllerId && coord.control.controlEpoch === controlEpoch &&
+          (coord.control.status === "active" || coord.control.status === "paused") &&
+          (coord.control.grantedScope & CONTROL_SCOPE_KM) !== 0);
+      };
+      diagnostics.current = beginControllerInputDiagnostics(isCurrentGrant, () => {
+        const current = useAppStore.getState().snapshot;
+        return (current.localControl.focusGeneration ?? 0) === focusGeneration &&
+          current.localControl.viewMode === "l3b_active" && current.coord?.control.status === "active";
+      });
       inputBlocked.current = false;
       stageRef.current?.focus();
     } else {

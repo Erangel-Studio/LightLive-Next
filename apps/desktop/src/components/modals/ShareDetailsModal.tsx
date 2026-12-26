@@ -1,6 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { Activity, Copy, Download, RefreshCw, X } from "lucide-react";
 import { ipcClient } from "../../ipc/client";
+import { getVideoRendererLatencyDiagnostics } from "../../renderer/WebCodecsCanvas";
 import { extractErrorMessage } from "../../ipc/types";
 import { useAppStore } from "../../store/useAppStore";
 import { displayVideoFps, encoderName, formatLoss, formatRate } from "../LiveMediaMetrics";
@@ -44,7 +45,9 @@ export function ShareDetailsModal() {
 
   const handleExport = async (mode: "clipboard" | "saveFile") => {
     try {
-      const result = await ipcClient.diagExportSanitized(mode);
+      const share = useAppStore.getState().snapshot.coord?.share;
+      const videoLatency = share?.status === "active" ? getVideoRendererLatencyDiagnostics(share.shareEpoch) : null;
+      const result = await ipcClient.diagExportSanitized(mode, videoLatency);
       if (result === null) return;
       showToast(
         mode === "clipboard"

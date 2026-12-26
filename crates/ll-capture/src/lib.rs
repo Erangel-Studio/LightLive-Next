@@ -7,6 +7,8 @@ mod local_preview;
 pub mod mac_sck;
 pub mod manager;
 pub mod mock;
+#[cfg(any(target_os = "windows", test))]
+mod staging_order;
 #[cfg(target_os = "windows")]
 pub mod win_wgc;
 
