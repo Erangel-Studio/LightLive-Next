@@ -1164,11 +1164,13 @@ impl MediaEnginePort for MediaEngine {
             // machinery. Never display that as actual received resolution/rate.
             let owner = self.share_owner.read().ok().and_then(|g| g.clone());
             if owner.is_none() {
+                summary.encoder_details = None;
                 summary.width = 0;
                 summary.height = 0;
                 summary.fps = 0;
                 summary.bitrate_kbps = 0;
             } else if !self.owner_is_local(owner.as_ref()) {
+                summary.encoder_details = None;
                 let tap = self.video_tap.statistics();
                 summary.width = tap.width;
                 summary.height = tap.height;

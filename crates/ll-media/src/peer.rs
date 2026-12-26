@@ -23,14 +23,16 @@ use libwebrtc::peer_connection_factory::{PeerConnectionFactory, RtcConfiguration
 use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::stats::{
-    IceCandidatePairState, IceCandidateType, IceTransportState, QualityLimitationReason, RtcStats,
+    IceCandidatePairState, IceCandidateType, IceServerTransportProtocol, IceTransportState,
+    OutboundRtpStats, QualityLimitationReason, RtcStats,
 };
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::MediaType;
 use ll_proto::{
-    CtrlRealtimePacket, CtrlReliableMsg, ErrorCode, LlError, MediaEpoch, MediaStatsSummary, PeerId,
-    QualityPresetId,
+    CtrlRealtimePacket, CtrlReliableMsg, EncoderLimitation, ErrorCode, IceAddressKind,
+    IceCandidateKind, IcePortKind, IceRouteProtocol, LlError, MediaEncoderDetails, MediaEpoch,
+    MediaIceRouteDetails, MediaStatsSummary, PeerId, QualityPresetId,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -169,6 +171,7 @@ struct SentVideoRate {
     epoch: u32,
     last: Option<(Instant, u64)>,
     kbps: u32,
+    pair: PairRate,
 }
 
 impl SentVideoRate {
@@ -176,6 +179,7 @@ impl SentVideoRate {
         self.generation = self.generation.wrapping_add(1);
         self.last = None;
         self.kbps = 0;
+        self.pair = PairRate::default();
     }
 
     fn sample(&mut self, generation: u64, epoch: u32, at: Instant, bytes: u64) -> u32 {
@@ -204,6 +208,39 @@ impl SentVideoRate {
         }
         self.last = Some((at, bytes));
         self.kbps
+    }
+}
+
+/// Sample the selected transport's byte rate independently of video payload bytes.
+#[derive(Default)]
+struct PairRate {
+    last: Option<(String, Instant, u64, u64)>,
+    rate: (Option<u32>, Option<u32>),
+}
+
+impl PairRate {
+    fn sample(&mut self, id: &str, at: Instant, tx: u64, rx: u64) -> (Option<u32>, Option<u32>) {
+        self.rate = match self.last.as_ref() {
+            Some((previous_id, previous_at, previous_tx, previous_rx))
+                if previous_id == id && tx >= *previous_tx && rx >= *previous_rx =>
+            {
+                let elapsed = at.saturating_duration_since(*previous_at);
+                if elapsed < Duration::from_millis(100) {
+                    return self.rate;
+                }
+                if elapsed <= Duration::from_secs(5) {
+                    let rate = |bytes: u64| {
+                        Some((bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1000.0).round() as u32)
+                    };
+                    (rate(tx - previous_tx), rate(rx - previous_rx))
+                } else {
+                    (None, None)
+                }
+            }
+            _ => (None, None),
+        };
+        self.last = Some((id.to_owned(), at, tx, rx));
+        self.rate
     }
 }
 
@@ -1262,8 +1299,11 @@ impl PeerSession {
                 .await
                 .ok()?
                 .ok()?;
-            let (connection_type, rtt_ms) = selected_ice_route(&stats);
-            let connection_type = connection_type.to_owned();
+            let outbound = video_outbound(&stats);
+            let mut selected = selected_ice_route_details(&stats);
+            let connection_type = selected.connection_type.to_owned();
+            let rtt_ms = selected.rtt_ms;
+            let encoder_details = outbound.map(|ob| encoder_details(&stats, ob, allocation.as_ref()));
             let mut width = 0u32;
             let mut height = 0u32;
             let mut fps = 0u32;
@@ -1313,8 +1353,15 @@ impl PeerSession {
 
             let bitrate_kbps =
                 if let (Some(generation), Ok(mut rate)) = (generation, sent_rate.lock()) {
-                    if share_epoch.load(Ordering::Acquire) == epoch {
-                        rate.sample(generation, epoch, Instant::now(), video_bytes_sent)
+                    if share_epoch.load(Ordering::Acquire) == epoch && generation == rate.generation {
+                        let at = Instant::now();
+                        if let (Some(id), Some(details)) = (selected.pair_id, selected.details.as_mut()) {
+                            (details.tx_kbps, details.rx_kbps) =
+                                rate.pair.sample(id, at, details.bytes_sent, details.bytes_received);
+                        } else {
+                            rate.pair = PairRate::default();
+                        }
+                        rate.sample(generation, epoch, at, video_bytes_sent)
                     } else {
                         0
                     }
@@ -1340,6 +1387,8 @@ impl PeerSession {
                 rtt_ms,
                 loss_pct,
                 quality_state,
+                ice_route_details: selected.details,
+                encoder_details,
             })
         }
     }
@@ -1395,13 +1444,129 @@ fn apply_allocation_to_sender(
     Ok(())
 }
 
-/// Report the actual ICE route, not every candidate pair that passed a check.
-/// BUNDLE normally has one transport; when multiple are selected, describe the
-/// selected pair carrying the most traffic. Never infer direct/relay from an
-/// unselected candidate, and do not invent a latency when stats are incomplete.
-fn selected_ice_route(stats: &[RtcStats]) -> (&'static str, u32) {
+fn video_outbound(stats: &[RtcStats]) -> Option<&OutboundRtpStats> {
+    stats.iter().filter_map(|s| match s {
+        RtcStats::OutboundRtp(ob) if ob.stream.kind == "video"
+            && (ob.outbound.frame_width > 0 || !ob.outbound.media_source_id.is_empty()) => Some(ob),
+        _ => None,
+    }).max_by_key(|ob| ob.sent.bytes_sent)
+}
+
+fn encoder_details(
+    stats: &[RtcStats],
+    ob: &OutboundRtpStats,
+    allocation: Option<&ViewerBitrateAllocation>,
+) -> MediaEncoderDetails {
+    let source = stats.iter().find_map(|s| match s {
+        RtcStats::MediaSource(src) if src.rtc.id == ob.outbound.media_source_id
+            && src.source.kind == "video" => Some(&src.video),
+        _ => None,
+    });
+    let reason = match ob.outbound.quality_limitation_reason {
+        QualityLimitationReason::None => EncoderLimitation::None,
+        QualityLimitationReason::Cpu => EncoderLimitation::Cpu,
+        QualityLimitationReason::Bandwidth => EncoderLimitation::Bandwidth,
+        QualityLimitationReason::Other => EncoderLimitation::Other,
+    };
+    MediaEncoderDetails {
+        quality_limitation_reason: reason,
+        encoder_target_kbps: positive_kbps(ob.outbound.target_bitrate),
+        sender_allocation_kbps: allocation.map(|alloc| alloc.target_bitrate_kbps),
+        sender_target_fps: allocation.map(|alloc| alloc.target_fps),
+        sender_scale_down: allocation.map(|alloc| alloc.scale_resolution_down_by),
+        source_width: source.map(|src| src.width).filter(|w| *w > 0),
+        source_height: source.map(|src| src.height).filter(|h| *h > 0),
+    }
+}
+
+fn positive_kbps(bps: f64) -> Option<u32> {
+    (bps.is_finite() && bps > 0.0).then(|| (bps / 1000.0).round() as u32)
+}
+
+fn candidate_kind(candidate: Option<IceCandidateType>) -> IceCandidateKind {
+    match candidate {
+        Some(IceCandidateType::Host) => IceCandidateKind::Host,
+        Some(IceCandidateType::Srflx) => IceCandidateKind::Srflx,
+        Some(IceCandidateType::Prflx) => IceCandidateKind::Prflx,
+        Some(IceCandidateType::Relay) => IceCandidateKind::Relay,
+        None => IceCandidateKind::Unknown,
+    }
+}
+
+/// Parse the raw address only inside the collector. No address, hostname or interface is exported.
+fn address_kind(address: &str) -> IceAddressKind {
+    use std::net::IpAddr;
+    match address.split('%').next().unwrap_or(address).parse::<IpAddr>() {
+        Ok(IpAddr::V4(addr)) => {
+            let [a, b, _, _] = addr.octets();
+            if addr.is_unspecified() { IceAddressKind::Unknown }
+            else if addr.is_loopback() { IceAddressKind::Loopback }
+            else if a == 198 && (b == 18 || b == 19) { IceAddressKind::Synthetic }
+            else if a == 100 && (64..=127).contains(&b) { IceAddressKind::CarrierNat }
+            else if addr.is_private() { IceAddressKind::Private }
+            else if addr.is_link_local() { IceAddressKind::LinkLocal }
+            else { IceAddressKind::Public }
+        }
+        Ok(IpAddr::V6(addr)) => {
+            if let Some(mapped) = addr.to_ipv4_mapped() {
+                return address_kind(&mapped.to_string());
+            }
+            let segments = addr.segments();
+            if addr.is_unspecified() { IceAddressKind::Unknown }
+            else if addr.is_loopback() { IceAddressKind::Loopback }
+            else if segments[..3] == [0x2001, 0x0002, 0] { IceAddressKind::Synthetic }
+            else if addr.is_unique_local() { IceAddressKind::Private }
+            else if addr.is_unicast_link_local() { IceAddressKind::LinkLocal }
+            else { IceAddressKind::Public }
+        }
+        _ if address.to_ascii_lowercase().ends_with(".local") => IceAddressKind::Mdns,
+        _ => IceAddressKind::Unknown,
+    }
+}
+
+fn protocol_kind(protocol: &str) -> IceRouteProtocol {
+    match protocol {
+        "udp" => IceRouteProtocol::Udp,
+        "tcp" => IceRouteProtocol::Tcp,
+        "tls" => IceRouteProtocol::Tls,
+        _ => IceRouteProtocol::Unknown,
+    }
+}
+
+fn port_kind(port: i32) -> IcePortKind {
+    match port {
+        3478 => IcePortKind::StunTurn,
+        5349 => IcePortKind::TlsTurn,
+        443 => IcePortKind::Https,
+        80 => IcePortKind::Http,
+        53 => IcePortKind::Dns,
+        1..=65535 => IcePortKind::Other,
+        _ => IcePortKind::Unknown,
+    }
+}
+
+struct SelectedIceRoute<'a> {
+    connection_type: &'static str,
+    rtt_ms: u32,
+    pair_id: Option<&'a str>,
+    details: Option<MediaIceRouteDetails>,
+}
+
+/// Follow the transport actually used by video, if known. Otherwise use the selected pair with
+/// the most traffic (typically the sole BUNDLE transport). Never report a mere successful probe.
+/// A transport ID and candidate-pair ID remain private to this collector.
+fn selected_ice_route_details(stats: &[RtcStats]) -> SelectedIceRoute<'_> {
+    let video_transport = video_outbound(stats)
+        .map(|ob| ob.stream.transport_id.as_str())
+        .filter(|id| !id.is_empty())
+        .or_else(|| stats.iter().filter_map(|s| match s {
+            RtcStats::InboundRtp(ib) if ib.stream.kind == "video" && !ib.stream.transport_id.is_empty() =>
+                Some((ib.inbound.bytes_received, ib.stream.transport_id.as_str())),
+            _ => None,
+        }).max_by_key(|(bytes, _)| *bytes).map(|(_, id)| id));
     let ids: Vec<&str> = stats.iter().filter_map(|s| match s {
         RtcStats::Transport(t) if !t.transport.selected_candidate_pair_id.is_empty()
+            && video_transport.is_none_or(|id| t.rtc.id == id)
             && matches!(t.transport.ice_state, None | Some(IceTransportState::Connected | IceTransportState::Completed)) =>
             Some(t.transport.selected_candidate_pair_id.as_str()),
         _ => None,
@@ -1414,23 +1579,59 @@ fn selected_ice_route(stats: &[RtcStats]) -> (&'static str, u32) {
         p.candidate_pair.bytes_sent.saturating_add(p.candidate_pair.bytes_received),
         p.rtc.id.as_str(),
     ));
-    let Some(pair) = pair else { return ("unknown", 0); };
+    let Some(pair) = pair else {
+        return SelectedIceRoute { connection_type: "unknown", rtt_ms: 0, pair_id: None, details: None };
+    };
     let local = stats.iter().find_map(|s| match s {
-        RtcStats::LocalCandidate(c) if c.rtc.id == pair.candidate_pair.local_candidate_id => c.local_candidate.candidate_type,
+        RtcStats::LocalCandidate(c) if c.rtc.id == pair.candidate_pair.local_candidate_id => Some(&c.local_candidate),
         _ => None,
     });
     let remote = stats.iter().find_map(|s| match s {
-        RtcStats::RemoteCandidate(c) if c.rtc.id == pair.candidate_pair.remote_candidate_id => c.remote_candidate.candidate_type,
+        RtcStats::RemoteCandidate(c) if c.rtc.id == pair.candidate_pair.remote_candidate_id => Some(&c.remote_candidate),
         _ => None,
     });
-    let route = match (local, remote) {
-        (Some(IceCandidateType::Relay), _) | (_, Some(IceCandidateType::Relay)) => "relay",
-        (Some(_), Some(_)) => "direct",
-        _ => "unknown",
+    let local_type = candidate_kind(local.and_then(|c| c.candidate_type));
+    let remote_type = candidate_kind(remote.and_then(|c| c.candidate_type));
+    let local_address_kind = local.map_or(IceAddressKind::Unknown, |c| address_kind(&c.address));
+    let remote_address_kind = remote.map_or(IceAddressKind::Unknown, |c| address_kind(&c.address));
+    let connection_type = match (local_type, remote_type) {
+        (IceCandidateKind::Relay, _) | (_, IceCandidateKind::Relay) => "relay",
+        (IceCandidateKind::Unknown, _) | (_, IceCandidateKind::Unknown) => "unknown",
+        // An apparent host/reflexive candidate on a synthetic TUN address may be
+        // translated or proxied below ICE. Do not promise true P2P for that pair.
+        _ if local_address_kind == IceAddressKind::Synthetic
+            || remote_address_kind == IceAddressKind::Synthetic => "unknown",
+        _ => "direct",
     };
     let rtt = pair.candidate_pair.current_round_trip_time;
     let rtt_ms = if rtt.is_finite() && rtt > 0.0 { (rtt * 1000.0).round() as u32 } else { 0 };
-    (route, rtt_ms)
+    let relay = local.and_then(|c| c.relay_protocol).or_else(|| remote.and_then(|c| c.relay_protocol));
+    let details = MediaIceRouteDetails {
+        local_candidate_type: local_type,
+        remote_candidate_type: remote_type,
+        local_address_kind,
+        remote_address_kind,
+        protocol: local.or(remote).map_or(IceRouteProtocol::Unknown, |c| protocol_kind(&c.protocol)),
+        remote_port_kind: remote.map_or(IcePortKind::Unknown, |c| port_kind(c.port)),
+        relay_protocol: match relay {
+            Some(IceServerTransportProtocol::Udp) => IceRouteProtocol::Udp,
+            Some(IceServerTransportProtocol::Tcp) => IceRouteProtocol::Tcp,
+            Some(IceServerTransportProtocol::Tls) => IceRouteProtocol::Tls,
+            None => IceRouteProtocol::Unknown,
+        },
+        bytes_sent: pair.candidate_pair.bytes_sent,
+        bytes_received: pair.candidate_pair.bytes_received,
+        tx_kbps: None,
+        rx_kbps: None,
+        available_outgoing_kbps: positive_kbps(pair.candidate_pair.available_outgoing_bitrate),
+    };
+    SelectedIceRoute { connection_type, rtt_ms, pair_id: Some(pair.rtc.id.as_str()), details: Some(details) }
+}
+
+#[cfg(test)]
+fn selected_ice_route(stats: &[RtcStats]) -> (&'static str, u32) {
+    let route = selected_ice_route_details(stats);
+    (route.connection_type, route.rtt_ms)
 }
 
 #[cfg(test)]
@@ -1461,6 +1662,102 @@ mod stats_tests {
         // Successful checks alone are not evidence of the selected route.
         stats.remove(0);
         assert_eq!(selected_ice_route(&stats), ("unknown", 0));
+    }
+
+    #[test]
+    fn diagnostic_follows_video_transport_and_exports_only_safe_categories() {
+        let fixtures = serde_json::json!([
+            {"type":"transport","id":"audio","selectedCandidatePairId":"audio-pair","iceState":"connected"},
+            {"type":"transport","id":"video","selectedCandidatePairId":"video-pair","iceState":"connected"},
+            {"type":"candidate-pair","id":"audio-pair","state":"succeeded","localCandidateId":"local-host","remoteCandidateId":"remote-host","bytesSent":90000000,"currentRoundTripTime":0.010},
+            {"type":"candidate-pair","id":"video-pair","state":"succeeded","localCandidateId":"local-turn","remoteCandidateId":"remote-host","bytesSent":32100,"bytesReceived":4300,"availableOutgoingBitrate":5000000,"currentRoundTripTime":0.031},
+            {"type":"local-candidate","id":"local-host","candidateType":"host","address":"192.168.10.77","protocol":"udp"},
+            {"type":"local-candidate","id":"local-turn","candidateType":"relay","address":"203.0.113.42","protocol":"udp","relayProtocol":"udp","url":"turn:private.example:3478","usernameFragment":"secret-ufrag"},
+            {"type":"remote-candidate","id":"remote-host","candidateType":"srflx","address":"198.18.6.18","port":3478,"protocol":"udp","foundation":"secret-foundation"},
+            {"type":"outbound-rtp","id":"video-track","transportId":"video","kind":"video","frameWidth":1152,"frameHeight":744,"bytesSent":1000,"targetBitrate":2500000,"qualityLimitationReason":"bandwidth","mediaSourceId":"screen-source"},
+            {"type":"media-source","id":"screen-source","kind":"video","width":3456,"height":2234}
+        ]);
+        let stats: Vec<RtcStats> = serde_json::from_value(fixtures).unwrap();
+        let route = selected_ice_route_details(&stats);
+        assert_eq!((route.connection_type, route.rtt_ms), ("relay", 31));
+        let details = route.details.unwrap();
+        assert_eq!(details.local_candidate_type, IceCandidateKind::Relay);
+        assert_eq!(details.remote_candidate_type, IceCandidateKind::Srflx);
+        assert_eq!(details.remote_address_kind, IceAddressKind::Synthetic);
+        assert_eq!(details.remote_port_kind, IcePortKind::StunTurn);
+        assert_eq!(details.relay_protocol, IceRouteProtocol::Udp);
+        assert_eq!(details.available_outgoing_kbps, Some(5000));
+        assert_eq!((details.bytes_sent, details.bytes_received), (32100, 4300));
+        let raw = serde_json::to_string(&details).unwrap();
+        for secret in ["192.168.10.77", "203.0.113.42", "198.18.6.18", "private.example", "secret-ufrag", "secret-foundation", "video-pair", "local-turn", "remote-host"] {
+            assert!(!raw.contains(secret), "diagnostic leaked {secret}");
+        }
+        let encoder = encoder_details(&stats, video_outbound(&stats).unwrap(), None);
+        assert_eq!(encoder.quality_limitation_reason, EncoderLimitation::Bandwidth);
+        assert_eq!(encoder.encoder_target_kbps, Some(2500));
+        assert_eq!((encoder.source_width, encoder.source_height), (Some(3456), Some(2234)));
+        assert_eq!(encoder.sender_allocation_kbps, None);
+    }
+
+    #[test]
+    fn old_media_stats_payload_preserves_compatibility() {
+        let value = serde_json::json!({
+            "preset":"ultra_4k60", "connectionType":"direct", "width":1152,"height":744,
+            "fps":58, "bitrateKbps":44, "rttMs":31, "lossPct":0.0, "qualityState":"degraded"
+        });
+        let summary: MediaStatsSummary = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(summary.ice_route_details, None);
+        assert_eq!(summary.encoder_details, None);
+        assert_eq!(serde_json::to_value(summary).unwrap(), value);
+    }
+
+    #[test]
+    fn non_relay_synthetic_candidate_is_not_proof_of_direct_path() {
+        let fixtures = serde_json::json!([
+            {"type":"transport","id":"transport0","selectedCandidatePairId":"pair","iceState":"connected"},
+            {"type":"candidate-pair","id":"pair","state":"succeeded","localCandidateId":"local","remoteCandidateId":"remote","currentRoundTripTime":0.031},
+            {"type":"local-candidate","id":"local","candidateType":"host","address":"198.18.6.18"},
+            {"type":"remote-candidate","id":"remote","candidateType":"srflx","address":"203.0.113.42"}
+        ]);
+        let mut stats: Vec<RtcStats> = serde_json::from_value(fixtures).unwrap();
+        assert_eq!(selected_ice_route(&stats), ("unknown", 31));
+        if let RtcStats::LocalCandidate(c) = &mut stats[2] {
+            c.local_candidate.address = "192.168.1.1".to_owned();
+        }
+        assert_eq!(selected_ice_route(&stats), ("direct", 31));
+        if let RtcStats::RemoteCandidate(c) = &mut stats[3] {
+            c.remote_candidate.address = "2001:2::1".to_owned();
+        }
+        assert_eq!(selected_ice_route(&stats), ("unknown", 31));
+        if let RtcStats::RemoteCandidate(c) = &mut stats[3] {
+            c.remote_candidate.candidate_type = Some(IceCandidateType::Relay);
+        }
+        assert_eq!(selected_ice_route(&stats), ("relay", 31));
+    }
+
+    #[test]
+    fn distinguishes_synthetic_address_classes_without_exposing_values() {
+        assert_eq!(address_kind("2001:2::1"), IceAddressKind::Synthetic);
+        assert_eq!(address_kind("198.19.1.1"), IceAddressKind::Synthetic);
+        assert_eq!(address_kind("::ffff:198.18.0.12"), IceAddressKind::Synthetic);
+        assert_eq!(address_kind("100.64.1.2"), IceAddressKind::CarrierNat);
+        assert_eq!(address_kind("192.168.1.1"), IceAddressKind::Private);
+        assert_eq!(address_kind("fdfe:dcba::1"), IceAddressKind::Private);
+        assert_eq!(address_kind("test.local"), IceAddressKind::Mdns);
+    }
+
+    #[test]
+    fn selected_pair_rate_resets_when_the_pair_or_counter_changes() {
+        let mut r = PairRate::default();
+        let t = Instant::now();
+        assert_eq!(r.sample("first", t, 1000, 1000), (None, None));
+        assert_eq!(r.sample("first", t + Duration::from_secs(1), 126000, 26000), (Some(1000), Some(200)));
+        // A diagnostic query between ticks doesn't reset the sample window.
+        assert_eq!(r.sample("first", t + Duration::from_millis(1050), 126000, 26000), (Some(1000), Some(200)));
+        assert_eq!(r.sample("new", t + Duration::from_secs(2), 5000000, 100), (None, None));
+        assert_eq!(r.sample("new", t + Duration::from_secs(3), 5000001, 200), (Some(0), Some(1)));
+        assert_eq!(r.sample("new", t + Duration::from_secs(4), 1, 1), (None, None));
+        assert_eq!(r.sample("new", t + Duration::from_secs(15), 10000, 10000), (None, None));
     }
 
     #[test]
