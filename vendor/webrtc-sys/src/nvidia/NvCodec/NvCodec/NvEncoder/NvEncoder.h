@@ -152,6 +152,18 @@ class NvEncoder {
                                 bool forceKeyFrame = false,
                                 int* stage = nullptr);
 
+  void EncodeMappedRegisteredResource(std::vector<std::vector<uint8_t>>& vPacket,
+                                      NV_ENC_REGISTERED_PTR registered,
+                                      int width, int height,
+                                      bool forceKeyFrame = false,
+                                      int* stage = nullptr);
+  void UnregisterResource(NV_ENC_REGISTERED_PTR registered);
+  NV_ENC_REGISTERED_PTR RegisterExternalResource(void* resource,
+                                                 NV_ENC_INPUT_RESOURCE_TYPE type,
+                                                 int width, int height,
+                                                 int pitch,
+                                                 NV_ENC_BUFFER_FORMAT format);
+
   /**
    *  @brief  This function to flush the encoder queue.
    *  The encoder might be queuing frames for B picture encoding or lookahead;

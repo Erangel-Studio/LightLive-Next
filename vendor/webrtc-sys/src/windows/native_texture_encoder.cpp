@@ -208,7 +208,7 @@ struct NativeTextureEncoderImpl {
     // Prefer direct NVENC once the shared D3D11 BGRA->NV12 conversion surface
     // is ready. MF remains the fallback when the NVIDIA driver/session is not
     // available.
-    nvenc = nvenc_d3d11_encoder_create(raw_device, width, height, fps, bitrate,
+    nvenc = nvenc_d3d11_encoder_create(raw_device, nv12_texture.Get(), width, height, fps, bitrate,
                                        callback, user_data);
     if (nvenc) return true;
 

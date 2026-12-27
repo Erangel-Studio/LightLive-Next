@@ -15,6 +15,7 @@ struct NvencD3D11Encoder {
   uint32_t width = 0, height = 0, fps = 60, bitrate = 0;
   int32_t last_error = 0;
   int32_t last_stage = 0;
+  NV_ENC_REGISTERED_PTR registered = nullptr;
   uint64_t origin_us = 0;
   bool have_origin = false;
 };
@@ -31,9 +32,9 @@ class NvEncoderD3D11Impl final : public NvEncoder {
 };
 
 extern "C" NvencD3D11Encoder* nvenc_d3d11_encoder_create(
-    void* raw_device, uint32_t width, uint32_t height, uint32_t fps,
+    void* raw_device, void* raw_texture, uint32_t width, uint32_t height, uint32_t fps,
     uint32_t bitrate_bps, NvencD3D11EncodedCallback cb, void* user) {
-  if (!raw_device || width < 2 || height < 2 || (width & 1) || (height & 1) ||
+  if (!raw_device || !raw_texture || width < 2 || height < 2 || (width & 1) || (height & 1) ||
       !cb) return nullptr;
   auto* out = new NvencD3D11Encoder();
   out->device = static_cast<ID3D11Device*>(raw_device);
@@ -62,6 +63,9 @@ extern "C" NvencD3D11Encoder* nvenc_d3d11_encoder_create(
     config.rcParams.averageBitRate = bitrate_bps;
     config.rcParams.maxBitRate = bitrate_bps;
     out->encoder->CreateEncoder(&init);
+    out->registered = out->encoder->RegisterExternalResource(
+        raw_texture, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, width, height, 0,
+        NV_ENC_BUFFER_FORMAT_NV12);
     return out;
   } catch (const NVENCException& e) {
     out->last_error = static_cast<int32_t>(e.getErrorCode());
@@ -77,10 +81,9 @@ extern "C" bool nvenc_d3d11_encoder_submit(
   if (!encoder || !encoder->encoder || !texture) return false;
   try {
     std::vector<std::vector<uint8_t>> packets;
-    encoder->encoder->EncodeRegisteredResource(
-        packets, texture, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
-        static_cast<int>(encoder->width), static_cast<int>(encoder->height), 0,
-        NV_ENC_BUFFER_FORMAT_NV12, force_keyframe, &encoder->last_stage);
+    encoder->encoder->EncodeMappedRegisteredResource(
+        packets, encoder->registered, static_cast<int>(encoder->width),
+        static_cast<int>(encoder->height), force_keyframe, &encoder->last_stage);
     if (!encoder->have_origin) {
       encoder->origin_us = timestamp_us;
       encoder->have_origin = true;
@@ -110,6 +113,10 @@ extern "C" int32_t nvenc_d3d11_encoder_stage(NvencD3D11Encoder* encoder) {
 
 extern "C" void nvenc_d3d11_encoder_destroy(NvencD3D11Encoder* encoder) {
   if (!encoder) return;
+  if (encoder->encoder && encoder->registered) {
+    try { encoder->encoder->UnregisterResource(encoder->registered); }
+    catch (...) { }
+  }
   encoder->encoder.reset();
   if (encoder->device) encoder->device->Release();
   delete encoder;

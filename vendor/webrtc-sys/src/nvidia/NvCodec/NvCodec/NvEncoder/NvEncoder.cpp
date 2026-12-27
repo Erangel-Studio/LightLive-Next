@@ -571,6 +571,48 @@ void NvEncoder::EncodeRegisteredResource(
   NVENC_API_CALL(m_nvenc.nvEncUnregisterResource(m_hEncoder, registered));
 }
 
+void NvEncoder::EncodeMappedRegisteredResource(
+    std::vector<std::vector<uint8_t>>& vPacket,
+    NV_ENC_REGISTERED_PTR registered, int width, int height,
+    bool forceKeyFrame, int* stage) {
+  vPacket.clear();
+  if (!IsHWEncoderInitialized() || !registered) {
+    NVENC_THROW_ERROR("Invalid registered input resource", NV_ENC_ERR_INVALID_PARAM);
+  }
+  NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+  map.registeredResource = registered;
+  if (stage) *stage = 2;
+  NVENC_API_CALL(m_nvenc.nvEncMapInputResource(m_hEncoder, &map));
+  NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
+  if (forceKeyFrame) params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
+  params.bufferFmt = map.mappedBufferFmt;
+  const uint32_t buffer_index = m_iToSend % m_nEncoderBuffer;
+  if (stage) *stage = 3;
+  const NVENCSTATUS status =
+      DoEncode(map.mappedResource, m_vBitstreamOutputBuffer[buffer_index], &params);
+  if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
+    ++m_iToSend;
+    GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
+  } else {
+    m_nvenc.nvEncUnmapInputResource(m_hEncoder, map.mappedResource);
+    NVENC_THROW_ERROR("nvEncEncodePicture API failed", status);
+  }
+  if (stage) *stage = 4;
+  NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(m_hEncoder, map.mappedResource));
+}
+
+void NvEncoder::UnregisterResource(NV_ENC_REGISTERED_PTR registered) {
+  if (registered && m_hEncoder)
+    NVENC_API_CALL(m_nvenc.nvEncUnregisterResource(m_hEncoder, registered));
+}
+
+NV_ENC_REGISTERED_PTR NvEncoder::RegisterExternalResource(
+    void* resource, NV_ENC_INPUT_RESOURCE_TYPE type, int width, int height,
+    int pitch, NV_ENC_BUFFER_FORMAT format) {
+  return RegisterResource(resource, type, width, height, pitch, format,
+                          NV_ENC_INPUT_IMAGE);
+}
+
 void NvEncoder::RunMotionEstimation(std::vector<uint8_t>& mvData) {
   if (!m_hEncoder) {
     NVENC_THROW_ERROR("Encoder Initialization failed",
@@ -625,7 +667,8 @@ NVENCSTATUS NvEncoder::DoEncode(NV_ENC_INPUT_PTR inputBuffer,
   picParams.version = NV_ENC_PIC_PARAMS_VER;
   picParams.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
   picParams.inputBuffer = inputBuffer;
-  picParams.bufferFmt = GetPixelFormat();
+  if (picParams.bufferFmt == NV_ENC_BUFFER_FORMAT_UNDEFINED)
+    picParams.bufferFmt = GetPixelFormat();
   picParams.inputWidth = GetEncodeWidth();
   picParams.inputHeight = GetEncodeHeight();
   picParams.outputBitstream = outputBuffer;
