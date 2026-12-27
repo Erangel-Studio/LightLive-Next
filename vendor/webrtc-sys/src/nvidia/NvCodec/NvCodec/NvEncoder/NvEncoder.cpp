@@ -591,6 +591,9 @@ void NvEncoder::EncodeMappedRegisteredResource(
   const NVENCSTATUS status =
       DoEncode(map.mappedResource, m_vBitstreamOutputBuffer[buffer_index], &params);
   if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
+    // GetEncodedPacket performs the standard completion wait, bitstream lock,
+    // unlock, and mapped-resource cleanup through this slot.
+    m_vMappedInputBuffers[buffer_index] = map.mappedResource;
     ++m_iToSend;
     GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
   } else {
@@ -598,7 +601,6 @@ void NvEncoder::EncodeMappedRegisteredResource(
     NVENC_THROW_ERROR("nvEncEncodePicture API failed", status);
   }
   if (stage) *stage = 4;
-  NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(m_hEncoder, map.mappedResource));
 }
 
 void NvEncoder::UnregisterResource(NV_ENC_REGISTERED_PTR registered) {
