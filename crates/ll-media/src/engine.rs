@@ -14,7 +14,7 @@ use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::peer_connection_factory::{
     ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
 };
-use libwebrtc::video_frame::VideoFrame;
+use libwebrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame, VideoFrame};
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use ll_proto::{
@@ -29,8 +29,8 @@ use crate::chat_dc::{encode_text_message, prepare_image_transfer, ChatDcSession}
 use crate::latency::{EncoderCapabilities, EncoderFallbackChain, LowLatencyConfig};
 use crate::peer::{
     now_unix_ms, ControlSender, ControlTransportStats, DiagnosticProvider,
-    DiagnosticResponseHandler, IceCandidatePayload, OutboundSignal, PeerSession,
-    PeerSessionParams, RemoteAudioCallback, RoomMediaAuth,
+    DiagnosticResponseHandler, IceCandidatePayload, OutboundSignal, PeerSession, PeerSessionParams,
+    RemoteAudioCallback, RoomMediaAuth,
 };
 use crate::video::{needs_turn_refresh, VideoTapHandle};
 use ll_proto::VideoEncoderPreference;
@@ -707,6 +707,74 @@ impl MediaEngine {
             Some(src) => src.capture_frame(frame),
             None => false,
         }
+    }
+
+    /// Injects an already encoded H.264 access unit into the screen track.
+    ///
+    /// This is the production path for a native Windows hardware encoder. It
+    /// avoids rebuilding an I420 `VideoFrame` after Media Foundation has
+    /// produced the compressed access unit. The caller must pass Annex-B NAL
+    /// units and mark IDR access units as key frames.
+    pub fn push_encoded_h264_frame(
+        &self,
+        width: u32,
+        height: u32,
+        payload: &[u8],
+        timestamp_us: u64,
+        keyframe: bool,
+    ) -> bool {
+        if width < 2 || height < 2 || width > 8192 || height > 8192 || payload.is_empty() {
+            return false;
+        }
+        let Ok(owner) = self.share_owner.read() else {
+            return false;
+        };
+        if !self.local_share_allowed.load(Ordering::Acquire) || !self.owner_is_local(owner.as_ref())
+        {
+            return false;
+        }
+        let source = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|r| r.video_source.clone());
+        let Some(source) = source else {
+            return false;
+        };
+        source.capture_encoded_frame(&EncodedVideoFrame {
+            codec: EncodedVideoCodec::H264,
+            payload,
+            timestamp_us: timestamp_us as i64,
+            frame_type: if keyframe {
+                EncodedFrameType::Key
+            } else {
+                EncodedFrameType::Delta
+            },
+            resolution: VideoResolution { width, height },
+            frame_metadata: None,
+        })
+    }
+
+    /// Polls feedback raised by the pre-encoded sender. Capture workers use this
+    /// before submitting a native texture so PLI/FIR and receiver bitrate changes
+    /// reach the upstream hardware encoder without rebuilding a CPU frame.
+    pub fn take_native_encode_feedback(&self) -> (bool, Option<(u32, u32)>) {
+        let source = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|runtime| runtime.video_source.clone());
+        let Some(source) = source else {
+            return (false, None);
+        };
+        let keyframe = source.take_keyframe_request();
+        let rate = source.take_rate_control_request().map(|request| {
+            (
+                request.target_bitrate_bps.min(u64::from(u32::MAX)) as u32,
+                request.framerate_fps.clamp(1.0, f64::from(u32::MAX)) as u32,
+            )
+        });
+        (keyframe, rate)
     }
 
     /// Converts a top-down 32-bit BGRA frame (Windows GDI / macOS CGImage) to I420 via `libyuv`

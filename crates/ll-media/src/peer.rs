@@ -2739,6 +2739,9 @@ fn encoder_details(
     } else {
         EncoderImplementationKind::Other
     };
+    let native_input = implementation.contains("pre-encoded")
+        || implementation.contains("passthrough")
+        || implementation.contains("native_texture");
     MediaEncoderDetails {
         quality_limitation_reason: reason,
         encoder_implementation: Some(encoder_implementation),
@@ -2757,6 +2760,13 @@ fn encoder_details(
         encoded_fps: None,
         mean_encode_ms: None,
         fps_below_target: None,
+        input_path: Some(if native_input {
+            "d3d11_nv12".to_owned()
+        } else {
+            "cpu_i420".to_owned()
+        }),
+        fallback_active: Some(!native_input),
+        fallback_reason: (!native_input).then_some("gpu_texture_input_unavailable".to_owned()),
     }
 }
 

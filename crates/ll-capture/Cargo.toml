@@ -9,6 +9,7 @@ async-trait = { workspace = true }
 ll-proto = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+webrtc-sys = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [

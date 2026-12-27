@@ -29,8 +29,12 @@ const CAPTURE_BUFFER_COUNT: usize = 6;
 // allowing unbounded live-audio latency. Older values (3/4) caused frequent
 // device starvation when the UI or WebRTC worker was briefly descheduled.
 const PLAYBACK_BUFFER_COUNT: usize = 6;
-const PLAYBACK_HANDOFF_CAPACITY: usize = 8;
-const MAX_PLAYBACK_FRAME_AGE: Duration = Duration::from_millis(40);
+// Keep enough bounded slack for a short scheduler/CPU burst. The waveOut
+// device already has up to 60 ms queued, so a 40 ms wall-clock age rejected
+// frames that were still valid on the device timeline and replaced them with
+// silence. 120 ms remains bounded while preventing that false-stale path.
+const PLAYBACK_HANDOFF_CAPACITY: usize = 16;
+const MAX_PLAYBACK_FRAME_AGE: Duration = Duration::from_millis(120);
 const PLAYBACK_WAIT_MS: u32 = 10;
 
 type Hwavein = *mut c_void;
@@ -1022,18 +1026,18 @@ mod tests {
     fn output_handoff_preserves_freshest_bounded_frames() {
         let queue = PlaybackHandoff::default();
         let base = Instant::now();
-        for n in 1..=10 {
+        for n in 1..=18 {
             queue.push([n; AUDIO_FRAME_SAMPLES], base);
         }
         assert_eq!(queue.drop_counts(), [2, 0, 0]);
-        for n in 3..=10 {
+        for n in 3..=18 {
             assert_eq!(queue.pop_fresh(base), Some([n; AUDIO_FRAME_SAMPLES]));
         }
         assert_eq!(queue.pop_fresh(base), None);
         queue.push([1; AUDIO_FRAME_SAMPLES], base);
-        queue.push([2; AUDIO_FRAME_SAMPLES], base + Duration::from_millis(50));
+        queue.push([2; AUDIO_FRAME_SAMPLES], base + Duration::from_millis(150));
         assert_eq!(
-            queue.pop_fresh(base + Duration::from_millis(50)),
+            queue.pop_fresh(base + Duration::from_millis(150)),
             Some([2; AUDIO_FRAME_SAMPLES])
         );
         assert_eq!(queue.drop_counts(), [2, 0, 1]);

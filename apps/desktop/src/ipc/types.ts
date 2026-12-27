@@ -388,6 +388,9 @@ export interface MediaEncoderDetails {
   encoderTargetKbps?: number | null;
   senderScaleDown?: number | null;
   fpsBelowTarget?: boolean;
+  inputPath?: "d3d11_nv12" | "cpu_i420" | "unknown" | string | null;
+  fallbackActive?: boolean | null;
+  fallbackReason?: string | null;
 }
 
 /** Metrics for one selected peer's microphone voice track, never a screen-audio total. */

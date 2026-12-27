@@ -159,6 +159,7 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=ws2_32");
             println!("cargo:rustc-link-lib=dylib=strmiids");
             println!("cargo:rustc-link-lib=dylib=d3d11");
+            println!("cargo:rustc-link-lib=dylib=dxguid");
             println!("cargo:rustc-link-lib=dylib=gdi32");
             println!("cargo:rustc-link-lib=dylib=dxgi");
             println!("cargo:rustc-link-lib=dylib=dwmapi");
@@ -173,6 +174,11 @@ fn main() {
                 &mut builder,
                 &mut rerun_files,
                 "src/windows/mf_h264_encoder_factory.cpp",
+            );
+            add_file(
+                &mut builder,
+                &mut rerun_files,
+                "src/windows/native_texture_encoder.cpp",
             );
             builder
                 //.include("./vaapi-windows/DirectX-Headers-1.0/include")

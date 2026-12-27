@@ -17,7 +17,8 @@ mod graphics;
 use tracing::warn;
 
 use crate::backend::{
-    CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, FrameCallback,
+    CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, EncodeFeedbackCallback,
+    EncodedFrameCallback, FrameCallback,
 };
 
 // WGC sends a native Closed event for the exact GraphicsCaptureItem, checked
@@ -243,6 +244,8 @@ impl Drop for ActiveWinCapture {
 pub struct WinWgcBackend {
     active: Mutex<Option<ActiveWinCapture>>,
     frame_tap: Mutex<Option<WgcFrameTap>>,
+    encoded_callback: Mutex<Option<EncodedFrameCallback>>,
+    feedback_callback: Mutex<Option<EncodeFeedbackCallback>>,
 }
 
 impl WinWgcBackend {
@@ -250,6 +253,8 @@ impl WinWgcBackend {
         Self {
             active: Mutex::new(None),
             frame_tap: Mutex::new(None),
+            encoded_callback: Mutex::new(None),
+            feedback_callback: Mutex::new(None),
         }
     }
 
@@ -354,6 +359,18 @@ impl CaptureOsBackend for WinWgcBackend {
         Ok(sources)
     }
 
+    fn set_encoded_frame_callback(&self, callback: Option<EncodedFrameCallback>) {
+        if let Ok(mut guard) = self.encoded_callback.lock() {
+            *guard = callback;
+        }
+    }
+
+    fn set_encode_feedback_callback(&self, callback: Option<EncodeFeedbackCallback>) {
+        if let Ok(mut guard) = self.feedback_callback.lock() {
+            *guard = callback;
+        }
+    }
+
     async fn start_capture(
         &self,
         source_kind: ShareSourceKind,
@@ -388,6 +405,8 @@ impl CaptureOsBackend for WinWgcBackend {
         })?;
         let is_window = matches!(source.kind, ShareSourceKind::Window);
         let tap = self.frame_tap.lock().ok().and_then(|g| g.clone());
+        let encoded_callback = self.encoded_callback.lock().ok().and_then(|g| g.clone());
+        let feedback_callback = self.feedback_callback.lock().ok().and_then(|g| g.clone());
         let stop_flag = Arc::new(AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop_flag);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), LlError>>();
@@ -400,7 +419,13 @@ impl CaptureOsBackend for WinWgcBackend {
             let mut capture = if tap.is_some() {
                 None
             } else {
-                match graphics::WgcCapture::start(is_window, handle_id as *mut c_void) {
+                match graphics::WgcCapture::start(
+                    is_window,
+                    handle_id as *mut c_void,
+                    preset,
+                    encoded_callback.clone(),
+                    feedback_callback.clone(),
+                ) {
                     Ok(capture) => Some(capture),
                     Err(err) => {
                         if let Some(tx) = ready.take() {
@@ -445,6 +470,9 @@ impl CaptureOsBackend for WinWgcBackend {
                         .expect("WGC native stream")
                         .next_frame(preset)
                 };
+                if let Some(capture) = capture.as_mut() {
+                    capture.poll_encoder();
+                }
                 let result = if capture.as_ref().is_some_and(|c| c.is_closed()) {
                     Err(LlError::with_detail(
                         ErrorCode::InvalidState,
@@ -464,7 +492,15 @@ impl CaptureOsBackend for WinWgcBackend {
                             on_frame(frame);
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if capture.as_mut().is_some_and(|c| c.take_encoded_ready()) {
+                            if let Some(tx) = ready.take() {
+                                if tx.send(Ok(())).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     Err(err) => {
                         warn!(error=%err,"Windows Graphics Capture stopped");
                         if let Some(tx) = ready.take() {

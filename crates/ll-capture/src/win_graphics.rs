@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tracing::{info, warn};
 use windows::core::{factory, Interface};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Graphics::Capture::{
@@ -21,7 +22,10 @@ use windows::Win32::System::WinRT::{
     RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
 };
 
-use crate::backend::{fit_dimensions_to_preset, CapturedRawFrame, RawFrameFormat};
+use crate::backend::{
+    fit_dimensions_to_preset, CapturedEncodedFrame, CapturedRawFrame, EncodeFeedbackCallback,
+    EncodedFrameCallback, RawFrameFormat,
+};
 use crate::staging_order::StagingOrder;
 use ll_proto::{ErrorCode, LlError, QualityPresetId};
 
@@ -77,6 +81,102 @@ struct StagingTextures {
     order: StagingOrder,
 }
 
+struct NativeTextureEncoder {
+    raw: *mut c_void,
+    _callback: Box<EncodedFrameCallback>,
+    bitrate_bps: u32,
+}
+
+impl NativeTextureEncoder {
+    fn new(
+        device: &ID3D11Device,
+        input_width: u32,
+        input_height: u32,
+        width: u32,
+        height: u32,
+        preset: QualityPresetId,
+        callback: EncodedFrameCallback,
+    ) -> Option<Self> {
+        unsafe extern "C" fn on_encoded(
+            user: *mut c_void,
+            width: u32,
+            height: u32,
+            data: *const u8,
+            len: usize,
+            timestamp_us: u64,
+            keyframe: bool,
+        ) {
+            if user.is_null() || data.is_null() || len == 0 {
+                return;
+            }
+            let callback = unsafe { &*(user as *const EncodedFrameCallback) };
+            let payload = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+            callback(CapturedEncodedFrame {
+                width,
+                height,
+                timestamp_us,
+                keyframe,
+                annex_b: payload,
+            });
+        }
+
+        let spec = preset.spec();
+        let bitrate_bps = spec.max_bitrate_kbps.saturating_mul(1000);
+        let mut callback = Box::new(callback);
+        let raw = unsafe {
+            webrtc_sys::native_texture_encoder::native_texture_encoder_create(
+                device.as_raw(),
+                input_width,
+                input_height,
+                width,
+                height,
+                spec.fps,
+                bitrate_bps,
+                Some(on_encoded),
+                (&mut *callback as *mut EncodedFrameCallback).cast(),
+            )
+        };
+        (!raw.is_null()).then_some(Self {
+            raw,
+            _callback: callback,
+            bitrate_bps,
+        })
+    }
+
+    fn submit(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        timestamp_us: u64,
+        force_keyframe: bool,
+        bitrate_bps: u32,
+    ) -> bool {
+        self.bitrate_bps = bitrate_bps;
+        unsafe {
+            webrtc_sys::native_texture_encoder::native_texture_encoder_submit(
+                self.raw,
+                texture.as_raw(),
+                timestamp_us,
+                force_keyframe,
+                self.bitrate_bps,
+            )
+        }
+    }
+
+    fn poll(&self) -> bool {
+        unsafe { webrtc_sys::native_texture_encoder::native_texture_encoder_poll(self.raw) }
+    }
+
+    fn error(&self) -> i32 {
+        unsafe { webrtc_sys::native_texture_encoder::native_texture_encoder_error(self.raw) }
+    }
+}
+
+impl Drop for NativeTextureEncoder {
+    fn drop(&mut self) {
+        unsafe { webrtc_sys::native_texture_encoder::native_texture_encoder_destroy(self.raw) };
+    }
+}
+
 pub(super) struct WgcCapture {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
@@ -88,11 +188,21 @@ pub(super) struct WgcCapture {
     device: IDirect3DDevice,
     size: SizeInt32,
     staging: Option<StagingTextures>,
+    encoder: Option<NativeTextureEncoder>,
+    feedback_callback: Option<EncodeFeedbackCallback>,
+    encoded_since_poll: bool,
+    native_encoder_failures: u32,
     _apartment: Apartment,
 }
 
 impl WgcCapture {
-    pub(super) fn start(window: bool, handle: *mut c_void) -> Result<Self, LlError> {
+    pub(super) fn start(
+        window: bool,
+        handle: *mut c_void,
+        preset: QualityPresetId,
+        encoded_callback: Option<EncodedFrameCallback>,
+        feedback_callback: Option<EncodeFeedbackCallback>,
+    ) -> Result<Self, LlError> {
         let apartment = Apartment::new()?;
         if !GraphicsCaptureSession::IsSupported().map_err(|e| error("check support", e))? {
             return Err(LlError::with_detail(
@@ -161,6 +271,29 @@ impl WgcCapture {
             }))
             .map_err(|e| error("source closure callback", e))?;
         // Never disable Windows' default capture border or user permission mechanisms.
+        let (width, height) =
+            fit_dimensions_to_preset(size.Width as u32, size.Height as u32, preset);
+        let encoder = encoded_callback.and_then(|callback| {
+            let encoder =
+                NativeTextureEncoder::new(
+                    &native_device,
+                    size.Width as u32,
+                    size.Height as u32,
+                    width,
+                    height,
+                    preset,
+                    callback,
+                );
+            if encoder.is_some() {
+                info!(width, height, "WGC native D3D11 texture encoder enabled");
+            } else {
+                warn!(
+                    width,
+                    height, "WGC native texture encoder unavailable, using CPU readback fallback"
+                );
+            }
+            encoder
+        });
         let ret = Self {
             item,
             pool,
@@ -172,6 +305,10 @@ impl WgcCapture {
             device,
             size,
             staging: None,
+            encoder,
+            feedback_callback,
+            encoded_since_poll: false,
+            native_encoder_failures: 0,
             _apartment: apartment,
         };
         ret.session.StartCapture().map_err(|e| error("start", e))?;
@@ -180,6 +317,27 @@ impl WgcCapture {
 
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take_encoded_ready(&mut self) -> bool {
+        let ready = self.encoded_since_poll;
+        self.encoded_since_poll = false;
+        ready
+    }
+
+    pub(super) fn poll_encoder(&mut self) -> bool {
+        let Some(encoder) = self.encoder.as_ref() else {
+            return false;
+        };
+        let ready = encoder.poll();
+        if !ready {
+            let code = encoder.error();
+            if code != 0 {
+                warn!(hresult = code, "native texture encoder reported an error");
+            }
+        }
+        self.encoded_since_poll |= ready;
+        ready
     }
 
     pub(super) fn next_frame(
@@ -311,6 +469,27 @@ impl WgcCapture {
         let timestamp_us =
             (u64::try_from(capture_ticks).map_err(|_| LlError::new(ErrorCode::InvalidState))? / 10)
                 .max(1);
+        if let Some(encoder) = self.encoder.as_mut() {
+            let (force_keyframe, rate) = self
+                .feedback_callback
+                .as_ref()
+                .map(|callback| callback())
+                .unwrap_or((false, None));
+            let bitrate_bps = rate.map(|(bitrate, _)| bitrate).unwrap_or(encoder.bitrate_bps);
+            if encoder.submit(&texture, timestamp_us, force_keyframe, bitrate_bps) {
+                self.native_encoder_failures = 0;
+                self.encoded_since_poll = true;
+                let _ = frame.Close();
+                return Ok(());
+            }
+            self.native_encoder_failures = self.native_encoder_failures.saturating_add(1);
+            if self.native_encoder_failures == 1 || self.native_encoder_failures % 30 == 0 {
+                warn!(
+                    failures = self.native_encoder_failures,
+                    "WGC native texture encoder failed for a frame; retrying GPU path and using CPU fallback for this frame"
+                );
+            }
+        }
         let state = self.staging.as_mut().expect("created staging");
         let index = state.order.stage(timestamp_us);
         unsafe { self.context.CopyResource(&state.textures[index], &texture) };

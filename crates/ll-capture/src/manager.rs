@@ -11,7 +11,8 @@ use ll_proto::{
 
 use crate::anti_mirror::is_window_mostly_on_display;
 use crate::backend::{
-    CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, FrameCallback,
+    CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, EncodeFeedbackCallback,
+    EncodedFrameCallback, FrameCallback,
 };
 
 #[cfg(target_os = "macos")]
@@ -32,6 +33,8 @@ struct ManagerState {
     generation: u64,
     local_preview: crate::local_preview::LocalPreview,
     frame_callback: Option<FrameCallback>,
+    encoded_frame_callback: Option<EncodedFrameCallback>,
+    native_encoded_active: bool,
     event_callback: Option<CaptureEventCallback>,
 }
 
@@ -132,6 +135,16 @@ impl<B: CaptureOsBackend> CaptureManager<B> {
         }
     }
 
+    pub fn set_encoded_frame_callback(&self, cb: Option<EncodedFrameCallback>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.encoded_frame_callback = cb;
+        }
+    }
+
+    pub fn set_encode_feedback_callback(&self, cb: Option<EncodeFeedbackCallback>) {
+        self.backend.set_encode_feedback_callback(cb);
+    }
+
     /// Registers or clears the callback receiving capture lifecycle events (e.g., `SourceClosed`).
     pub fn set_event_callback(&self, cb: Option<CaptureEventCallback>) {
         if let Ok(mut guard) = self.state.write() {
@@ -196,12 +209,20 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         let state_for_frame = Arc::clone(&self.state);
         let pending_frame = Arc::new(StdMutex::new(None));
         let pending_cb = Arc::clone(&pending_frame);
+        let pending_encoded_frame = Arc::new(StdMutex::new(None));
+        let pending_encoded_cb = Arc::clone(&pending_encoded_frame);
         let initialized = Arc::new(AtomicBool::new(false));
         let initialized_cb = Arc::clone(&initialized);
         let on_frame: FrameCallback = Arc::new(move |frame: CapturedRawFrame| {
             let cb = state_for_frame.write().ok().and_then(|mut g| {
                 if g.generation == generation {
                     g.local_preview.accept(&frame);
+                    if g.native_encoded_active {
+                        // A raw frame after an encoded frame means the native
+                        // encoder fell back. Re-open the raw compatibility path
+                        // and keep the transition observable to the caller.
+                        g.native_encoded_active = false;
+                    }
                     g.frame_callback.clone()
                 } else {
                     None
@@ -214,6 +235,30 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
                 if let Ok(mut pending) = pending_cb.lock() {
                     *pending = Some(frame);
                 }
+            }
+        });
+
+        let state_for_encoded = Arc::clone(&self.state);
+        let initialized_for_encoded = Arc::clone(&initialized);
+        let on_encoded: EncodedFrameCallback = Arc::new(move |frame| {
+            let mut guard = match state_for_encoded.write() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+            if guard.generation != generation {
+                drop(guard);
+                if !initialized_for_encoded.load(Ordering::Acquire) {
+                    if let Ok(mut pending) = pending_encoded_cb.lock() {
+                        *pending = Some(frame);
+                    }
+                }
+                return;
+            }
+            guard.native_encoded_active = true;
+            let callback = guard.encoded_frame_callback.clone();
+            drop(guard);
+            if let Some(callback) = callback {
+                callback(frame);
             }
         });
 
@@ -241,6 +286,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
                             guard.active_source = None;
                             guard.active_preset = None;
                             guard.generation = 0;
+                            guard.native_encoded_active = false;
                             guard.local_preview.clear();
                         }
                         guard.cached_sources.retain(|s| s.id != *closed_id);
@@ -253,10 +299,19 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
             }
         });
 
-        let source = self
+        self.backend.set_encoded_frame_callback(Some(on_encoded));
+        let source = match self
             .backend
             .start_capture(source_kind, source_id, preset, on_frame, on_event)
-            .await?;
+            .await
+        {
+            Ok(source) => source,
+            Err(error) => {
+                self.backend.set_encoded_frame_callback(None);
+                self.backend.set_encode_feedback_callback(None);
+                return Err(error);
+            }
+        };
 
         let mut guard = self.state.write().map_err(|_| {
             LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned")
@@ -272,10 +327,15 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
             ));
         }
         guard.generation = generation;
+        guard.native_encoded_active = false;
         guard.local_preview.prepare();
         let startup = pending_frame.lock().ok().and_then(|mut g| g.take());
+        let startup_encoded = pending_encoded_frame.lock().ok().and_then(|mut g| g.take());
         if let Some(frame) = startup.as_ref() {
             guard.local_preview.accept(frame);
+        }
+        if startup_encoded.is_some() {
+            guard.native_encoded_active = true;
         }
         guard.active_source = Some(source.clone());
         guard.active_preset = Some(preset);
@@ -291,8 +351,12 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
 
         initialized.store(true, Ordering::Release);
         let cb = guard.frame_callback.clone();
+        let encoded_cb = guard.encoded_frame_callback.clone();
         drop(guard);
         if let (Some(callback), Some(frame)) = (cb, startup) {
+            callback(frame);
+        }
+        if let (Some(callback), Some(frame)) = (encoded_cb, startup_encoded) {
             callback(frame);
         }
         Ok(source)
@@ -303,9 +367,12 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         // Invalidate before asynchronous OS teardown so no late frame is delivered.
         if let Ok(mut guard) = self.state.write() {
             guard.generation = 0;
+            guard.native_encoded_active = false;
             guard.local_preview.clear();
         }
         self.backend.stop_capture().await?;
+        self.backend.set_encoded_frame_callback(None);
+        self.backend.set_encode_feedback_callback(None);
         let mut guard = self.state.write().map_err(|_| {
             LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned")
         })?;

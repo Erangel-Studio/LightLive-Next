@@ -705,6 +705,20 @@ impl AppRuntime {
                     );
                 }
             })));
+            let engine_for_encoded = Arc::clone(&engine);
+            cap_mgr.set_encoded_frame_callback(Some(Arc::new(move |frame| {
+                let _ = engine_for_encoded.push_encoded_h264_frame(
+                    frame.width,
+                    frame.height,
+                    &frame.annex_b,
+                    frame.timestamp_us,
+                    frame.keyframe,
+                );
+            })));
+            let engine_for_feedback = Arc::clone(engine);
+            cap_mgr.set_encode_feedback_callback(Some(Arc::new(move || {
+                engine_for_feedback.take_native_encode_feedback()
+            })));
         }
         let signaling_base_url = if enable_os_hooks {
             Some(

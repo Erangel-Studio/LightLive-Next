@@ -807,6 +807,17 @@ pub struct MediaEncoderDetails {
     /// A target shortfall is informative even if a static desktop sends few frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps_below_target: Option<bool>,
+    /// Describes whether frames reach the encoder through a native GPU path.
+    /// `cpu_i420` means the compatibility path performs a CPU readback and
+    /// color conversion before encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_path: Option<String>,
+    /// True when the requested 4K60 path is running through a compatibility
+    /// fallback. The reason is intentionally allowlisted and diagnostic-safe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

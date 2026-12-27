@@ -25,6 +25,17 @@ pub struct CapturedRawFrame {
     pub i420_or_bgra: Vec<u8>,
 }
 
+/// An encoded H.264 access unit from a native GPU capture/encoder path.
+/// This bypasses the CPU I420 bridge while preserving raw-frame fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedEncodedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_us: u64,
+    pub keyframe: bool,
+    pub annex_b: Vec<u8>,
+}
+
 impl CapturedRawFrame {
     /// Expected tight buffer size in bytes for the frame dimensions and format.
     pub fn expected_byte_len(&self) -> usize {
@@ -45,6 +56,10 @@ pub enum CaptureEvent {
 
 /// Callback invoked for each captured raw video frame.
 pub type FrameCallback = Arc<dyn Fn(CapturedRawFrame) + Send + Sync>;
+
+/// Callback invoked for an H.264 access unit produced directly from a native capture texture.
+pub type EncodedFrameCallback = Arc<dyn Fn(CapturedEncodedFrame) + Send + Sync>;
+pub type EncodeFeedbackCallback = Arc<dyn Fn() -> (bool, Option<(u32, u32)>) + Send + Sync>;
 
 /// Callback invoked when capture lifecycle events occur (such as source closure).
 pub type CaptureEventCallback = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
@@ -136,6 +151,11 @@ pub trait CaptureOsBackend: Send + Sync {
     fn query_self_window_bounds(&self) -> Option<DisplayBounds> {
         None
     }
+
+    /// Installs the optional native encoded-frame sink. Backends without a native encoder
+    /// ignore it and continue to emit raw frames through `FrameCallback`.
+    fn set_encoded_frame_callback(&self, _callback: Option<EncodedFrameCallback>) {}
+    fn set_encode_feedback_callback(&self, _callback: Option<EncodeFeedbackCallback>) {}
 }
 
 #[cfg(test)]

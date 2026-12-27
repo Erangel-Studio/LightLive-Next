@@ -44,6 +44,12 @@ export function getVideoRendererLatencyDiagnostics(shareEpoch: number) {
     receivedFrames: number("videoAccepted"),
     submittedFrames: number("videoSubmitted"),
     renderedFrames: number("videoRendered"),
+    decoderSupport: node.dataset.videoDecoderSupport || null,
+    decoderHardwareAcceleration: node.dataset.videoDecoderHardwareAcceleration || null,
+    ipcDroppedFrames: number("videoIpcDropped"),
+    ipcInFlight: number("videoIpcInFlight"),
+    ipcOldestPendingMs: number("videoIpcOldestPendingMs"),
+    ipcMaxAckAgeMs: number("videoIpcMaxAckAgeMs"),
   };
 }
 
@@ -80,6 +86,8 @@ export function WebCodecsCanvas({
     let showingWaiting = false;
     let ipcFlow: VideoIpcFlowStats | null = null;
     let ipcRecoveryExhausted = false;
+    let decoderSupport = "unknown";
+    let decoderHardwareAcceleration = "prefer-hardware";
     const decodeTimes: number[] = [];
     const drawTimes: number[] = [];
     // Count actual receiver-path frames, not the sender target or dummy
@@ -135,6 +143,8 @@ export function WebCodecsCanvas({
       node.dataset.videoIpcOldestPendingMs = ipcFlow?.oldestPendingMs?.toString() ?? "";
       node.dataset.videoIpcMaxAckAgeMs = ipcFlow ? String(ipcFlow.maxAckAgeMs) : "";
       node.dataset.videoIpcDropped = ipcFlow ? String(ipcFlow.droppedFrames) : "";
+      node.dataset.videoDecoderSupport = decoderSupport;
+      node.dataset.videoDecoderHardwareAcceleration = decoderHardwareAcceleration;
     };
     const fail = (stage: string, label: string) => {
       counters.errors += 1;
@@ -314,6 +324,30 @@ export function WebCodecsCanvas({
         hardwareAcceleration: "prefer-hardware",
         optimizeForLatency: true,
       });
+
+      // WebCodecs reports whether the selected WebView can satisfy the exact
+      // 4K profile. This is capability evidence, not a claim that the browser
+      // chose a hardware device, so expose both values in diagnostics.
+      const supportProbe = (VideoDecoder as typeof VideoDecoder & {
+        isConfigSupported?: (config: VideoDecoderConfig) => Promise<{ supported?: boolean }>;
+      }).isConfigSupported;
+      if (supportProbe) {
+        void supportProbe({
+          codec: codecStr,
+          codedWidth: width,
+          codedHeight: height,
+          hardwareAcceleration: "prefer-hardware",
+          optimizeForLatency: true,
+        }).then((result) => {
+          decoderSupport = result.supported === true ? "supported" : "unsupported";
+          telemetryDirty = true;
+        }).catch(() => {
+          decoderSupport = "probe_failed";
+          telemetryDirty = true;
+        });
+      } else {
+        decoderSupport = "probe_unavailable";
+      }
 
       publishTelemetry("configured");
       decoderRef.codec = codecStr;
