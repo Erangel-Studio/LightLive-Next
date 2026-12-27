@@ -142,6 +142,7 @@ export function WebCodecsCanvas({
       node.dataset.videoDecodeToOutputP95Ms = p95(decodeTimes);
       node.dataset.videoCanvasDrawP95Ms = p95(drawTimes);
       node.dataset.videoDecodePending = String(pendingDecode.length);
+      node.dataset.videoDecoderQueueSize = decoderRef.decoder?.decodeQueueSize?.toString() ?? "";
       node.dataset.videoIpcInFlight = ipcFlow ? String(ipcFlow.inFlight) : "";
       node.dataset.videoIpcOldestPendingMs = ipcFlow?.oldestPendingMs?.toString() ?? "";
       node.dataset.videoIpcMaxAckAgeMs = ipcFlow ? String(ipcFlow.maxAckAgeMs) : "";
@@ -175,6 +176,7 @@ export function WebCodecsCanvas({
       lastDecodedFrameAtMs: number;
       stallReported: boolean;
       lastPliAtMs: number;
+      backpressureActive: boolean;
     } = {
       decoder: null,
       codec: null,
@@ -186,6 +188,7 @@ export function WebCodecsCanvas({
       lastDecodedFrameAtMs: 0,
       stallReported: false,
       lastPliAtMs: 0,
+      backpressureActive: false,
     };
 
     let disposed = false;
@@ -394,15 +397,32 @@ export function WebCodecsCanvas({
         oldestPendingAge >= MAX_DECODE_AGE_MS ||
         (current.decodeQueueSize > DECODE_QUEUE_BACKPRESSURE_LIMIT && oldestPendingAge >= DECODE_QUEUE_PRESSURE_AGE_MS)
       );
+      // Once a delta has been discarded, keep dropping deltas until the next
+      // keyframe. Otherwise dependent frames cannot be decoded reliably even
+      // after the queue temporarily drains.
+      if (decoderRef.backpressureActive && !pkt.isKeyframe) {
+        counters.decodeDrops++;
+        requestKeyframe();
+        return;
+      }
+      if (decoderRef.backpressureActive && pkt.isKeyframe) {
+        resetForKeyframe("decoder-backpressure-keyframe");
+        decoderRef.backpressureActive = false;
+      }
       if (backlog) {
-        // Discard the old GOP and ignore all of its outstanding outputs.
-        // A keyframe can recover immediately; a delta requires a new IDR.
-        resetForKeyframe("decoder-backpressure");
+        // Do not reset a healthy decoder for every short burst. Resetting
+        // immediately on a small queue creates a reset/PLI storm at 4K and
+        // makes an already-slow hardware decoder even slower. Keep decoding
+        // until a keyframe arrives; deltas are dropped while backpressured.
         if (!pkt.isKeyframe) {
+          decoderRef.backpressureActive = true;
           counters.decodeDrops++;
           requestKeyframe();
           return;
         }
+        // A keyframe is a safe recovery point once the queue has genuinely
+        // stalled. Drop the old GOP only at that point.
+        resetForKeyframe("decoder-backpressure-keyframe");
       }
 
       let decoder: VideoDecoder | null;

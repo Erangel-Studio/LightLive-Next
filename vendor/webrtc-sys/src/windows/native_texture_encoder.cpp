@@ -191,7 +191,10 @@ struct NativeTextureEncoderImpl {
     texture_desc.Format = DXGI_FORMAT_NV12;
     texture_desc.SampleDesc.Count = 1;
     texture_desc.Usage = D3D11_USAGE_DEFAULT;
-    texture_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    // NVENC's D3D11 registration path requires the resource to be a regular
+    // shader-readable/render-target texture. WGC's BGRA input is converted by
+    // the video processor into this NV12 surface before registration.
+    texture_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(device->CreateTexture2D(&texture_desc, nullptr, &nv12_texture)))
       return false;
 
@@ -550,6 +553,13 @@ extern "C" bool native_texture_encoder_poll(NativeTextureEncoder* encoder) {
 
 extern "C" int32_t native_texture_encoder_error(NativeTextureEncoder* encoder) {
   return encoder ? static_cast<int32_t>(encoder->impl.last_error) : E_POINTER;
+}
+
+extern "C" int32_t native_texture_encoder_nvenc_stage(
+    NativeTextureEncoder* encoder) {
+  return encoder && encoder->impl.nvenc
+             ? nvenc_d3d11_encoder_stage(encoder->impl.nvenc)
+             : 0;
 }
 
 extern "C" uint32_t native_texture_encoder_pending(NativeTextureEncoder* encoder) {

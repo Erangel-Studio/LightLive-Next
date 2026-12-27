@@ -14,6 +14,7 @@ struct NvencD3D11Encoder {
   void* user = nullptr;
   uint32_t width = 0, height = 0, fps = 60, bitrate = 0;
   int32_t last_error = 0;
+  int32_t last_stage = 0;
   uint64_t origin_us = 0;
   bool have_origin = false;
 };
@@ -79,7 +80,7 @@ extern "C" bool nvenc_d3d11_encoder_submit(
     encoder->encoder->EncodeRegisteredResource(
         packets, texture, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
         static_cast<int>(encoder->width), static_cast<int>(encoder->height), 0,
-        NV_ENC_BUFFER_FORMAT_NV12, force_keyframe);
+        NV_ENC_BUFFER_FORMAT_NV12, force_keyframe, &encoder->last_stage);
     if (!encoder->have_origin) {
       encoder->origin_us = timestamp_us;
       encoder->have_origin = true;
@@ -101,6 +102,10 @@ extern "C" bool nvenc_d3d11_encoder_submit(
 
 extern "C" int32_t nvenc_d3d11_encoder_error(NvencD3D11Encoder* encoder) {
   return encoder ? encoder->last_error : -1;
+}
+
+extern "C" int32_t nvenc_d3d11_encoder_stage(NvencD3D11Encoder* encoder) {
+  return encoder ? encoder->last_stage : 0;
 }
 
 extern "C" void nvenc_d3d11_encoder_destroy(NvencD3D11Encoder* encoder) {

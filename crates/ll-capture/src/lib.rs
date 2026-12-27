@@ -2,6 +2,7 @@
 
 pub mod anti_mirror;
 pub mod backend;
+pub mod encoder_backend;
 mod local_preview;
 #[cfg(target_os = "macos")]
 pub mod mac_sck;
@@ -16,6 +17,10 @@ pub use anti_mirror::{intersection_area, is_window_mostly_on_display, window_ove
 pub use backend::{
     fit_dimensions_to_preset, fit_source_dimensions_to_preset, CaptureEvent, CaptureEventCallback,
     CaptureOsBackend, CapturedRawFrame, FrameCallback, NativeCaptureDiagnostics, RawFrameFormat,
+};
+pub use encoder_backend::{
+    EncoderBackendKind, EncoderCapabilities, EncoderDiagnostics, EncoderError, EncoderErrorKind,
+    FallbackController, FallbackState, GpuEncoderBackend, GpuFrameHandle, SubmitStatus,
 };
 pub use ll_proto::ports::CaptureSourceInfo;
 pub use ll_proto::VideoCapturePort;

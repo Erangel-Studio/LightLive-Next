@@ -535,17 +535,20 @@ void NvEncoder::EncodeRegisteredResource(
     int height,
     int pitch,
     NV_ENC_BUFFER_FORMAT bufferFormat,
-    bool forceKeyFrame) {
+    bool forceKeyFrame,
+    int* stage) {
   vPacket.clear();
   if (!IsHWEncoderInitialized() || !resource) {
     NVENC_THROW_ERROR("Invalid registered input resource",
                       NV_ENC_ERR_INVALID_PARAM);
   }
+  if (stage) *stage = 1;
   const auto registered = RegisterResource(resource, resourceType, width,
                                            height, pitch, bufferFormat,
                                            NV_ENC_INPUT_IMAGE);
   NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
   map.registeredResource = registered;
+  if (stage) *stage = 2;
   NVENC_API_CALL(m_nvenc.nvEncMapInputResource(m_hEncoder, &map));
 
   const uint32_t buffer_index = m_iToSend % m_nEncoderBuffer;
@@ -557,6 +560,7 @@ void NvEncoder::EncodeRegisteredResource(
   params.outputBitstream = m_vBitstreamOutputBuffer[buffer_index];
   params.completionEvent = GetCompletionEvent(buffer_index);
   if (forceKeyFrame) params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
+  if (stage) *stage = 3;
   const NVENCSTATUS status = m_nvenc.nvEncEncodePicture(m_hEncoder, &params);
   if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
     ++m_iToSend;
@@ -566,6 +570,7 @@ void NvEncoder::EncodeRegisteredResource(
     m_nvenc.nvEncUnregisterResource(m_hEncoder, registered);
     NVENC_THROW_ERROR("nvEncEncodePicture API failed", status);
   }
+  if (stage) *stage = 4;
   NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(m_hEncoder, map.mappedResource));
   NVENC_API_CALL(m_nvenc.nvEncUnregisterResource(m_hEncoder, registered));
 }

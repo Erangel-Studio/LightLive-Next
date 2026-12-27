@@ -192,12 +192,14 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect(getByTestId("video-renderer").dataset.videoPackets).toBe("5");
     expect(getByTestId("video-renderer").dataset.videoStale).toBe("2");
     expect(getByTestId("video-renderer").dataset.videoSubmitted).toBe("2");
-    expect(getByTestId("video-renderer").dataset.videoRendered).toBe("1");
-    expect(getByTestId("video-renderer").dataset.videoStaleOutputs).toBe("1");
+    // Backpressure no longer resets immediately on the first dropped delta;
+    // the queued output remains valid until the recovery keyframe arrives.
+    expect(getByTestId("video-renderer").dataset.videoRendered).toBe("2");
+    expect(getByTestId("video-renderer").dataset.videoStaleOutputs).toBe("0");
     expect(getByTestId("video-renderer").dataset.videoDecoderResets).toBe("1");
     expect(getVideoRendererLatencyDiagnostics(5)).toMatchObject({
-      inputFps: 3, decodedFps: 1, renderedFps: 1,
-      receivedFrames: 3, submittedFrames: 2, renderedFrames: 1,
+      inputFps: 3, decodedFps: 2, renderedFps: 2,
+      receivedFrames: 3, submittedFrames: 2, renderedFrames: 2,
     });
     expect(getVideoRendererLatencyDiagnostics(6)).toBeNull();
 

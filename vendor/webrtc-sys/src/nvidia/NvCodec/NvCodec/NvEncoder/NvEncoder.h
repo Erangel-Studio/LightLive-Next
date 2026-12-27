@@ -149,7 +149,8 @@ class NvEncoder {
                                 int height,
                                 int pitch,
                                 NV_ENC_BUFFER_FORMAT bufferFormat,
-                                bool forceKeyFrame = false);
+                                bool forceKeyFrame = false,
+                                int* stage = nullptr);
 
   /**
    *  @brief  This function to flush the encoder queue.

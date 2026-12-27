@@ -17,5 +17,6 @@ bool nvenc_d3d11_encoder_submit(NvencD3D11Encoder* encoder, void* texture,
                                 uint64_t timestamp_us, bool force_keyframe,
                                 uint32_t bitrate_bps);
 int32_t nvenc_d3d11_encoder_error(NvencD3D11Encoder* encoder);
+int32_t nvenc_d3d11_encoder_stage(NvencD3D11Encoder* encoder);
 void nvenc_d3d11_encoder_destroy(NvencD3D11Encoder* encoder);
 }
