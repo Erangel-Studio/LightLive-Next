@@ -1126,14 +1126,21 @@ impl MediaEnginePort for MediaEngine {
         if auth.is_none() {
             return Err(LlError::new(ErrorCode::PeerDtlsAuthFail));
         }
-        let mut peers = self.peers.lock().await;
-        if !peers.contains_key(peer_id) && peers.len() >= MAX_REMOTE_PEERS {
-            return Err(LlError::new(ErrorCode::RoomFull));
-        }
+        // Reserve/remove the map entry under the short map lock only. Never
+        // hold the global peer map across close, factory setup, or offer/ICE
+        // awaits; inbound SDP/ICE must remain able to reach other peers.
+        let previous = {
+            let mut peers = self.peers.lock().await;
+            if !peers.contains_key(peer_id) && peers.len() >= MAX_REMOTE_PEERS {
+                return Err(LlError::new(ErrorCode::RoomFull));
+            }
+            peers.remove(peer_id)
+        };
 
         // Cleanly close previous session if reconnecting same peer_id.
-        let next_epoch = if let Some(prev) = peers.remove(peer_id) {
+        let next_epoch = if let Some(prev) = previous {
             let prev = prev.lock().await;
+            let epoch = prev.media_epoch;
             prev.close();
             self.control_senders
                 .write()
@@ -1142,7 +1149,7 @@ impl MediaEnginePort for MediaEngine {
             if let Ok(mut chat) = self.chat_session.lock() {
                 chat.remove_peer(peer_id);
             }
-            prev.media_epoch.saturating_add(1)
+            epoch.saturating_add(1)
         } else {
             1
         };
@@ -1220,12 +1227,17 @@ impl MediaEnginePort for MediaEngine {
         }
 
         let sender = session.control_sender();
-        let mut senders = self
-            .control_senders
-            .write()
-            .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        peers.insert(peer_id.clone(), Arc::new(Mutex::new(session)));
-        senders.insert(peer_id.clone(), sender);
+        {
+            let mut senders = self
+                .control_senders
+                .write()
+                .map_err(|_| LlError::new(ErrorCode::Internal))?;
+            senders.insert(peer_id.clone(), sender);
+        }
+        self.peers
+            .lock()
+            .await
+            .insert(peer_id.clone(), Arc::new(Mutex::new(session)));
         Ok(())
     }
 
