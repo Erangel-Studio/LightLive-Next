@@ -711,6 +711,7 @@ impl AppRuntime {
             })));
             let engine_for_encoded = Arc::clone(&engine);
             cap_mgr.set_encoded_frame_callback(Some(Arc::new(move |frame| {
+                #[cfg(target_os = "windows")]
                 engine_for_encoded.activate_native_encoded_video_backend();
                 let _ = engine_for_encoded.push_encoded_h264_frame(
                     frame.width,
