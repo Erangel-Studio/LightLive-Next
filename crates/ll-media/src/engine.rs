@@ -94,7 +94,7 @@ pub struct MediaEngine {
     remote_share_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     remote_audio_cb: Arc<RwLock<Option<RemoteAudioCallback>>>,
     runtime: Arc<RwLock<RuntimeState>>,
-    peers: Arc<Mutex<HashMap<PeerId, PeerSession>>>,
+    peers: Arc<Mutex<HashMap<PeerId, Arc<Mutex<PeerSession>>>>>,
     // SDP/ICE negotiation can hold `peers` across an await. Control only
     // needs a clone of the exact transport-bound channel handle.
     control_senders: RwLock<HashMap<PeerId, ControlSender>>,
@@ -220,8 +220,9 @@ impl MediaEngine {
             .map_err(|_| LlError::new(ErrorCode::Internal))?
             .insert(request_id.clone(), tx);
         let result = {
-            let peers = self.peers.lock().await;
-            if let Some(session) = peers.get(peer_id) {
+            let slot = self.peers.lock().await.get(peer_id).cloned();
+            if let Some(slot) = slot {
+                let session = slot.lock().await;
                 session.send_ctrl_json(&serde_json::json!({
                     "t": "diagnosticRequest",
                     "requestId": request_id,
@@ -303,8 +304,9 @@ impl MediaEngine {
             rt.turn_expires_at_ms = expires_at_ms;
         }
         let cfg = self.build_rtc_config();
-        let peers = self.peers.lock().await;
-        for session in peers.values() {
+        let slots: Vec<_> = self.peers.lock().await.values().cloned().collect();
+        for slot in slots {
+            let session = slot.lock().await;
             let _ = session.set_configuration(cfg.clone());
         }
     }
@@ -489,9 +491,10 @@ impl MediaEngine {
         };
 
         let source_res = self.source_resolution.lock().ok().and_then(|g| g.clone());
-        let peers = self.peers.lock().await;
         for alloc in &allocations {
-            if let Some(session) = peers.get(&alloc.peer_id) {
+            let slot = self.peers.lock().await.get(&alloc.peer_id).cloned();
+            if let Some(slot) = slot {
+                let session = slot.lock().await;
                 let eff_preset = eff_presets.get(&alloc.peer_id).copied().unwrap_or_default();
                 session.apply_bitrate_allocation(alloc, eff_preset, source_res.clone())?;
             }
@@ -536,8 +539,9 @@ impl MediaEngine {
         };
 
         let source_res = self.source_resolution.lock().ok().and_then(|g| g.clone());
-        let mut peers = self.peers.lock().await;
-        if let Some(session) = peers.get_mut(peer_id) {
+        let slot = self.peers.lock().await.get(peer_id).cloned();
+        if let Some(slot) = slot {
+            let mut session = slot.lock().await;
             let share_preset = self
                 .runtime
                 .read()
@@ -602,12 +606,16 @@ impl MediaEngine {
         {
             return Err(LlError::new(ErrorCode::EncoderUnavailable));
         }
-        let mut peers = self.peers.lock().await;
+        let peer_slots: Vec<(PeerId, Arc<Mutex<PeerSession>>)> = {
+            let peers = self.peers.lock().await;
+            peers.iter().map(|(id, slot)| (id.clone(), Arc::clone(slot))).collect()
+        };
         let mut staged = Vec::new();
         let mut attempted = Vec::new();
         let result = async {
-            for (peer_id, session) in peers.iter_mut() {
+            for (peer_id, slot) in &peer_slots {
                 attempted.push(peer_id.clone());
+                let mut session = slot.lock().await;
                 session.attach_video_track(&self.factory, &source, preset, encoder_preference)?;
                 if session.connection_state()
                     != libwebrtc::peer_connection::PeerConnectionState::New
@@ -635,7 +643,8 @@ impl MediaEngine {
             // Leave the previous runtime source untouched. Restore attached tracks and
             // pending offer state; if rollback itself fails, close the affected peer.
             for id in attempted {
-                if let Some(session) = peers.get_mut(&id) {
+                if let Some((_, slot)) = peer_slots.iter().find(|(peer_id, _)| *peer_id == id) {
+                    let mut session = slot.lock().await;
                     let negotiation = session.rollback_local_offer().await;
                     let restore = if let Some(old) = &old_source {
                         session.attach_video_track(
@@ -731,13 +740,17 @@ impl MediaEngine {
         {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
-        let dc = self
+        let slot = self
             .peers
             .lock()
             .await
             .get(peer_id)
-            .map(|p| p.file_channel())
+            .cloned()
             .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let dc = {
+            let session = slot.lock().await;
+            session.file_channel()
+        };
         PeerSession::send_binary_channel(&dc, bytes).await
     }
 
@@ -854,9 +867,11 @@ impl MediaEngine {
         {
             return;
         }
-        if let Ok(mut peers) = self.peers.try_lock() {
-            for peer in peers.values_mut() {
-                peer.activate_native_encoded_video_backend();
+        if let Ok(peers) = self.peers.try_lock() {
+            for slot in peers.values() {
+                if let Ok(peer) = slot.try_lock() {
+                    peer.activate_native_encoded_video_backend();
+                }
             }
         }
     }
@@ -941,9 +956,13 @@ impl MediaEngine {
         if let Ok(mut res_guard) = self.source_resolution.lock() {
             *res_guard = None;
         }
-        let mut peers = self.peers.lock().await;
+        let peer_slots: Vec<Arc<Mutex<PeerSession>>> = {
+            let peers = self.peers.lock().await;
+            peers.values().cloned().collect()
+        };
         let mut first_error = None;
-        for session in peers.values_mut() {
+        for slot in peer_slots {
+            let mut session = slot.lock().await;
             if let Err(err) = session.detach_video_track() {
                 session.close();
                 if first_error.is_none() {
@@ -965,13 +984,13 @@ impl MediaEngine {
         dtls_proof: Option<&str>,
     ) -> Result<Option<OutboundSignal>, LlError> {
         let auth = self.runtime.read().ok().and_then(|r| r.auth.clone());
-        let mut peers = self.peers.lock().await;
-        let session = peers.get_mut(from_peer_id).ok_or_else(|| {
+        let slot = self.peers.lock().await.get(from_peer_id).cloned().ok_or_else(|| {
             LlError::with_detail(
                 ErrorCode::InvalidState,
                 format!("unknown peer for remote SDP: {from_peer_id}"),
             )
         })?;
+        let mut session = slot.lock().await;
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(4),
@@ -1005,13 +1024,13 @@ impl MediaEngine {
         from_peer_id: &PeerId,
         candidate: IceCandidatePayload,
     ) -> Result<(), LlError> {
-        let mut peers = self.peers.lock().await;
-        let session = peers.get_mut(from_peer_id).ok_or_else(|| {
+        let slot = self.peers.lock().await.get(from_peer_id).cloned().ok_or_else(|| {
             LlError::with_detail(
                 ErrorCode::InvalidState,
                 format!("unknown peer for ICE candidate: {from_peer_id}"),
             )
         })?;
+        let mut session = slot.lock().await;
         match tokio::time::timeout(
             std::time::Duration::from_secs(4),
             session.add_remote_ice_candidate(candidate),
@@ -1029,11 +1048,12 @@ impl MediaEngine {
     /// Returns whether a named SCTP DataChannel (`chat`, `ctrl-reliable`, `ctrl-realtime`, `file`)
     /// is currently open for `peer_id`.
     pub async fn is_data_channel_open(&self, peer_id: &PeerId, label: &str) -> bool {
-        let peers = self.peers.lock().await;
-        peers
-            .get(peer_id)
-            .map(|s| s.data_channel_open(label))
-            .unwrap_or(false)
+        let slot = self.peers.lock().await.get(peer_id).cloned();
+        if let Some(slot) = slot {
+            slot.lock().await.data_channel_open(label)
+        } else {
+            false
+        }
     }
 
     /// Runs garbage collection on incomplete chat image reassemblies older than 30s.
@@ -1113,6 +1133,7 @@ impl MediaEnginePort for MediaEngine {
 
         // Cleanly close previous session if reconnecting same peer_id.
         let next_epoch = if let Some(prev) = peers.remove(peer_id) {
+            let prev = prev.lock().await;
             prev.close();
             self.control_senders
                 .write()
@@ -1203,15 +1224,15 @@ impl MediaEnginePort for MediaEngine {
             .control_senders
             .write()
             .map_err(|_| LlError::new(ErrorCode::Internal))?;
-        peers.insert(peer_id.clone(), session);
+        peers.insert(peer_id.clone(), Arc::new(Mutex::new(session)));
         senders.insert(peer_id.clone(), sender);
         Ok(())
     }
 
     async fn disconnect_peer(&self, peer_id: &PeerId) -> Result<(), LlError> {
         let mut peers = self.peers.lock().await;
-        if let Some(session) = peers.remove(peer_id) {
-            session.close();
+        if let Some(slot) = peers.remove(peer_id) {
+            slot.lock().await.close();
         }
         self.control_senders
             .write()
@@ -1236,14 +1257,15 @@ impl MediaEnginePort for MediaEngine {
         if let Ok(mut ctrl) = self.bitrate_controller.lock() {
             ctrl.set_host_preset(preset);
         }
-        let peers = self.peers.lock().await;
-        for (peer_id, session) in peers.iter() {
+        let peer_slots: Vec<_> = self.peers.lock().await.iter().map(|(id, slot)| (id.clone(), Arc::clone(slot))).collect();
+        for (peer_id, slot) in peer_slots {
+            let session = slot.lock().await;
             let (eff_preset, alloc) = self
                 .bitrate_controller
                 .lock()
                 .map(|mut ctrl| {
-                    let eff = ctrl.effective_preset_for(peer_id);
-                    let alloc = ctrl.allocation_for_viewer(peer_id);
+                    let eff = ctrl.effective_preset_for(&peer_id);
+                    let alloc = ctrl.allocation_for_viewer(&peer_id);
                     (eff, alloc)
                 })
                 .map_err(|_| {
@@ -1270,13 +1292,13 @@ impl MediaEnginePort for MediaEngine {
                 rt.video_source.as_ref().map(|s| s.video_resolution()),
             )
         };
-        let mut peers = self.peers.lock().await;
-        let session = peers.get_mut(viewer_peer_id).ok_or_else(|| {
+        let slot = self.peers.lock().await.get(viewer_peer_id).cloned().ok_or_else(|| {
             LlError::with_detail(
                 ErrorCode::InvalidState,
                 format!("unknown viewer peer: {viewer_peer_id}"),
             )
         })?;
+        let mut session = slot.lock().await;
         let (eff_preset, alloc) = {
             let mut ctrl = self.bitrate_controller.lock().map_err(|_| {
                 LlError::with_detail(ErrorCode::Internal, "bitrate_controller mutex poisoned")
@@ -1305,19 +1327,18 @@ impl MediaEnginePort for MediaEngine {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
         let local = self.owner_is_local(Some(&owner_id));
-        let peers = self.peers.lock().await;
         if local {
-            for session in peers.values() {
+            let slots: Vec<_> = self.peers.lock().await.values().cloned().collect();
+            for slot in slots {
+                let session = slot.lock().await;
                 let _ = session.generate_local_keyframe();
             }
         } else {
             // Decoder fallback requests an RTCP keyframe on the next inbound frame;
             // this reliable control path also requests it while the decoder is idle.
             self.video_tap.request_remote_keyframe();
-            peers
-                .get(&owner_id)
-                .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?
-                .request_remote_keyframe(epoch)?;
+            let slot = self.peers.lock().await.get(&owner_id).cloned().ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+            slot.lock().await.request_remote_keyframe(epoch)?;
         }
         Ok(())
     }
@@ -1334,11 +1355,11 @@ impl MediaEnginePort for MediaEngine {
             chat.delivery.register(msg_id, peer_ids, now);
         }
 
-        let peers = self.peers.lock().await;
         let mut last_err = None;
         for peer_id in peer_ids {
-            let res = match peers.get(peer_id) {
-                Some(session) => session.send_chat_json(&json),
+            let slot = self.peers.lock().await.get(peer_id).cloned();
+            let res = match slot {
+                Some(slot) => slot.lock().await.send_chat_json(&json),
                 None => Err(LlError::with_detail(
                     ErrorCode::InvalidState,
                     format!("peer not connected: {peer_id}"),
@@ -1370,17 +1391,15 @@ impl MediaEnginePort for MediaEngine {
             chat.delivery.register(msg_id, peer_ids, now);
         }
 
-        let channels: HashMap<_, _> = {
-            let peers = self.peers.lock().await;
-            peer_ids
-                .iter()
-                .filter_map(|id| {
-                    peers
-                        .get(id)
-                        .map(|session| (id.clone(), session.chat_channel()))
-                })
-                .collect()
-        };
+        let mut channels: HashMap<_, _> = HashMap::new();
+        for id in peer_ids {
+            let slot = self.peers.lock().await.get(id).cloned();
+            if let Some(slot) = slot {
+                if let Ok(session) = slot.try_lock() {
+                    channels.insert(id.clone(), session.chat_channel());
+                }
+            }
+        }
         let mut last_err = None;
         for peer_id in peer_ids {
             let Some(channel) = channels.get(peer_id) else {
@@ -1450,13 +1469,11 @@ impl MediaEnginePort for MediaEngine {
             .read()
             .map(|r| r.share_preset)
             .unwrap_or_default();
-        let futures = {
-            let peers = self.peers.lock().await;
-            peers
-                .values()
-                .map(|session| session.collect_stats(preset))
-                .collect::<Vec<_>>()
-        };
+        let slots: Vec<_> = self.peers.lock().await.values().cloned().collect();
+        let futures = slots
+            .into_iter()
+            .map(|slot| async move { slot.lock().await.collect_stats(preset).await })
+            .collect::<Vec<_>>();
         let mut best: Option<MediaStatsSummary> = None;
         for summary in futures_util::future::join_all(futures)
             .await
@@ -1504,10 +1521,10 @@ impl MediaEnginePort for MediaEngine {
         if let Ok(mut rt) = self.runtime.write() {
             rt.video_source = None;
         }
-        let mut peers = self.peers.lock().await;
-        for (peer_id, session) in peers.drain() {
+        let peers = std::mem::take(&mut *self.peers.lock().await);
+        for (peer_id, slot) in peers {
             self.video_tap.unregister_source(&peer_id);
-            session.close();
+            slot.lock().await.close();
         }
         if let Ok(mut senders) = self.control_senders.write() {
             senders.clear();
