@@ -229,13 +229,45 @@ pub type WgcFrameTap =
 
 struct ActiveWinCapture {
     stop_flag: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     handle: JoinHandle<()>,
+}
+
+struct CaptureDoneGuard(Arc<AtomicBool>);
+
+impl Drop for CaptureDoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for ActiveWinCapture {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         self.handle.abort(); // if blocking loop is already running, it observes stop_flag.
+    }
+}
+
+impl ActiveWinCapture {
+    fn request_stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.handle.abort();
+    }
+
+    async fn stop_and_wait(self) {
+        self.request_stop();
+        // `spawn_blocking` cannot be force-killed while it is inside a WGC/D3D
+        // call. Wait briefly for the cooperative loop to observe stop_flag, but
+        // never let a source switch or stop operation hang behind a driver call.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !self.done.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !self.done.load(Ordering::Acquire) {
+            warn!("Windows capture worker did not exit within teardown grace period");
+        }
+        // Drop also requests cancellation. The JoinHandle is intentionally not
+        // awaited here because a blocking worker may be stuck in the OS driver.
     }
 }
 
@@ -330,8 +362,7 @@ impl WinWgcBackend {
     fn stop_active_sync(&self) {
         let taken = self.active.lock().ok().and_then(|mut g| g.take());
         if let Some(loop_state) = taken {
-            loop_state.stop_flag.store(true, Ordering::SeqCst);
-            loop_state.handle.abort();
+            loop_state.request_stop();
         }
         if let Ok(mut d) = self.native_diagnostics.lock() {
             d.active = false;
@@ -339,6 +370,16 @@ impl WinWgcBackend {
             d.encoder_backend = None;
             d.pending_frames = 0;
             d.cpu_fallback_active = false;
+        }
+    }
+
+    async fn stop_active_and_wait(&self) {
+        let taken = self.active.lock().ok().and_then(|mut g| g.take());
+        if let Some(loop_state) = taken {
+            loop_state.stop_and_wait().await;
+        }
+        if let Ok(mut d) = self.native_diagnostics.lock() {
+            *d = NativeCaptureDiagnostics::default();
         }
     }
 }
@@ -423,11 +464,14 @@ impl CaptureOsBackend for WinWgcBackend {
         let native_diagnostics = Arc::clone(&self.native_diagnostics);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop_flag);
+        let done = Arc::new(AtomicBool::new(false));
+        let loop_done = Arc::clone(&done);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), LlError>>();
         let mut ready = Some(ready_tx);
         let fps = u64::from(preset.spec().fps.max(1));
         let frame_interval = Duration::from_micros(1_000_000 / fps);
         let handle = tokio::task::spawn_blocking(move || {
+            let _done_guard = CaptureDoneGuard(loop_done);
             // All WinRT/COM/D3D state lives on this dedicated MTA thread. A frame tap
             // may only be explicitly supplied by a caller (e.g. synthetic tests).
             let mut capture = if tap.is_some() {
@@ -545,7 +589,11 @@ impl CaptureOsBackend for WinWgcBackend {
         });
         // Do not tear down the old stream until the selected new source delivered an actual
         // frame. Dropping the provisional handle cancels the thread even if the caller cancels.
-        let provisional = ActiveWinCapture { stop_flag, handle };
+        let provisional = ActiveWinCapture {
+            stop_flag,
+            done,
+            handle,
+        };
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| LlError::with_detail(ErrorCode::InvalidState, "WGC first frame timeout"))?
@@ -557,13 +605,15 @@ impl CaptureOsBackend for WinWgcBackend {
             .lock()
             .map_err(|_| LlError::new(ErrorCode::Internal))?
             .replace(provisional);
-        drop(previous);
+        if let Some(previous) = previous {
+            previous.stop_and_wait().await;
+        }
 
         Ok(source)
     }
 
     async fn stop_capture(&self) -> Result<(), LlError> {
-        self.stop_active_sync();
+        self.stop_active_and_wait().await;
         Ok(())
     }
 
