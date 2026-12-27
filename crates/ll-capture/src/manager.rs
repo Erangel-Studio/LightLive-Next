@@ -414,6 +414,10 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         };
         is_window_mostly_on_display(window_bounds, display_bounds)
     }
+
+    fn native_encoder_active(&self) -> Option<bool> {
+        self.native_capture_diagnostics().map(|diagnostics| diagnostics.active)
+    }
 }
 
 #[cfg(test)]

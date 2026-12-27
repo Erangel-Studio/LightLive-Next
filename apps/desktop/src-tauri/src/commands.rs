@@ -1864,6 +1864,18 @@ async fn configure_share_pipeline(
             runtime.record_event("warn", "share.pipeline.capture_failed", Some(err.code));
         })?;
     runtime.record_event("info", "share.pipeline.capture_ready", None);
+    if cfg!(windows)
+        && runtime
+            .settings
+            .read()
+            .map(|s| s.advanced.video_encoder == ll_proto::VideoEncoderPreference::Hardware)
+            .unwrap_or(true)
+        && runtime.capture.native_encoder_active() == Some(false)
+    {
+        let _ = runtime.capture.stop_capture().await;
+        runtime.record_event("warn", "share.pipeline.native_encoder_unavailable", None);
+        return Err(LlError::new(ErrorCode::EncoderUnavailable));
+    }
     let (w, h) = ll_capture::fit_source_dimensions_to_preset(&source, preset);
     if let Some(engine) = &runtime.real_media {
         engine

@@ -413,7 +413,10 @@ class PassthroughVideoEncoder final : public VideoEncoder {
 
 PassthroughVideoEncoderFactory::PassthroughVideoEncoderFactory() {
   std::map<std::string, std::string> h264_parameters = {
-      {"profile-level-id", "42e01f"},
+      // 4K desktop sharing needs H.264 Level 5.1. Level 3.1 (42e01f)
+      // negotiates successfully for small window shares but causes a 3840x2160
+      // receiver to reject the video decoder before any RTP is rendered.
+      {"profile-level-id", "42e033"},
       {"level-asymmetry-allowed", "1"},
       {"packetization-mode", "1"},
   };

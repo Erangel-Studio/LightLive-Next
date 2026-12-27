@@ -82,6 +82,11 @@ pub trait VideoCapturePort: Send + Sync {
     ) -> Result<CaptureSourceInfo, LlError>;
     async fn stop_capture(&self) -> Result<(), LlError>;
     fn is_self_window_on_display(&self, display_id: &str) -> bool;
+    /// Whether the active capture has a native encoded-frame producer.
+    /// `None` means the backend does not expose this capability.
+    fn native_encoder_active(&self) -> Option<bool> {
+        None
+    }
 }
 
 #[async_trait]

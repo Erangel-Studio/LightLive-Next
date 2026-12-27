@@ -66,6 +66,12 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
     settings_ = settings;
     last_width_ = 0;
     last_height_ = 0;
+    // A decoder instance can be reconfigured for a new room epoch, source,
+    // or resolution. Never carry SPS/PPS from the previous stream into a new
+    // keyframe, otherwise a missing-parameter-set recovery path can prepend
+    // stale dimensions/profile data and leave the receiver black.
+    sps_.clear();
+    pps_.clear();
     auto buf = webrtc::I420Buffer::Create(2, 2);
     webrtc::I420Buffer::SetBlack(buf.get());
     dummy_buffer_ = buf;
@@ -188,6 +194,8 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
     callback_ = nullptr;
     last_width_ = 0;
     last_height_ = 0;
+    sps_.clear();
+    pps_.clear();
     return WEBRTC_VIDEO_CODEC_OK;
   }
 
