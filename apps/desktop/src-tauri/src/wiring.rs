@@ -2091,12 +2091,16 @@ impl AppRuntime {
             // opens, with bounded retries covering the negotiation window.
             if let Some(engine) = self.real_media.as_ref().map(Arc::clone) {
                 let expected_epoch = epoch;
+                let expected_room_generation = token.0;
+                let room_generation = self.room_generation.clone();
                 tauri::async_runtime::spawn(async move {
                     for delay in [0_u64, 100, 300, 750, 1_500] {
                         if delay != 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                         }
-                        if engine.share_epoch() != expected_epoch {
+                        if engine.share_epoch() != expected_epoch
+                            || *room_generation.borrow() != expected_room_generation
+                        {
                             break;
                         }
                         let _ = engine.request_keyframe().await;

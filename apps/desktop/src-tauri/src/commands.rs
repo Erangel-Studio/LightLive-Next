@@ -1891,11 +1891,6 @@ async fn configure_share_pipeline(
             return Err(err);
         }
         engine.set_share_audio_active(with_audio);
-        // Request an IDR at the transition boundary. Track replacement and
-        // receiver PLI can race, leaving a new decoder with only delta frames.
-        // The authoritative ACK path performs bounded retries after the new
-        // epoch is open.
-        let _ = engine.request_keyframe().await;
     }
     if let Err(err) = runtime.media.set_share_preset(preset).await {
         cleanup_failed_share_pipeline(runtime).await;
