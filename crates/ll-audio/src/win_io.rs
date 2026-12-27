@@ -147,6 +147,33 @@ extern "system" {
     fn CloseHandle(h_object: Handle) -> i32;
 }
 
+// Windows Multimedia Class Scheduler Service.  The speaker worker is a
+// real-time audio producer and must not lose its 10 ms wakeups when the UI or
+// video encoder consumes all ordinary thread time.  The Pro Audio profile is
+// the supported way to request this scheduling class; it is reverted before
+// the worker exits.
+const AVRT_PRIORITY_HIGH: u32 = 2;
+#[link(name = "avrt")]
+extern "system" {
+    fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> Handle;
+    fn AvSetMmThreadPriority(task_handle: Handle, priority: u32) -> i32;
+    fn AvRevertMmThreadCharacteristics(task_handle: Handle) -> i32;
+}
+
+fn enter_pro_audio_thread() -> Option<Handle> {
+    let task: Vec<u16> = "Pro Audio".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut index = 0u32;
+    let handle = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) };
+    if handle.is_null() {
+        eprintln!("[LightLive] Windows speaker MMCSS Pro Audio registration failed");
+        return None;
+    }
+    if unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) } == 0 {
+        eprintln!("[LightLive] Windows speaker MMCSS priority elevation failed");
+    }
+    Some(handle)
+}
+
 /// Always attempt every prepared header exactly once per cleanup pass:
 /// a short-circuiting `all` would leave subsequent driver-owned headers
 /// untouched. Native error codes are logged without PCM/user data.
@@ -661,9 +688,18 @@ struct PlaybackHandoff {
 
 impl PlaybackHandoff {
     fn push(&self, pcm: PlaybackPcm, at: Instant) {
-        let Ok(mut frames) = self.frames.try_lock() else {
-            self.contention.fetch_add(1, Ordering::Relaxed);
-            return;
+        // A transient lock collision must not turn into a 10 ms hole in the
+        // speaker stream.  The critical section only moves one bounded frame;
+        // wait for it rather than dropping fresh PCM and forcing waveOut to
+        // insert silence.  Keep the metric so we can still see scheduler
+        // pressure in diagnostics.
+        let mut frames = match self.frames.try_lock() {
+            Ok(frames) => frames,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.contention.fetch_add(1, Ordering::Relaxed);
+                self.frames.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         };
         // For live voice, discard oldest audio instead of growing latency or
         // dropping fresh input while stale frames remain queued.
@@ -782,8 +818,12 @@ impl WinSpeakerPlayback {
             .name("ll-win-spk".to_owned())
             .spawn(move || {
                 unsafe {
+                    let mmcss = enter_pro_audio_thread();
                     let event = CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
                     if event.is_null() {
+                        if let Some(mmcss) = mmcss {
+                            AvRevertMmThreadCharacteristics(mmcss);
+                        }
                         let _ = ready_tx.send(Err("CreateEventW failed for speaker".to_owned()));
                         return;
                     }
@@ -802,6 +842,9 @@ impl WinSpeakerPlayback {
                             CloseHandle(event);
                         } else {
                             eprintln!("[LightLive] Windows speaker startup retained callback event");
+                        }
+                        if let Some(mmcss) = mmcss {
+                            AvRevertMmThreadCharacteristics(mmcss);
                         }
                         let _ = ready_tx.send(Err(format!("waveOutOpen failed: code {open_res}")));
                         return;
@@ -960,6 +1003,9 @@ impl WinSpeakerPlayback {
                     stop_thread.store(true, Ordering::Release);
                     SetEvent(event);
                     cleanup_wave_out(hwo, event, headers, buffers, prepared);
+                    if let Some(mmcss) = mmcss {
+                        AvRevertMmThreadCharacteristics(mmcss);
+                    }
                 }
             })
             .map_err(|e| format!("spawn speaker thread: {e}"))?;
