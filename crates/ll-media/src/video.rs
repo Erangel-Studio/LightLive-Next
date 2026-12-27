@@ -393,6 +393,7 @@ impl VideoTapHandle {
         let Ok(mut route) = self.subscriber.routing.lock() else {
             return;
         };
+        let mut request_keyframe = None;
         if route.epoch != epoch {
             route.epoch = epoch;
             if epoch == 0 {
@@ -404,6 +405,15 @@ impl VideoTapHandle {
             if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
                 *cached = None;
             }
+            // A share restart normally keeps the same owner but changes the
+            // epoch. Request an IDR for the newly authoritative stream instead
+            // of waiting for a decoder-side PLI that may be fenced by the old
+            // epoch and never reach the new sender.
+            request_keyframe = route.current_source();
+        }
+        drop(route);
+        if let Some(source) = request_keyframe {
+            let _ = webrtc_sys::encoded_decoder_tap::ffi::generate_tap_sender_keyframe(source);
         }
     }
 

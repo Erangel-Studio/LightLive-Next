@@ -403,7 +403,12 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
             guard.closed_generation = None;
             guard.local_preview.clear();
         }
-        self.backend.stop_capture().await?;
+        // Teardown is best-effort at the OS layer, but the manager must always
+        // forget the committed source and detach callbacks.  Returning early on
+        // a backend error leaves `active_source` populated with generation 0,
+        // which makes a subsequent source/resolution switch look committed even
+        // though no capture thread is usable.
+        let backend_result = self.backend.stop_capture().await;
         self.backend.set_encoded_frame_callback(None);
         self.backend.set_encode_feedback_callback(None);
         let mut guard = self.state.write().map_err(|_| {
@@ -412,7 +417,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         guard.active_source = None;
         guard.active_preset = None;
         guard.native_encoded_active = false;
-        Ok(())
+        backend_result
     }
 
     fn is_self_window_on_display(&self, display_id: &str) -> bool {

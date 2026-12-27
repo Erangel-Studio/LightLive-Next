@@ -563,6 +563,10 @@ impl MediaEngine {
         preset: QualityPresetId,
     ) -> Result<NativeVideoSource, LlError> {
         #[cfg(target_os = "windows")]
+        let previous_native_encoded_backend_active = self
+            .native_encoded_backend_active
+            .load(Ordering::Acquire);
+        #[cfg(target_os = "windows")]
         self.native_encoded_backend_active
             .store(false, Ordering::Release);
         if width < 2
@@ -572,6 +576,9 @@ impl MediaEngine {
             || !width.is_multiple_of(2)
             || !height.is_multiple_of(2)
         {
+            #[cfg(target_os = "windows")]
+            self.native_encoded_backend_active
+                .store(previous_native_encoded_backend_active, Ordering::Release);
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "invalid screen video dimensions",
@@ -604,6 +611,8 @@ impl MediaEngine {
         if encoder_preference == VideoEncoderPreference::Hardware
             && !self.advertises_hardware_h264()
         {
+            self.native_encoded_backend_active
+                .store(previous_native_encoded_backend_active, Ordering::Release);
             return Err(LlError::new(ErrorCode::EncoderUnavailable));
         }
         let peer_slots: Vec<(PeerId, Arc<Mutex<PeerSession>>)> = {
@@ -640,6 +649,9 @@ impl MediaEngine {
         }
         .await;
         if let Err(err) = result {
+            #[cfg(target_os = "windows")]
+            self.native_encoded_backend_active
+                .store(previous_native_encoded_backend_active, Ordering::Release);
             // Leave the previous runtime source untouched. Restore attached tracks and
             // pending offer state; if rollback itself fails, close the affected peer.
             for id in attempted {

@@ -2562,7 +2562,6 @@ pub async fn share_set_sender_preset_impl(
         .lock()
         .map_err(|_| LlError::new(ErrorCode::Internal))?;
     let old_epoch = coord.share.share_epoch;
-    let old_state = coord.state_epoch;
     share_stop_locked(runtime, generation).await?;
     // The existing authoritative worker acknowledges idle with the previous
     // share epoch. Never steal the room if someone else starts sharing.
@@ -2579,13 +2578,19 @@ pub async fn share_set_sender_preset_impl(
             if coord.share.share_epoch != old_epoch {
                 return false;
             }
-            if coord.state_epoch > old_state {
-                if coord.share.status == ShareCoordStatus::Idle {
-                    return true;
-                }
-                if coord.share.sharer_peer_id != current.self_peer_id {
-                    return false;
-                }
+            // The signaling coordinator's share-stop transition is the
+            // authority.  Some compatible coordinators update the share
+            // state without advancing the room-wide state_epoch, so using
+            // `state_epoch > old_state` as an ACK requirement can leave a
+            // quality switch stuck for five seconds even though the room is
+            // already idle.  The old epoch plus Idle status is sufficient:
+            // the request was sent only after an active local share, and the
+            // local sender/capture gate was cut before entering this loop.
+            if coord.share.status == ShareCoordStatus::Idle {
+                return true;
+            }
+            if coord.share.sharer_peer_id != current.self_peer_id {
+                return false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
