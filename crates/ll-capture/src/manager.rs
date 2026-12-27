@@ -23,6 +23,10 @@ pub type NativeCaptureBackend = crate::win_wgc::WinWgcBackend;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub type NativeCaptureBackend = crate::mock::MockCaptureBackend;
 
+/// Capture manager lifecycle notifications carry the exact committed generation.
+/// OS backends emit unscoped events; the manager adds the generation before dispatch.
+pub type ManagedCaptureEventCallback = Arc<dyn Fn(u64, CaptureEvent) + Send + Sync>;
+
 #[derive(Default)]
 struct ManagerState {
     self_window_bounds: Option<DisplayBounds>,
@@ -30,9 +34,10 @@ struct ManagerState {
     active_source: Option<CaptureSourceInfo>,
     active_preset: Option<QualityPresetId>,
     generation: u64,
+    closed_generation: Option<u64>,
     local_preview: crate::local_preview::LocalPreview,
     frame_callback: Option<FrameCallback>,
-    event_callback: Option<CaptureEventCallback>,
+    event_callback: Option<ManagedCaptureEventCallback>,
 }
 
 /// High-level screen/window capture manager wrapping any [`CaptureOsBackend`].
@@ -133,10 +138,24 @@ impl<B: CaptureOsBackend> CaptureManager<B> {
     }
 
     /// Registers or clears the callback receiving capture lifecycle events (e.g., `SourceClosed`).
-    pub fn set_event_callback(&self, cb: Option<CaptureEventCallback>) {
+    pub fn set_event_callback(&self, cb: Option<ManagedCaptureEventCallback>) {
         if let Ok(mut guard) = self.state.write() {
             guard.event_callback = cb;
         }
+    }
+
+    /// The generation of the committed live source, if any.
+    pub fn active_generation(&self) -> Option<u64> {
+        let state = self.state.read().ok()?;
+        (state.generation != 0 && state.active_source.is_some()).then_some(state.generation)
+    }
+
+    /// A queued close event is authoritative only until a replacement or explicit
+    /// stop supersedes it. Source IDs may be reused even within the same room.
+    pub fn is_current_closed_generation(&self, generation: u64) -> bool {
+        self.state
+            .read()
+            .is_ok_and(|state| state.generation == 0 && state.closed_generation == Some(generation))
     }
 
     /// Returns the currently captured source, if a capture session is active.
@@ -241,7 +260,10 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
                             guard.active_source = None;
                             guard.active_preset = None;
                             guard.generation = 0;
+                            guard.closed_generation = Some(generation);
                             guard.local_preview.clear();
+                        } else {
+                            return;
                         }
                         guard.cached_sources.retain(|s| s.id != *closed_id);
                     }
@@ -249,7 +271,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
                 guard.event_callback.clone()
             };
             if let Some(callback) = cb {
-                callback(event);
+                callback(generation, event);
             }
         });
 
@@ -272,6 +294,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
             ));
         }
         guard.generation = generation;
+        guard.closed_generation = None;
         guard.local_preview.prepare();
         let startup = pending_frame.lock().ok().and_then(|mut g| g.take());
         if let Some(frame) = startup.as_ref() {
@@ -303,6 +326,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         // Invalidate before asynchronous OS teardown so no late frame is delivered.
         if let Ok(mut guard) = self.state.write() {
             guard.generation = 0;
+            guard.closed_generation = None;
             guard.local_preview.clear();
         }
         self.backend.stop_capture().await?;
@@ -572,10 +596,10 @@ mod tests {
     async fn source_closed_event_clears_active_capture() {
         let manager =
             CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
-        let events: Arc<Mutex<Vec<CaptureEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events: Arc<Mutex<Vec<(u64, CaptureEvent)>>> = Arc::new(Mutex::new(Vec::new()));
         let events_sink = Arc::clone(&events);
-        manager.set_event_callback(Some(Arc::new(move |ev| {
-            events_sink.lock().unwrap().push(ev);
+        manager.set_event_callback(Some(Arc::new(move |generation, ev| {
+            events_sink.lock().unwrap().push((generation, ev));
         })));
 
         manager
@@ -587,18 +611,72 @@ mod tests {
             .await
             .expect("start window capture");
         assert!(manager.active_source().is_some());
+        let old_generation = manager.active_generation().unwrap();
+        let sources = manager.list_sources().await.unwrap();
 
         manager.backend().simulate_source_closed("window:game-1001");
 
         assert!(manager.active_source().is_none());
         assert!(manager.active_preset().is_none());
-        let recorded = events.lock().unwrap();
+        assert!(manager.is_current_closed_generation(old_generation));
         assert_eq!(
-            recorded.as_slice(),
-            &[CaptureEvent::SourceClosed {
-                source_id: "window:game-1001".to_owned()
-            }]
+            events.lock().unwrap().as_slice(),
+            &[(
+                old_generation,
+                CaptureEvent::SourceClosed {
+                    source_id: "window:game-1001".to_owned()
+                }
+            )]
         );
+
+        // The window ID can be reused by an OS or by a source-switch rollback.
+        // A close notification already queued on the app's room lock must not
+        // become authoritative once the new capture has committed.
+        manager.backend().set_sources(sources);
+        manager
+            .start_capture(
+                ShareSourceKind::Window,
+                "window:game-1001",
+                QualityPresetId::Office1080p30,
+            )
+            .await
+            .unwrap();
+        let new_generation = manager.active_generation().unwrap();
+        assert_ne!(old_generation, new_generation);
+        assert!(!manager.is_current_closed_generation(old_generation));
+        manager.backend().simulate_source_closed("window:game-1001");
+        assert!(!manager.is_current_closed_generation(old_generation));
+        assert!(manager.is_current_closed_generation(new_generation));
+        manager.stop_capture().await.unwrap();
+        assert!(!manager.is_current_closed_generation(new_generation));
+    }
+
+    #[tokio::test]
+    async fn failed_replacement_preserves_committed_capture_generation() {
+        let manager =
+            CaptureManager::new_with_backend(MockCaptureBackend::new_windows_dual_monitor());
+        manager
+            .start_capture(
+                ShareSourceKind::Display,
+                "display:win-primary",
+                QualityPresetId::Ultra4k60,
+            )
+            .await
+            .unwrap();
+        let generation = manager.active_generation().unwrap();
+        // A disappearing window must not force a restart of the already healthy display.
+        assert!(manager
+            .start_capture(
+                ShareSourceKind::Window,
+                "window:missing",
+                QualityPresetId::Ultra4k60,
+            )
+            .await
+            .is_err());
+        assert_eq!(manager.active_generation(), Some(generation));
+        assert_eq!(manager.active_source().unwrap().id, "display:win-primary");
+        assert!(manager.backend().is_capturing());
+        assert!(manager.backend().emit_synthetic_frame().is_some());
     }
 
     #[tokio::test]

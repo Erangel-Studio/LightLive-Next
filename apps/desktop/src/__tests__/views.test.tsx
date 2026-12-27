@@ -254,6 +254,22 @@ describe("V1 Views smoke tests", () => {
     expect(screen.getByText(/等待有效画面/)).toBeInTheDocument();
   });
 
+  it("does not label the stream stable when frames arrive but local decoding and drawing stall", () => {
+    const snapshot = buildRoomSnapshot({ sharing: true });
+    useAppStore.getState().setSnapshot(snapshot);
+    useAppStore.getState().setMediaStats({ roomSessionId: snapshot.imgBaseUrl, shareEpoch: 3, connectionType: "direct", rttMs: 35, lossPct: 0, width: 2560, height: 1440, fps: 48, bitrateKbps: 4592, qualityState: "stable" });
+    useAppStore.getState().setVideoFrameAvailable(3, true);
+    render(<div data-testid="video-renderer" data-video-share-epoch="3" data-video-input-fps="31" data-video-decoded-fps="6" data-video-rendered-fps="6" data-video-decode-drops="192" data-video-decoder-resets="13" data-video-decode-to-output-p95-ms="9" data-video-canvas-draw-p95-ms="0" />);
+    useAppStore.getState().openModal("details");
+    render(<ShareDetailsModal />);
+    expect(screen.getByText("接收中 · 解码/绘制波动")).toBeVisible();
+    expect(screen.queryByText("流畅稳定")).not.toBeInTheDocument();
+    expect(screen.getByText("解码丢帧")).toBeVisible();
+    expect(screen.getByText("192")).toBeVisible();
+    expect(screen.getByText("13")).toBeVisible();
+    expect(screen.getByText("9 ms")).toBeVisible();
+  });
+
   it("shows real ICE rates and sender metrics from the FPS-adjacent diagnostic button", () => {
     const snapshot = buildRoomSnapshot({ sharing: true, sharerIsSelf: true, hideLocalMirror: true });
     useAppStore.getState().setSnapshot(snapshot);

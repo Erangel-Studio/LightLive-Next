@@ -74,10 +74,18 @@ export function ShareDetailsModal() {
         : "等待连接";
 
   const hasVideo = Boolean(mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && displayFps != null && displayFps > 0 && mediaStats.bitrateKbps > 0 && (isSharer || videoFrameAvailable));
+  // Native arrival does not establish smooth rendering. Only flag local
+  // pipeline pressure when there are actual input frames to compare; quiet
+  // static scenes and unavailable samples must not look like dropped frames.
+  const rendererInput = renderer?.inputFps;
+  const rendererLimited = rendererInput != null && rendererInput >= 10 && (
+    (renderer?.decodedFps != null && renderer.decodedFps < rendererInput / 2) ||
+    (renderer?.renderedFps != null && renderer.renderedFps < rendererInput / 2)
+  );
   const qualityLabel = isReconnecting ? "正在重连" : !isSharing ? "未共享画面" :
     isSharer && noViewers ? "本机共享中 · 暂无观众（无发送统计）" :
     !hasVideo ? (isSharer && permissions.screen !== "granted" ? "等待有效画面（请检查录屏权限）" : "等待有效画面或采集异常") :
-    isSharer ? "发送中（未验证对端出画）" : mediaStats?.qualityState === "degraded"
+    isSharer ? "发送中（未验证对端出画）" : rendererLimited ? "接收中 · 解码/绘制波动" : mediaStats?.qualityState === "degraded"
       ? "画质受限"
       : mediaStats?.qualityState === "recovered"
         ? "已恢复"
@@ -153,6 +161,10 @@ export function ShareDetailsModal() {
                   <Metric label="IPC 到达帧率" value={optionalNumber(renderer?.inputFps, "fps")} />
                   <Metric label="解码输出帧率" value={optionalNumber(renderer?.decodedFps, "fps")} />
                   <Metric label="Canvas 绘制帧率" value={optionalNumber(renderer?.renderedFps, "fps")} />
+                  <Metric label="解码丢帧" value={renderer?.decodeDrops?.toString() ?? "--"} />
+                  <Metric label="解码重置" value={renderer?.decoderResets?.toString() ?? "--"} />
+                  <Metric label="解码 P95" value={optionalNumber(renderer?.decodeToOutputP95Ms, "ms", 1)} />
+                  <Metric label="绘制 P95" value={optionalNumber(renderer?.canvasDrawP95Ms, "ms", 1)} />
                 </>}
                 <Metric label="视频码率" value={formatRate(mediaStats?.bitrateKbps)} />
                 <Metric label="当前状态" value={qualityLabel} />

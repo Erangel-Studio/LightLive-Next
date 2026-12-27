@@ -152,9 +152,9 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect("description" in configuredArgs[0]).toBe(false);
     expect(decodedChunks).toHaveLength(1);
 
-    // 3. Backpressure: queueSize > 2 drops delta and requests PLI keyframe
+    // 3. Absolute queue bound drops delta and requests PLI keyframe
     const oldOutput = mockOutputCb!;
-    mockQueueSize = 3;
+    mockQueueSize = 8;
     packetHandler!(
       encodeVideoFramePacket({
         codec: VIDEO_CODEC_H264_ANNEXB,
@@ -211,6 +211,33 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect(getVideoRendererLatencyDiagnostics(5)).toMatchObject({
       inputFps: 0, decodedFps: 0, renderedFps: 0,
     });
+  });
+
+  it("absorbs a short IPC burst without discarding the GOP, but resets aged queued work", async () => {
+    render(<WebCodecsCanvas shareEpoch={9} />);
+    await vi.advanceTimersByTimeAsync(0);
+    const sendFrame = (timestampUs: number, keyframe = false) => packetHandler!(encodeVideoFramePacket({
+      codec: VIDEO_CODEC_H264_ANNEXB,
+      flags: keyframe ? VIDEO_FLAG_KEYFRAME : 0,
+      shareEpoch: 9, width: 2560, height: 1440, timestampUs,
+      payload: keyframe ? new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0, 0x33, 0, 0, 0, 1, 0x65, 0x88]) : new Uint8Array([0, 0, 0, 1, 0x41, 0x9a]),
+    }));
+    sendFrame(100, true);
+    sendFrame(200);
+    sendFrame(300);
+    mockQueueSize = 3;
+    sendFrame(400); // Four frames arrived in one recent IPC burst.
+    expect(decodedChunks.map(c => c.timestamp)).toEqual([100, 200, 300, 400]);
+    expect(configuredArgs).toHaveLength(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(55); });
+    sendFrame(500); // Sustained aged queue now requires a fresh keyframe.
+    expect(decodedChunks.map(c => c.timestamp)).toEqual([100, 200, 300, 400]);
+    mockQueueSize = 0;
+    sendFrame(600);
+    expect(decodedChunks).toHaveLength(4);
+    sendFrame(700, true);
+    expect(configuredArgs).toHaveLength(2);
+    expect(decodedChunks.at(-1)?.timestamp).toBe(700);
   });
 
   it("never reconfigures on delta configReset, keeps canvas visible across static stalls/recovery, and awaits keyframe after backpressure drop", async () => {
@@ -290,7 +317,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect(decodedChunks).toHaveLength(3);
 
     // 4. Backpressure drop enters awaitingKeyframe so subsequent delta frames wait for a fresh IDR
-    mockQueueSize = 3;
+    mockQueueSize = 8;
     packetHandler!(
       encodeVideoFramePacket({
         codec: VIDEO_CODEC_H264_ANNEXB,

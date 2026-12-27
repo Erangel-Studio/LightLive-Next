@@ -2281,22 +2281,19 @@ impl AppRuntime {
     pub fn bind_capture_events(self: &Arc<Self>) {
         if let Some(manager) = &self.real_capture {
             let weak = Arc::downgrade(self);
-            manager.set_event_callback(Some(Arc::new(move |event| {
+            manager.set_event_callback(Some(Arc::new(move |capture_generation, _event| {
                 let Some(rt) = weak.upgrade() else { return };
-                let ll_capture::CaptureEvent::SourceClosed { source_id } = event;
                 let generation = *rt.room_generation.borrow();
                 tauri::async_runtime::spawn(async move {
                     let _operation = rt.room_op.lock().await;
                     if *rt.room_generation.borrow() != generation {
                         return;
                     }
-                    // Ignore late callbacks for a previously replaced source.
-                    if rt
-                        .real_capture
-                        .as_ref()
-                        .and_then(|m| m.active_source())
-                        .is_some_and(|s| s.id != source_id)
-                    {
+                    // A rollback may recreate the same OS source ID. Only the exact
+                    // capture generation that closed can end the current share.
+                    if !rt.real_capture.as_ref().is_some_and(|capture| {
+                        capture.is_current_closed_generation(capture_generation)
+                    }) {
                         return;
                     }
                     let snapshot = rt.ui_snapshot();

@@ -232,6 +232,8 @@ struct SentVideoRate {
     kbps: u32,
     pair: PairRate,
     encoder: EncoderRate,
+    stream_id: Option<String>,
+    sent_frames: EncoderRate,
 }
 
 impl SentVideoRate {
@@ -241,6 +243,8 @@ impl SentVideoRate {
         self.kbps = 0;
         self.pair = PairRate::default();
         self.encoder = EncoderRate::default();
+        self.stream_id = None;
+        self.sent_frames = EncoderRate::default();
     }
 
     fn sample(&mut self, generation: u64, epoch: u32, at: Instant, bytes: u64) -> u32 {
@@ -1686,6 +1690,11 @@ impl PeerSession {
         // Snapshot owned handles/settings, so the engine can drop its global map lock
         // before waiting for a native asynchronous stats callback.
         let pc = self.pc.clone();
+        let sender = self
+            .video_sender
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
         let allocation = self.last_allocation();
         let viewer_preset = self.viewer_max_preset();
         let sent_rate = Arc::clone(&self.sent_video_rate);
@@ -1695,10 +1704,26 @@ impl PeerSession {
         let epoch = share_epoch.load(Ordering::Acquire);
         let generation = sent_rate.lock().ok().map(|rate| rate.generation);
         async move {
-            let stats = tokio::time::timeout(Duration::from_secs(2), pc.get_stats())
-                .await
-                .ok()?
-                .ok()?;
+            // The PC-wide report includes retired senders and the receiver's
+            // passthrough decoder (which intentionally reports 2x2 dummy frames).
+            // Query only the currently attached sender for outbound video, in
+            // parallel with the PC report needed for ICE and voice statistics.
+            let (stats, sender_stats) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(2), pc.get_stats()),
+                async {
+                    match sender.as_ref() {
+                        Some(sender) => {
+                            tokio::time::timeout(Duration::from_secs(2), sender.get_stats())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or_default()
+                        }
+                        None => Vec::new(),
+                    }
+                }
+            );
+            let stats = stats.ok()?.ok()?;
             if closed.load(Ordering::Acquire) {
                 return None;
             }
@@ -1706,42 +1731,23 @@ impl PeerSession {
             let voice_transport = voice_rate.lock().ok().and_then(|mut rate| {
                 voice_transport_details(&stats, &mids, &mut rate, Instant::now())
             });
-            let outbound = video_outbound(&stats);
-            let mut selected = selected_ice_route_details(&stats);
+            let outbound = video_outbound(&sender_stats);
+            let mut selected = selected_ice_route_details(&stats, outbound);
             let connection_type = selected.connection_type.to_owned();
             let rtt_ms = selected.rtt_ms;
             let mut encoder_details =
-                outbound.map(|ob| encoder_details(&stats, ob, allocation.as_ref()));
-            let mut width = outbound.map_or(0, |ob| ob.outbound.frame_width);
-            let mut height = outbound.map_or(0, |ob| ob.outbound.frame_height);
+                outbound.map(|ob| encoder_details(&sender_stats, ob, allocation.as_ref()));
+            let (width, height) = outbound_video_dimensions(outbound);
             let mut fps = outbound.map_or(0, |ob| ob.outbound.frames_per_second.round() as u32);
-            let mut video_bytes_sent = 0u64;
+            let video_bytes_sent = outbound.map_or(0, |ob| ob.sent.bytes_sent);
             let mut loss_pct = 0.0f32;
-            let mut limited = false;
+            let limited = outbound.is_some_and(|ob| {
+                ob.outbound.quality_limitation_reason != QualityLimitationReason::None
+            });
 
             for st in &stats {
                 match st {
-                    RtcStats::OutboundRtp(ob)
-                        if ob.stream.kind == "video"
-                            && outbound.is_none_or(|selected| {
-                                selected.stream.transport_id == ob.stream.transport_id
-                            }) =>
-                    {
-                        // Sum same-transport video payload (including other encodings). The
-                        // dimensions above and selected ICE route refer to the same primary video.
-                        video_bytes_sent = video_bytes_sent.saturating_add(ob.sent.bytes_sent);
-                        if ob.outbound.quality_limitation_reason != QualityLimitationReason::None {
-                            limited = true;
-                        }
-                    }
-                    RtcStats::InboundRtp(ib) if ib.stream.kind == "video" => {
-                        if width == 0 && ib.inbound.frame_width > 0 {
-                            width = ib.inbound.frame_width;
-                            height = ib.inbound.frame_height;
-                        }
-                        if fps == 0 && ib.inbound.frames_per_second > 0.0 {
-                            fps = ib.inbound.frames_per_second.round() as u32;
-                        }
+                    RtcStats::InboundRtp(ib) if ib.stream.kind == "video" && sender.is_none() => {
                         let total =
                             ib.received.packets_received as i64 + ib.received.packets_lost.max(0);
                         if total > 0 {
@@ -1750,7 +1756,9 @@ impl PeerSession {
                         }
                     }
                     RtcStats::RemoteInboundRtp(rib)
-                        if rib.stream.kind == "video" && rib.remote_inbound.fraction_lost > 0.0 =>
+                        if outbound.is_some_and(|ob| ob.rtc.id == rib.remote_inbound.local_id)
+                            && rib.stream.kind == "video"
+                            && rib.remote_inbound.fraction_lost > 0.0 =>
                     {
                         loss_pct = loss_pct.max((rib.remote_inbound.fraction_lost * 100.0) as f32);
                     }
@@ -1772,6 +1780,12 @@ impl PeerSession {
                         rate.pair = PairRate::default();
                     }
                     if let (Some(ob), Some(details)) = (outbound, encoder_details.as_mut()) {
+                        if rate.stream_id.as_deref() != Some(ob.rtc.id.as_str()) {
+                            // SSRC/encoding changes cannot share a byte-rate baseline.
+                            rate.last = None;
+                            rate.kbps = 0;
+                            rate.stream_id = Some(ob.rtc.id.clone());
+                        }
                         (details.encoded_fps, details.mean_encode_ms) = rate.encoder.sample(
                             epoch,
                             &ob.rtc.id,
@@ -1779,15 +1793,38 @@ impl PeerSession {
                             ob.outbound.frames_encoded,
                             ob.outbound.total_encode_time,
                         );
+                        // Some native encoders expose sent-frame counters but no
+                        // usable encoder counters. Use measured RTP cadence for
+                        // overall FPS without presenting it as encoding cadence.
+                        let (sent_fps, _) = rate.sent_frames.sample(
+                            epoch,
+                            &ob.rtc.id,
+                            at,
+                            ob.outbound.frames_sent,
+                            0.0,
+                        );
+                        if fps == 0 {
+                            fps = sent_fps.unwrap_or(0);
+                        }
                     } else {
                         rate.encoder = EncoderRate::default();
+                        rate.sent_frames = EncoderRate::default();
+                        rate.stream_id = None;
+                        rate.last = None;
+                        rate.kbps = 0;
                     }
-                    rate.sample(generation, epoch, at, video_bytes_sent)
+                    if outbound.is_some() {
+                        rate.sample(generation, epoch, at, video_bytes_sent)
+                    } else {
+                        0
+                    }
                 } else {
-                    0
+                    // The asynchronous native callback raced a share transition.
+                    // Do not publish dimensions or counters from a retired sender.
+                    return None;
                 }
             } else {
-                0
+                return None;
             };
 
             // The native outbound-rtp `framesPerSecond` field is a separate
@@ -2692,19 +2729,41 @@ fn voice_transport_details(
     })
 }
 
+/// Accept only reports scoped to the current sender in production. Prefer
+/// records with real frame evidence over auxiliary RTP/RTX records.
 fn video_outbound(stats: &[RtcStats]) -> Option<&OutboundRtpStats> {
     stats
         .iter()
         .filter_map(|s| match s {
             RtcStats::OutboundRtp(ob)
                 if ob.stream.kind == "video"
-                    && (ob.outbound.frame_width > 0 || !ob.outbound.media_source_id.is_empty()) =>
+                    && (ob.outbound.frame_width > 0
+                        || !ob.outbound.media_source_id.is_empty()
+                        || ob.outbound.frames_sent > 0
+                        || ob.outbound.frames_encoded > 0
+                        || !ob.outbound.encoder_implementation.is_empty()) =>
             {
                 Some(ob)
             }
             _ => None,
         })
-        .max_by_key(|ob| (ob.outbound.active, ob.sent.bytes_sent))
+        .max_by_key(|ob| {
+            (
+                ob.outbound.active,
+                ob.outbound.frames_sent > 0 || ob.outbound.frames_encoded > 0,
+                outbound_video_dimensions(Some(ob)) != (0, 0),
+                ob.outbound.frames_sent.max(ob.outbound.frames_encoded),
+                ob.sent.bytes_sent,
+            )
+        })
+}
+
+fn outbound_video_dimensions(outbound: Option<&OutboundRtpStats>) -> (u32, u32) {
+    outbound
+        .filter(|ob| ob.outbound.frame_width > 2 && ob.outbound.frame_height > 2)
+        .map_or((0, 0), |ob| {
+            (ob.outbound.frame_width, ob.outbound.frame_height)
+        })
 }
 
 fn encoder_details(
@@ -2860,8 +2919,11 @@ struct SelectedIceRoute<'a> {
 /// Follow the transport actually used by video, if known. Otherwise use the selected pair with
 /// the most traffic (typically the sole BUNDLE transport). Never report a mere successful probe.
 /// A transport ID and candidate-pair ID remain private to this collector.
-fn selected_ice_route_details(stats: &[RtcStats]) -> SelectedIceRoute<'_> {
-    let video_transport = video_outbound(stats)
+fn selected_ice_route_details<'a>(
+    stats: &'a [RtcStats],
+    outbound: Option<&OutboundRtpStats>,
+) -> SelectedIceRoute<'a> {
+    let video_transport = outbound
         .map(|ob| ob.stream.transport_id.as_str())
         .filter(|id| !id.is_empty())
         .or_else(|| {
@@ -2989,7 +3051,7 @@ fn selected_ice_route_details(stats: &[RtcStats]) -> SelectedIceRoute<'_> {
 
 #[cfg(test)]
 fn selected_ice_route(stats: &[RtcStats]) -> (&'static str, u32) {
-    let route = selected_ice_route_details(stats);
+    let route = selected_ice_route_details(stats, video_outbound(stats));
     (route.connection_type, route.rtt_ms)
 }
 
@@ -3010,6 +3072,42 @@ mod stats_tests {
             {"type":"remote-inbound-rtp","id":"other-remote","kind":"audio","ssrc":45,"localId":"tx-share","roundTripTime":0.6,"roundTripTimeMeasurements":1,"fractionLost":0.5},
             {"type":"outbound-rtp","id":"video","kind":"video","ssrc":45,"bytesSent":999999}
         ])).unwrap()
+    }
+
+    #[test]
+    fn current_sender_report_excludes_retired_tracks_and_receiver_dummy() {
+        let pc_report: Vec<RtcStats> = serde_json::from_value(serde_json::json!([
+            {"type":"outbound-rtp","id":"retired","kind":"video","active":true,"frameWidth":2560,"frameHeight":1440,"bytesSent":90000000,"framesEncoded":10000},
+            {"type":"inbound-rtp","id":"receiver-dummy","kind":"video","frameWidth":2,"frameHeight":2,"framesPerSecond":0}
+        ])).unwrap();
+        let current_report: Vec<RtcStats> = serde_json::from_value(serde_json::json!([
+            {"type":"outbound-rtp","id":"current","kind":"video","active":true,"frameWidth":1920,"frameHeight":1080,"framesSent":39,"framesEncoded":39,"bytesSent":450000,"mediaSourceId":"current-source"},
+            {"type":"outbound-rtp","id":"auxiliary","kind":"video","active":true,"bytesSent":9999999},
+            {"type":"media-source","id":"current-source","kind":"video","width":1920,"height":1080,"framesPerSecond":60}
+        ])).unwrap();
+        assert_eq!(video_outbound(&pc_report).unwrap().rtc.id, "retired");
+        let current = video_outbound(&current_report).unwrap();
+        assert_eq!(current.rtc.id, "current");
+        assert_eq!(outbound_video_dimensions(Some(current)), (1920, 1080));
+        assert_eq!(
+            encoder_details(&current_report, current, None).source_fps,
+            Some(60)
+        );
+        assert_eq!(outbound_video_dimensions(video_outbound(&[])), (0, 0));
+    }
+
+    #[test]
+    fn sender_without_dimensions_does_not_report_dummy_or_source_as_output() {
+        let report: Vec<RtcStats> = serde_json::from_value(serde_json::json!([
+            {"type":"outbound-rtp","id":"current","kind":"video","active":true,"framesSent":39,"frameWidth":2,"frameHeight":2,"mediaSourceId":"source","bytesSent":450000},
+            {"type":"media-source","id":"source","kind":"video","width":1920,"height":1080,"framesPerSecond":60}
+        ])).unwrap();
+        let current = video_outbound(&report).unwrap();
+        assert_eq!(outbound_video_dimensions(Some(current)), (0, 0));
+        assert_eq!(
+            encoder_details(&report, current, None).source_width,
+            Some(1920)
+        );
     }
 
     #[test]
@@ -3179,7 +3277,7 @@ mod stats_tests {
             {"type":"media-source","id":"screen-source","kind":"video","width":3456,"height":2234}
         ]);
         let stats: Vec<RtcStats> = serde_json::from_value(fixtures).unwrap();
-        let route = selected_ice_route_details(&stats);
+        let route = selected_ice_route_details(&stats, video_outbound(&stats));
         assert_eq!((route.connection_type, route.rtt_ms), ("relay", 31));
         let details = route.details.unwrap();
         assert_eq!(details.local_candidate_type, IceCandidateKind::Relay);
