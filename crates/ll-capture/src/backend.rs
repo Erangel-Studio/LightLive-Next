@@ -64,6 +64,26 @@ pub type EncodeFeedbackCallback = Arc<dyn Fn() -> (bool, Option<(u32, u32)>) + S
 /// Callback invoked when capture lifecycle events occur (such as source closure).
 pub type CaptureEventCallback = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
 
+#[derive(Debug, Clone, Default)]
+pub struct NativeCaptureDiagnostics {
+    pub active: bool,
+    pub input_path: Option<String>,
+    pub encoder_backend: Option<String>,
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
+    pub target_width: Option<u32>,
+    pub target_height: Option<u32>,
+    pub pending_frames: u32,
+    pub submit_last_ms: Option<f64>,
+    pub poll_last_ms: Option<f64>,
+    pub submit_count: u64,
+    pub poll_count: u64,
+    pub output_count: u64,
+    pub submit_failures: u64,
+    pub last_hresult: Option<i32>,
+    pub cpu_fallback_active: bool,
+}
+
 /// Computes physical output dimensions within the preset while preserving
 /// aspect ratio and even alignment. Ultra retains native non-16:9 sizes inside
 /// its 4K pixel budget and encoder axis limit; other presets use their width/height box.
@@ -156,6 +176,7 @@ pub trait CaptureOsBackend: Send + Sync {
     /// ignore it and continue to emit raw frames through `FrameCallback`.
     fn set_encoded_frame_callback(&self, _callback: Option<EncodedFrameCallback>) {}
     fn set_encode_feedback_callback(&self, _callback: Option<EncodeFeedbackCallback>) {}
+    fn native_capture_diagnostics(&self) -> Option<NativeCaptureDiagnostics> { None }
 }
 
 #[cfg(test)]

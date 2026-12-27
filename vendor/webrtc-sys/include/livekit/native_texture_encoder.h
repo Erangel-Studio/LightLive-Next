@@ -32,6 +32,7 @@ extern "C" bool native_texture_encoder_submit(NativeTextureEncoder* encoder,
                                    uint32_t bitrate_bps);
 extern "C" bool native_texture_encoder_poll(NativeTextureEncoder* encoder);
 extern "C" int32_t native_texture_encoder_error(NativeTextureEncoder* encoder);
+extern "C" uint32_t native_texture_encoder_pending(NativeTextureEncoder* encoder);
 extern "C" void native_texture_encoder_destroy(NativeTextureEncoder* encoder);
 
 }  // namespace livekit

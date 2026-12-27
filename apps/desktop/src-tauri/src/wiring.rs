@@ -3237,6 +3237,26 @@ impl AppRuntime {
             });
         }
         raw["reconnect"] = self.reconnect_diagnostics();
+        if let Some(d) = self.real_capture.as_ref().and_then(|capture| capture.native_capture_diagnostics()) {
+            raw["nativeCapture"] = json!({
+                "active": d.active,
+                "inputPath": d.input_path,
+                "encoderBackend": d.encoder_backend,
+                "sourceWidth": d.source_width,
+                "sourceHeight": d.source_height,
+                "targetWidth": d.target_width,
+                "targetHeight": d.target_height,
+                "pendingFrames": d.pending_frames,
+                "submitLastMs": d.submit_last_ms,
+                "pollLastMs": d.poll_last_ms,
+                "submitCount": d.submit_count,
+                "pollCount": d.poll_count,
+                "outputCount": d.output_count,
+                "submitFailures": d.submit_failures,
+                "lastHresult": d.last_hresult,
+                "cpuFallbackActive": d.cpu_fallback_active,
+            });
+        }
         let json = audit_and_redact(&raw.to_string(), &secrets).0;
         if let Ok(mut cache) = self.diagnostic_cache.write() {
             *cache = Some(json.clone());

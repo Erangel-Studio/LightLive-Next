@@ -18,7 +18,7 @@ use tracing::warn;
 
 use crate::backend::{
     CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, EncodeFeedbackCallback,
-    EncodedFrameCallback, FrameCallback,
+    EncodedFrameCallback, FrameCallback, NativeCaptureDiagnostics,
 };
 
 // WGC sends a native Closed event for the exact GraphicsCaptureItem, checked
@@ -246,6 +246,7 @@ pub struct WinWgcBackend {
     frame_tap: Mutex<Option<WgcFrameTap>>,
     encoded_callback: Mutex<Option<EncodedFrameCallback>>,
     feedback_callback: Mutex<Option<EncodeFeedbackCallback>>,
+    native_diagnostics: Arc<Mutex<NativeCaptureDiagnostics>>,
 }
 
 impl WinWgcBackend {
@@ -255,6 +256,7 @@ impl WinWgcBackend {
             frame_tap: Mutex::new(None),
             encoded_callback: Mutex::new(None),
             feedback_callback: Mutex::new(None),
+            native_diagnostics: Arc::new(Mutex::new(NativeCaptureDiagnostics::default())),
         }
     }
 
@@ -331,6 +333,13 @@ impl WinWgcBackend {
             loop_state.stop_flag.store(true, Ordering::SeqCst);
             loop_state.handle.abort();
         }
+        if let Ok(mut d) = self.native_diagnostics.lock() {
+            d.active = false;
+            d.input_path = None;
+            d.encoder_backend = None;
+            d.pending_frames = 0;
+            d.cpu_fallback_active = false;
+        }
     }
 }
 
@@ -371,6 +380,10 @@ impl CaptureOsBackend for WinWgcBackend {
         }
     }
 
+    fn native_capture_diagnostics(&self) -> Option<NativeCaptureDiagnostics> {
+        self.native_diagnostics.lock().ok().map(|g| g.clone())
+    }
+
     async fn start_capture(
         &self,
         source_kind: ShareSourceKind,
@@ -407,6 +420,7 @@ impl CaptureOsBackend for WinWgcBackend {
         let tap = self.frame_tap.lock().ok().and_then(|g| g.clone());
         let encoded_callback = self.encoded_callback.lock().ok().and_then(|g| g.clone());
         let feedback_callback = self.feedback_callback.lock().ok().and_then(|g| g.clone());
+        let native_diagnostics = Arc::clone(&self.native_diagnostics);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop_flag);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), LlError>>();
@@ -425,9 +439,16 @@ impl CaptureOsBackend for WinWgcBackend {
                     preset,
                     encoded_callback.clone(),
                     feedback_callback.clone(),
+                    native_diagnostics.clone(),
                 ) {
                     Ok(capture) => Some(capture),
                     Err(err) => {
+                        if let Ok(mut d) = native_diagnostics.lock() {
+                            d.active = false;
+                            d.input_path = None;
+                            d.encoder_backend = None;
+                            d.cpu_fallback_active = true;
+                        }
                         if let Some(tx) = ready.take() {
                             let _ = tx.send(Err(err));
                         }

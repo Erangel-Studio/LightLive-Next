@@ -434,6 +434,10 @@ extern "C" int32_t native_texture_encoder_error(NativeTextureEncoder* encoder) {
   return encoder ? static_cast<int32_t>(encoder->impl.last_error) : E_POINTER;
 }
 
+extern "C" uint32_t native_texture_encoder_pending(NativeTextureEncoder* encoder) {
+  return encoder ? static_cast<uint32_t>(encoder->impl.pending_samples.size()) : 0;
+}
+
 extern "C" void native_texture_encoder_destroy(NativeTextureEncoder* encoder) { delete encoder; }
 
 }  // namespace livekit

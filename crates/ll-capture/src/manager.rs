@@ -12,7 +12,7 @@ use ll_proto::{
 use crate::anti_mirror::is_window_mostly_on_display;
 use crate::backend::{
     CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame,
-    EncodeFeedbackCallback, EncodedFrameCallback, FrameCallback,
+    EncodeFeedbackCallback, EncodedFrameCallback, FrameCallback, NativeCaptureDiagnostics,
 };
 
 #[cfg(target_os = "macos")]
@@ -93,6 +93,10 @@ impl<B: CaptureOsBackend> CaptureManager<B> {
     /// Returns whether OS screen capture permission is currently granted.
     pub fn has_screen_capture_permission(&self) -> bool {
         self.backend.has_screen_capture_permission()
+    }
+
+    pub fn native_capture_diagnostics(&self) -> Option<NativeCaptureDiagnostics> {
+        self.backend.native_capture_diagnostics()
     }
 
     /// Updates the current bounds of LightLive's own window for anti-Hall-of-Mirrors checks.

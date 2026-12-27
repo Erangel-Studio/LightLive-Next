@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{info, warn};
 use windows::core::{factory, Interface};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
@@ -24,7 +25,7 @@ use windows::Win32::System::WinRT::{
 
 use crate::backend::{
     fit_dimensions_to_preset, CapturedEncodedFrame, CapturedRawFrame, EncodeFeedbackCallback,
-    EncodedFrameCallback, RawFrameFormat,
+    EncodedFrameCallback, NativeCaptureDiagnostics, RawFrameFormat,
 };
 use crate::staging_order::StagingOrder;
 use ll_proto::{ErrorCode, LlError, QualityPresetId};
@@ -169,6 +170,10 @@ impl NativeTextureEncoder {
     fn error(&self) -> i32 {
         unsafe { webrtc_sys::native_texture_encoder::native_texture_encoder_error(self.raw) }
     }
+
+    fn pending(&self) -> u32 {
+        unsafe { webrtc_sys::native_texture_encoder::native_texture_encoder_pending(self.raw) }
+    }
 }
 
 impl Drop for NativeTextureEncoder {
@@ -192,6 +197,7 @@ pub(super) struct WgcCapture {
     feedback_callback: Option<EncodeFeedbackCallback>,
     encoded_since_poll: bool,
     native_encoder_failures: u32,
+    diagnostics: Arc<std::sync::Mutex<NativeCaptureDiagnostics>>,
     _apartment: Apartment,
 }
 
@@ -202,6 +208,7 @@ impl WgcCapture {
         preset: QualityPresetId,
         encoded_callback: Option<EncodedFrameCallback>,
         feedback_callback: Option<EncodeFeedbackCallback>,
+        diagnostics: Arc<std::sync::Mutex<NativeCaptureDiagnostics>>,
     ) -> Result<Self, LlError> {
         let apartment = Apartment::new()?;
         if !GraphicsCaptureSession::IsSupported().map_err(|e| error("check support", e))? {
@@ -294,6 +301,16 @@ impl WgcCapture {
             }
             encoder
         });
+        if let Ok(mut d) = diagnostics.lock() {
+            d.active = encoder.is_some();
+            d.input_path = encoder.as_ref().map(|_| "d3d11_nv12".into());
+            d.encoder_backend = encoder.as_ref().map(|_| "media_foundation_gpu_mft".into());
+            d.source_width = Some(size.Width as u32);
+            d.source_height = Some(size.Height as u32);
+            d.target_width = Some(width);
+            d.target_height = Some(height);
+            d.cpu_fallback_active = encoder.is_none();
+        }
         let ret = Self {
             item,
             pool,
@@ -309,6 +326,7 @@ impl WgcCapture {
             feedback_callback,
             encoded_since_poll: false,
             native_encoder_failures: 0,
+            diagnostics,
             _apartment: apartment,
         };
         ret.session.StartCapture().map_err(|e| error("start", e))?;
@@ -329,7 +347,15 @@ impl WgcCapture {
         let Some(encoder) = self.encoder.as_ref() else {
             return false;
         };
+        let started = Instant::now();
         let ready = encoder.poll();
+        let pending = encoder.pending();
+        if let Ok(mut d) = self.diagnostics.lock() {
+            d.poll_count = d.poll_count.saturating_add(1);
+            d.poll_last_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+            d.pending_frames = pending;
+            if ready { d.output_count = d.output_count.saturating_add(1); }
+        }
         if !ready {
             let code = encoder.error();
             if code != 0 {
@@ -476,13 +502,26 @@ impl WgcCapture {
                 .map(|callback| callback())
                 .unwrap_or((false, None));
             let bitrate_bps = rate.map(|(bitrate, _)| bitrate).unwrap_or(encoder.bitrate_bps);
-            if encoder.submit(&texture, timestamp_us, force_keyframe, bitrate_bps) {
+            let started = Instant::now();
+            let submitted = encoder.submit(&texture, timestamp_us, force_keyframe, bitrate_bps);
+            let pending = encoder.pending();
+            if let Ok(mut d) = self.diagnostics.lock() {
+                d.submit_count = d.submit_count.saturating_add(1);
+                d.submit_last_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                d.pending_frames = pending;
+            }
+            if submitted {
                 self.native_encoder_failures = 0;
                 self.encoded_since_poll = true;
                 let _ = frame.Close();
                 return Ok(());
             }
             self.native_encoder_failures = self.native_encoder_failures.saturating_add(1);
+            if let Ok(mut d) = self.diagnostics.lock() {
+                d.submit_failures = d.submit_failures.saturating_add(1);
+                d.last_hresult = Some(encoder.error());
+                d.cpu_fallback_active = true;
+            }
             if self.native_encoder_failures == 1 || self.native_encoder_failures % 30 == 0 {
                 warn!(
                     failures = self.native_encoder_failures,
