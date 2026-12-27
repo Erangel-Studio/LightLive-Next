@@ -553,6 +553,7 @@ void NvEncoder::EncodeRegisteredResource(
 
   const uint32_t buffer_index = m_iToSend % m_nEncoderBuffer;
   NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
+  params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
   params.inputBuffer = map.mappedResource;
   params.bufferFmt = bufferFormat;
   params.inputWidth = width;
