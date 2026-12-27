@@ -419,6 +419,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (snap.phase !== "active") return;
     if ((isTauriRuntime() || stats.roomSessionId !== undefined) && stats.roomSessionId !== snap.imgBaseUrl) return;
     if (stats.shareEpoch !== undefined && stats.shareEpoch !== snap.coord?.share.shareEpoch) return;
+    // WebRTC reports can briefly omit video dimensions/FPS while the sender is
+    // still alive. Keep the last valid snapshot instead of flickering to waiting.
+    const validVideoStats = Number.isFinite(stats.width) && stats.width > 2
+      && Number.isFinite(stats.height) && stats.height > 2
+      && Number.isFinite(stats.fps) && stats.fps > 0;
+    if (!validVideoStats && get().mediaStats !== null) return;
     set({ mediaStats: stats });
   },
   setSettings: (settings) =>

@@ -270,7 +270,10 @@ impl WgcCapture {
                 if matched.is_some() { break; }
             }
             if matched.is_none() {
-                warn!("no DXGI output matched display; using default hardware adapter");
+                return Err(LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    "no DXGI output matched display adapter; refusing unsafe fallback",
+                ));
             }
             matched.map(Into::into)
         } else {
@@ -293,38 +296,20 @@ impl WgcCapture {
                 Some(ctx),
             )
         };
-        let create_default = |driver,
-                              dev: &mut Option<ID3D11Device>,
-                              ctx: &mut Option<ID3D11DeviceContext>| unsafe {
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>, driver, HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
-                Some(dev), None, Some(ctx),
-            )
-        };
         let driver = if display_adapter.is_some() {
             D3D_DRIVER_TYPE(0)
         } else {
             D3D_DRIVER_TYPE_HARDWARE
         };
-        if create(driver, &mut native_device, &mut context).is_err() {
+        if let Err(create_error) = create(driver, &mut native_device, &mut context) {
             if !window {
-                // Some hybrid systems expose the monitor through an adapter
-                // that cannot create a D3D11 device for this process. Retry
-                // the default hardware adapter rather than failing startup.
-                native_device = None;
-                context = None;
-                if create_default(D3D_DRIVER_TYPE_HARDWARE, &mut native_device, &mut context).is_err() {
-                    return Err(LlError::with_detail(
-                        ErrorCode::InvalidState,
-                        "no usable hardware D3D11 adapter for display capture",
-                    ));
-                }
+                // A monitor frame belongs to the adapter that drives that
+                // monitor. Falling back to the default adapter can produce a
+                // valid stream of all-black frames on hybrid-GPU systems.
+                return Err(error("display capture D3D11 device", create_error));
             }
-            if window {
-                create(D3D_DRIVER_TYPE_WARP, &mut native_device, &mut context)
-                    .map_err(|e| error("D3D11 device", e))?;
-            }
+            create(D3D_DRIVER_TYPE_WARP, &mut native_device, &mut context)
+                .map_err(|e| error("D3D11 device", e))?;
         }
         let native_device = native_device.ok_or_else(|| LlError::new(ErrorCode::Internal))?;
         let context = context.ok_or_else(|| LlError::new(ErrorCode::Internal))?;

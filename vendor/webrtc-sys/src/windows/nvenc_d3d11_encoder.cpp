@@ -8,6 +8,17 @@
 
 #include "NvEncoder.h"
 
+bool ContainsIdr(const std::vector<uint8_t>& bytes) {
+  for (size_t i = 0; i + 4 < bytes.size(); ++i) {
+    if (bytes[i] == 0 && bytes[i + 1] == 0 &&
+        ((bytes[i + 2] == 1) ||
+         (bytes[i + 2] == 0 && bytes[i + 3] == 1))) {
+      const size_t offset = bytes[i + 2] == 1 ? i + 3 : i + 4;
+      if (offset < bytes.size() && (bytes[offset] & 0x1f) == 5) return true;
+    }
+  }
+  return false;
+}
 struct NvencD3D11Encoder {
   ID3D11Device* device = nullptr;
   std::unique_ptr<NvEncoder> encoder;
@@ -107,12 +118,15 @@ extern "C" bool nvenc_d3d11_encoder_submit(
       encoder->origin_us = timestamp_us;
       encoder->have_origin = true;
     }
-    bool keyframe = force_keyframe;
     for (const auto& packet : packets) {
       if (!packet.empty()) {
+        // force_keyframe is only a request. Derive the frame type from the
+        // actual Annex-B access unit so SPS/PPS packets are not mislabelled as
+        // IDR and every packet in a forced-IDR burst is not marked Key.
+        const bool packet_keyframe = ContainsIdr(packet);
         encoder->callback(encoder->user, encoder->width, encoder->height,
-                          packet.data(), packet.size(), timestamp_us, keyframe);
-        keyframe = false;
+                          packet.data(), packet.size(), timestamp_us,
+                          packet_keyframe);
       }
     }
     return true;
