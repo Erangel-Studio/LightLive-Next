@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <vector>
 
 #include "api/video_codecs/h264_profile_level_id.h"
@@ -24,6 +25,7 @@ namespace {
 
 const GUID& kNv12 = MFVideoFormat_NV12;
 const GUID& kH264 = MFVideoFormat_H264;
+constexpr size_t kMaxPendingSamples = 4;
 
 void SetVideoType(IMFMediaType* type, const GUID& subtype, uint32_t width,
                   uint32_t height, uint32_t fps, uint32_t bitrate) {
@@ -114,6 +116,8 @@ struct NativeTextureEncoderImpl {
   DWORD input_id = 0;
   DWORD output_id = 0;
   MFT_OUTPUT_STREAM_INFO output_info{};
+  std::deque<std::pair<LONGLONG, uint64_t>> pending_samples;
+  bool last_poll_produced = false;
 
   ~NativeTextureEncoderImpl() {
     if (transform) {
@@ -288,17 +292,38 @@ struct NativeTextureEncoderImpl {
       }
     }
     force_keyframe = false;
+    if (pending_samples.size() >= kMaxPendingSamples) {
+      const auto pending = pending_samples.front();
+      if (!drain(pending.first, pending.second) || !last_poll_produced) {
+        last_error = MF_E_NOTACCEPTING;
+        return false;
+      }
+      pending_samples.pop_front();
+    }
     HRESULT hr = transform->ProcessInput(input_id, sample.Get(), 0);
+    if (hr == MF_E_NOTACCEPTING && !pending_samples.empty()) {
+      // Drain one completed access unit before retrying input. This keeps the
+      // capture thread from synchronously waiting for the encoder on every
+      // frame while still respecting the MFT's bounded input queue.
+      const auto pending = pending_samples.front();
+      if (!drain(pending.first, pending.second) || !last_poll_produced) {
+        last_error = hr;
+        return false;
+      }
+      pending_samples.pop_front();
+      hr = transform->ProcessInput(input_id, sample.Get(), 0);
+    }
     if (FAILED(hr)) {
       last_error = hr;
       return false;
     }
-    const bool ok = drain(time, timestamp_us);
-    if (!ok) last_error = E_FAIL;
-    return ok;
+    pending_samples.emplace_back(time, timestamp_us);
+    last_error = S_OK;
+    return true;
   }
 
   bool drain(LONGLONG time, uint64_t timestamp_us) {
+    last_poll_produced = false;
     MFT_OUTPUT_DATA_BUFFER output{};
     output.dwStreamID = output_id;
     ComPtr<IMFSample> sample;
@@ -337,6 +362,7 @@ struct NativeTextureEncoderImpl {
     if (callback && !annex_b.empty())
       callback(user_data, width, height, annex_b.data(), annex_b.size(),
                timestamp_us, idr);
+    last_poll_produced = !annex_b.empty();
     out_buffer->Unlock();
     return true;
   }
@@ -382,10 +408,16 @@ extern "C" bool native_texture_encoder_submit(NativeTextureEncoder* encoder, voi
   return encoder && encoder->impl.submit(texture, timestamp_us, force_keyframe, bitrate_bps);
 }
 
-// Encoding is drained synchronously from submit(). The poll entry point is
-// retained for ABI compatibility but deliberately does not synthesize a ready
-// event, which would report frames that were never emitted.
-extern "C" bool native_texture_encoder_poll(NativeTextureEncoder*) { return false; }
+// Submit only feeds the GPU-backed MFT. Poll drains completed access units so
+// WGC capture does not synchronously wait for MF ProcessOutput on every frame.
+extern "C" bool native_texture_encoder_poll(NativeTextureEncoder* encoder) {
+  if (!encoder || encoder->impl.pending_samples.empty()) return false;
+  const auto pending = encoder->impl.pending_samples.front();
+  if (!encoder->impl.drain(pending.first, pending.second)) return false;
+  if (!encoder->impl.last_poll_produced) return false;
+  encoder->impl.pending_samples.pop_front();
+  return true;
+}
 
 extern "C" int32_t native_texture_encoder_error(NativeTextureEncoder* encoder) {
   return encoder ? static_cast<int32_t>(encoder->impl.last_error) : E_POINTER;

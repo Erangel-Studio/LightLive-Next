@@ -60,6 +60,10 @@ use crate::commands::EVENT_STATE_SNAPSHOT;
 use crate::protocols::generate_session_nonce;
 use crate::settings::load_settings;
 
+fn build_commit_id() -> &'static str {
+    option_env!("LL_GIT_COMMIT").unwrap_or("unknown")
+}
+
 pub const EVENT_AUDIO_LEVELS: &str = "ll://audio_levels";
 pub const EVENT_MEDIA_STATS: &str = "ll://media_stats";
 
@@ -3193,6 +3197,7 @@ impl AppRuntime {
                 schema_version: 1,
                 generated_at_utc: format!("{}ms", Self::now_ms()),
                 app_version: self.app_version.clone(),
+                commit_id: build_commit_id().to_owned(),
                 os: std::env::consts::OS.to_owned(),
                 os_version: os_version_string(),
                 arch: std::env::consts::ARCH.to_owned(),
@@ -3286,6 +3291,7 @@ impl AppRuntime {
         serde_json::to_string_pretty(&serde_json::json!({
             "schemaVersion": 2,
             "generatedAtUtc": format!("{}ms", Self::now_ms()),
+            "commitId": build_commit_id(),
             "local": [local],
             "remote": remote,
         }))

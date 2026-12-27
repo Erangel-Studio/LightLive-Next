@@ -956,6 +956,7 @@ pub struct DiagnosticReport {
     pub schema_version: u8,
     pub generated_at_utc: String,
     pub app_version: String,
+    pub commit_id: String,
     pub os: String,
     pub os_version: String,
     pub arch: String,
