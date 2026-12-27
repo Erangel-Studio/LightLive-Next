@@ -871,6 +871,29 @@ pub struct MediaStatsSummary {
     pub encoder_details: Option<MediaEncoderDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_transport: Option<VoiceTransportStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_inbound: Option<MediaVideoInboundStats>,
+}
+
+/// Aggregate-only inbound screen-video counters. No addresses, room keys or
+/// payloads are retained; these fields distinguish RTP arrival from decoder
+/// and renderer failures in sanitized diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaVideoInboundStats {
+    pub packets_received: u64,
+    pub bytes_received: u64,
+    pub packets_lost: i64,
+    pub ssrc: u32,
+    pub codec_mime_type: Option<String>,
+    pub payload_type: Option<u32>,
+    pub codec_fmtp: Option<String>,
+    pub frames_received: u64,
+    pub frames_decoded: u32,
+    pub key_frames_decoded: u32,
+    pub frames_rendered: u32,
+    pub pli_count: u32,
+    pub fir_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

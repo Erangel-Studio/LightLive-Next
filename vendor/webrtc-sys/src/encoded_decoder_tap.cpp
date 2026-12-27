@@ -303,6 +303,18 @@ std::vector<webrtc::SdpVideoFormat> get_encoded_tap_supported_formats() {
                                webrtc::H264Level::kLevel5_1, "1"),
       webrtc::CreateH264Format(webrtc::H264Profile::kProfileHigh,
                                webrtc::H264Level::kLevel5_1, "1"),
+      // 3840x2160 at 60 fps commonly negotiates H.264 level 5.2
+      // (profile-level-id ...34). Keep the tap decoder in the codec
+      // intersection instead of silently rejecting the video m-line before
+      // PassthroughTapVideoDecoder::Configure is ever called.
+      webrtc::CreateH264Format(webrtc::H264Profile::kProfileConstrainedBaseline,
+                               webrtc::H264Level::kLevel5_2, "1"),
+      webrtc::CreateH264Format(webrtc::H264Profile::kProfileBaseline,
+                               webrtc::H264Level::kLevel5_2, "1"),
+      webrtc::CreateH264Format(webrtc::H264Profile::kProfileMain,
+                               webrtc::H264Level::kLevel5_2, "1"),
+      webrtc::CreateH264Format(webrtc::H264Profile::kProfileHigh,
+                               webrtc::H264Level::kLevel5_2, "1"),
       webrtc::SdpVideoFormat("H265"),
       webrtc::SdpVideoFormat("HEVC"),
   };

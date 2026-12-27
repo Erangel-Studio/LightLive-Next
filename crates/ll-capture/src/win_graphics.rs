@@ -15,7 +15,7 @@ use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::{
     Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
@@ -246,13 +246,43 @@ impl WgcCapture {
                 "capture source has unsupported dimensions",
             ));
         }
+        // A display capture surface belongs to the adapter driving that
+        // HMONITOR. Creating the default adapter can produce a valid WGC item
+        // whose frames are black on hybrid-GPU systems. Match the output first;
+        // window capture intentionally keeps the default adapter behavior.
+        let display_adapter: Option<IDXGIAdapter> = if !window {
+            let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+                .map_err(|e| error("create DXGI factory", e))?;
+            let monitor = HMONITOR(handle);
+            let mut matched = None;
+            for index in 0..32u32 {
+                let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } else { break };
+                for output_index in 0..32u32 {
+                    let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } else { break };
+                    let desc = unsafe { output.GetDesc() }
+                        .map_err(|e| error("describe DXGI output", e))?;
+                    if desc.Monitor == monitor {
+                        info!(adapter = index, output = output_index, "matched display capture adapter");
+                        matched = Some(adapter);
+                        break;
+                    }
+                }
+                if matched.is_some() { break; }
+            }
+            Some(matched.ok_or_else(|| LlError::with_detail(
+                ErrorCode::InvalidState,
+                "no DXGI adapter output matched the selected display",
+            ))?)
+        } else {
+            None
+        };
         let mut native_device = None;
         let mut context = None;
         let create = |driver,
                       dev: &mut Option<ID3D11Device>,
                       ctx: &mut Option<ID3D11DeviceContext>| unsafe {
             D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
+                display_adapter.as_ref(),
                 driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -264,6 +294,12 @@ impl WgcCapture {
             )
         };
         if create(D3D_DRIVER_TYPE_HARDWARE, &mut native_device, &mut context).is_err() {
+            if !window {
+                return Err(LlError::with_detail(
+                    ErrorCode::InvalidState,
+                    "matched display adapter could not create a hardware D3D11 device",
+                ));
+            }
             create(D3D_DRIVER_TYPE_WARP, &mut native_device, &mut context)
                 .map_err(|e| error("D3D11 device", e))?;
         }

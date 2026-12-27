@@ -34,7 +34,8 @@ use ll_proto::{
     CtrlRealtimePacket, CtrlRealtimePayload, CtrlReliableMsg, EncoderImplementationKind,
     EncoderLimitation, ErrorCode, IceAddressKind, IceCandidateKind, IcePortKind, IceRouteProtocol,
     LlError, MediaEncoderDetails, MediaEpoch, MediaIceRouteDetails, MediaStatsSummary, PeerId,
-    QualityPresetId, VideoEncoderPreference, VoiceCodecKind, VoiceTransportStats,
+    MediaVideoInboundStats, QualityPresetId, VideoEncoderPreference, VoiceCodecKind,
+    VoiceTransportStats,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -1903,6 +1904,7 @@ impl PeerSession {
                 ice_route_details: selected.details,
                 encoder_details,
                 voice_transport,
+                video_inbound: video_inbound(&stats),
             })
         }
     }
@@ -2786,6 +2788,35 @@ fn video_outbound(stats: &[RtcStats]) -> Option<&OutboundRtpStats> {
                 ob.sent.bytes_sent,
             )
         })
+}
+
+fn video_inbound(stats: &[RtcStats]) -> Option<MediaVideoInboundStats> {
+    let inbound = stats
+        .iter()
+        .filter_map(|s| match s {
+            RtcStats::InboundRtp(ib) if ib.stream.kind == "video" => Some(ib),
+            _ => None,
+        })
+        .max_by_key(|ib| ib.inbound.bytes_received)?;
+    let codec = stats.iter().find_map(|s| match s {
+        RtcStats::Codec(c) if c.rtc.id == inbound.stream.codec_id => Some(&c.codec),
+        _ => None,
+    });
+    Some(MediaVideoInboundStats {
+        packets_received: inbound.received.packets_received,
+        bytes_received: inbound.inbound.bytes_received,
+        packets_lost: inbound.received.packets_lost,
+        ssrc: inbound.stream.ssrc,
+        codec_mime_type: codec.map(|c| c.mime_type.clone()).filter(|v| !v.is_empty()),
+        payload_type: codec.map(|c| c.payload_type),
+        codec_fmtp: codec.map(|c| c.sdp_fmtp_line.clone()).filter(|v| !v.is_empty()),
+        frames_received: inbound.inbound.frames_received,
+        frames_decoded: inbound.inbound.frames_decoded,
+        key_frames_decoded: inbound.inbound.key_frames_decoded,
+        frames_rendered: inbound.inbound.frames_rendered,
+        pli_count: inbound.inbound.pli_count,
+        fir_count: inbound.inbound.fir_count,
+    })
 }
 
 fn outbound_video_dimensions(outbound: Option<&OutboundRtpStats>) -> (u32, u32) {
