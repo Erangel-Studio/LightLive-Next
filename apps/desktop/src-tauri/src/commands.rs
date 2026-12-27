@@ -575,12 +575,12 @@ async fn join_room_locked(
                         });
                     }
                 }
-                SignalingEvent::Disconnected { .. } => {
+                SignalingEvent::Disconnected { reason } => {
                     if rt_bg
                         .with_current_room_sync(expected_generation, || {
                             rt_bg.controller_focus.invalidate(false);
                             crate::v3::reset(&rt_bg);
-                            rt_bg.record_event("warn", "signaling.disconnected", None);
+                            rt_bg.reconnect_started(&reason);
                             {
                                 if let Ok(mut sess) = rt_bg.session.write() {
                                     let releases = sess.on_network_reconnecting();
@@ -622,6 +622,14 @@ async fn join_room_locked(
                             _ = tokio::time::sleep(delay) => {},
                         }
                         let (tx, rx) = mpsc::unbounded_channel();
+                        if rt_bg
+                            .with_current_room_sync(expected_generation, || {
+                                rt_bg.reconnect_attempt_started()
+                            })
+                            .is_none()
+                        {
+                            return;
+                        }
                         let result = tokio::select! {
                             biased;
                             _ = generation.changed() => return,
@@ -633,19 +641,25 @@ async fn join_room_locked(
                         };
                         match result {
                             Ok(new_handle) => {
-                                if *generation.borrow() != expected_generation {
-                                    new_handle.close();
-                                    return;
-                                }
                                 live_handle = Arc::new(new_handle);
-                                if let Ok(mut sess) = rt_bg.session.write() {
-                                    sess.self_peer_id = Some(live_handle.self_peer_id.clone());
-                                    sess.on_network_reconnected(
-                                        live_handle.initial_snapshot.clone(),
-                                    );
-                                }
-                                if let Ok(mut slot) = rt_bg.signaling.write() {
-                                    *slot = Some(live_handle.clone());
+                                if rt_bg
+                                    .with_current_room_sync(expected_generation, || {
+                                        if let Ok(mut sess) = rt_bg.session.write() {
+                                            sess.self_peer_id =
+                                                Some(live_handle.self_peer_id.clone());
+                                            sess.on_network_reconnected(
+                                                live_handle.initial_snapshot.clone(),
+                                            );
+                                        }
+                                        if let Ok(mut slot) = rt_bg.signaling.write() {
+                                            *slot = Some(live_handle.clone());
+                                        }
+                                        rt_bg.reconnect_succeeded();
+                                    })
+                                    .is_none()
+                                {
+                                    live_handle.close();
+                                    return;
                                 }
                                 if let Err(err) = rt_bg.start_live_audio_io() {
                                     rt_bg.emit_custom_event("ll://signaling_error", err);
@@ -655,7 +669,17 @@ async fn join_room_locked(
                                 sig_event_rx = rx;
                                 break;
                             }
-                            Err(err) => rt_bg.emit_custom_event("ll://signaling_error", err),
+                            Err(err) => {
+                                if rt_bg
+                                    .with_current_room_sync(expected_generation, || {
+                                        rt_bg.reconnect_attempt_failed(err.code);
+                                        rt_bg.emit_custom_event("ll://signaling_error", err);
+                                    })
+                                    .is_none()
+                                {
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -1815,8 +1839,8 @@ async fn configure_share_pipeline(
     with_audio: bool,
     pid: Option<u32>,
 ) -> Result<(u32, u32), LlError> {
-    runtime.reset_share_pipeline(token)?;
-    runtime.audio.stop_share_audio().await?;
+    // Preflight before touching the current sender. In a share swap, an
+    // unavailable hardware encoder must leave the existing share intact.
     if cfg!(windows)
         && runtime
             .settings
@@ -1830,6 +1854,8 @@ async fn configure_share_pipeline(
     {
         return Err(LlError::new(ErrorCode::EncoderUnavailable));
     }
+    runtime.reset_share_pipeline(token)?;
+    runtime.audio.stop_share_audio().await?;
     let source = runtime.capture.start_capture(kind, id, preset).await?;
     let (w, h) = ll_capture::fit_source_dimensions_to_preset(&source, preset);
     if let Some(engine) = &runtime.real_media {
@@ -1846,6 +1872,15 @@ async fn configure_share_pipeline(
     Ok((w, h))
 }
 
+fn share_gate_error(runtime: &AppRuntime) -> LlError {
+    if runtime.ui_snapshot().phase == RoomPhase::Reconnecting {
+        LlError::new(ErrorCode::SignalingTimeout)
+    } else {
+        runtime.record_event("warn", "share.room_busy", Some(ErrorCode::InvalidState));
+        LlError::new(ErrorCode::InvalidState)
+    }
+}
+
 pub async fn share_start_impl(
     runtime: &AppRuntime,
     preset_id: QualityPresetId,
@@ -1857,7 +1892,7 @@ pub async fn share_start_impl(
     let _operation = runtime
         .room_op
         .try_lock()
-        .map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+        .map_err(|_| share_gate_error(runtime))?;
     share_start_locked(
         runtime,
         preset_id,
@@ -1881,15 +1916,24 @@ async fn share_start_locked(
     expected_generation: Option<u64>,
 ) -> Result<AppUiSnapshot, LlError> {
     let snapshot = runtime.ui_snapshot();
+    if snapshot.phase == RoomPhase::Reconnecting {
+        return Err(LlError::new(ErrorCode::SignalingTimeout));
+    }
     if expected_generation.is_some_and(|generation| generation != *runtime.room_generation.borrow())
         || snapshot.phase != RoomPhase::Active
         || snapshot
             .coord
             .as_ref()
             .is_some_and(|c| c.share.status == ShareCoordStatus::Active)
-        || (runtime.real_media.is_some() && !runtime.has_live_signaling())
     {
         return Err(LlError::new(ErrorCode::InvalidState));
+    }
+    // A native room can remain visible while its signaling transport is
+    // reconnecting. Do not expose that as a generic state error: the caller
+    // should wait for the transport to recover, not retry source selection.
+    if runtime.real_media.is_some() && !runtime.has_live_signaling() {
+        runtime.record_event("warn", "share.start.signaling_unavailable", None);
+        return Err(LlError::new(ErrorCode::SignalingTimeout));
     }
     let preset_id = effective_sender_preset(runtime, preset_id);
     let token = runtime.begin_share_transition()?;
@@ -2041,8 +2085,13 @@ pub async fn share_switch_source_impl(
         let _operation = runtime
             .room_op
             .try_lock()
-            .map_err(|_| LlError::new(ErrorCode::InvalidState))?;
+            .map_err(|_| share_gate_error(runtime))?;
         let snap = runtime.ui_snapshot();
+        if snap.phase == RoomPhase::Reconnecting
+            || (snap.phase == RoomPhase::Active && !runtime.has_live_signaling())
+        {
+            return Err(LlError::new(ErrorCode::SignalingTimeout));
+        }
         let coord = snap
             .coord
             .as_ref()
@@ -2051,7 +2100,7 @@ pub async fn share_switch_source_impl(
                     && c.share.sharer_peer_id == snap.self_peer_id
             })
             .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-        if snap.phase != RoomPhase::Active || !runtime.has_live_signaling() {
+        if snap.phase != RoomPhase::Active {
             return Err(LlError::new(ErrorCode::InvalidState));
         }
         let old_source = runtime
@@ -4230,7 +4279,7 @@ pub async fn diag_export_sanitized_impl(
     mode: String,
     save_path: Option<String>,
 ) -> Result<DiagExportResult, LlError> {
-    let json = runtime.build_sanitized_diagnostic_json().await;
+    let json = runtime.build_sanitized_diagnostic_pair_json().await;
     let saved_path = if mode == "saveFile" {
         let dest = match save_path {
             Some(p) if !p.trim().is_empty() => PathBuf::from(p),
@@ -4305,10 +4354,22 @@ fn append_frontend_latency(
     let Ok(mut report) = serde_json::from_str::<serde_json::Value>(&json) else {
         return json;
     };
-    if report.get("inRoom").and_then(|v| v.as_bool()) != Some(true) {
+    let is_pair = report.get("local").is_some();
+    let target = if is_pair {
+        report
+            .get_mut("local")
+            .and_then(|v| v.as_array_mut())
+            .and_then(|items| items.first_mut())
+    } else {
+        Some(&mut report)
+    };
+    let Some(target) = target else {
+        return json;
+    };
+    if target.get("inRoom").and_then(|v| v.as_bool()) != Some(true) {
         return json;
     }
-    if let Some(remote) = report
+    if let Some(remote) = target
         .get_mut("remoteControl")
         .and_then(|v| v.as_object_mut())
     {
@@ -4338,7 +4399,7 @@ pub async fn diag_export_sanitized(
 ) -> Result<DiagExportResult, LlError> {
     use tauri_plugin_dialog::DialogExt;
     let room_generation = *runtime.room_generation.borrow();
-    let json = runtime.build_sanitized_diagnostic_json().await;
+    let json = runtime.build_sanitized_diagnostic_pair_json().await;
     let json = if *runtime.room_generation.borrow() == room_generation {
         append_frontend_latency(json, frontend_latency, video_latency)
     } else {
@@ -4976,6 +5037,55 @@ mod tests {
         let rt =
             AppRuntime::new_with_defaults(dir.join("settings.json"), dir.join("downloads"), false);
         (rt, dir)
+    }
+
+    #[tokio::test]
+    async fn reconnect_blocks_share_even_while_busy_and_reports_retries() {
+        let (rt, dir) = test_runtime("reconnect");
+        let generation = rt.begin_room_operation();
+        rt.session.write().unwrap().phase = RoomPhase::Reconnecting;
+        rt.reconnect_started("ws error: sensitive_fixture");
+        rt.reconnect_attempt_started();
+        rt.reconnect_attempt_failed(ErrorCode::RoomFull);
+        let start = || {
+            share_start_impl(
+                &rt,
+                QualityPresetId::Office1080p30,
+                ShareSourceKind::Display,
+                "fixture".into(),
+                false,
+                None,
+            )
+        };
+        let guard = rt.room_op.lock().await;
+        assert_eq!(start().await.unwrap_err().code, ErrorCode::SignalingTimeout);
+        drop(guard);
+        assert_eq!(start().await.unwrap_err().code, ErrorCode::SignalingTimeout);
+        let report = rt.build_sanitized_diagnostic_json().await;
+        assert!(!report.contains("sensitive_fixture"));
+        let value: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(value["reconnect"]["lastFailureCode"], "LL_E_ROOM_FULL");
+        assert_eq!(value["reconnect"]["consecutiveFailures"], 1);
+        rt.reconnect_attempt_started();
+        rt.reconnect_succeeded();
+        rt.reconnect_started("local reset");
+        rt.invalidate_room_operation();
+        assert!(rt
+            .with_current_room_sync(generation, || rt.reconnect_succeeded())
+            .is_none());
+        let value: serde_json::Value =
+            serde_json::from_str(&rt.build_sanitized_diagnostic_json().await).unwrap();
+        let stats = &value["reconnect"];
+        assert_eq!(stats["episodesLast5Min"], 2);
+        assert_eq!(stats["attempts"], 2);
+        assert_eq!(stats["successes"], 1);
+        assert_eq!(stats["active"], false);
+        assert_eq!(stats["consecutiveFailures"], 0);
+        rt.begin_room_operation();
+        let value: serde_json::Value =
+            serde_json::from_str(&rt.build_sanitized_diagnostic_json().await).unwrap();
+        assert_eq!(value["reconnect"]["episodes"], 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "macos")]

@@ -195,6 +195,41 @@ describe("V1 Views smoke tests", () => {
     expect(useAppStore.getState().chatSenderLabels.size).toBe(0);
   });
 
+  it("blocks new and already open share requests during reconnect, then requires confirmation", async () => {
+    const room = buildRoomSnapshot({});
+    const setPhase = (phase: "active" | "reconnecting") =>
+      act(() => useAppStore.getState().setSnapshot({ ...room, phase }));
+    const list = vi.spyOn(ipcClient, "shareListSources").mockResolvedValue([
+      { id: "fixture", name: "测试屏幕", kind: "display", isPrimary: true, bounds: { x: 0, y: 0, width: 800, height: 600, coordSpace: "mac_global_pt" }, scaleFactorPct: 100, thumbDataUrl: null },
+    ]);
+    const start = vi.spyOn(ipcClient, "shareStart").mockResolvedValue(undefined);
+    try {
+      setPhase("reconnecting");
+      render(<><RoomWorkbench /><SourcePickerModal /></>);
+      const entry = screen.getByRole("button", { name: /共享屏幕 · 正在重连/ });
+      expect(entry).toBeDisabled();
+      fireEvent.click(entry);
+      expect(list).not.toHaveBeenCalled();
+      setPhase("active");
+      fireEvent.click(entry);
+      await screen.findByRole("radio", { name: /测试屏幕/ });
+      const confirm = screen.getByRole("button", { name: "开始共享" });
+      expect(confirm).toBeEnabled();
+      setPhase("reconnecting");
+      expect(screen.getByText(/连接恢复后请重新确认共享/)).toBeVisible();
+      expect(confirm).toBeDisabled();
+      fireEvent.click(confirm);
+      setPhase("active");
+      expect(confirm).toBeEnabled();
+      expect(start).not.toHaveBeenCalled();
+      fireEvent.click(confirm);
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    } finally {
+      list.mockRestore();
+      start.mockRestore();
+    }
+  });
+
   it("does not reuse stale share sources after a failed enumeration", async () => {
     const list = vi.spyOn(ipcClient, "shareListSources")
       .mockResolvedValueOnce([{ id: "synthetic", name: "测试窗口", kind: "window", isPrimary: false, bounds: {x: 0, y: 0, width: 800, height: 600, coordSpace: "mac_global_pt"}, scaleFactorPct: 100, thumbDataUrl: null }])

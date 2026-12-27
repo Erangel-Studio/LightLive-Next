@@ -105,6 +105,12 @@ export function RoomWorkbench() {
   const hostKmEligible = !isTauriRuntime() || Boolean(share?.status === "active" && share.sourceKind === "display" && share.sourceDisplayId &&
     peers.find((p) => p.peerId === share.sharerPeerId)?.capabilities.canBeControlledKm);
   const isReconnecting = snapshot.phase === "reconnecting";
+  // Share start requires an authoritative live room snapshot. The workbench
+  // remains visible while reconnecting, but the native command deliberately
+  // rejects share_start until the signaling gate is restored. Keep the picker
+  // closed instead of presenting a source dialog that can only end in the
+  // generic LL_E_INVALID_STATE toast.
+  const canStartShare = snapshot.phase === "active";
   const isControlActive = control?.status === "active" || control?.status === "paused";
   const isSelfController =
     isControlActive && control?.controllerPeerId === snapshot.selfPeerId;
@@ -496,7 +502,7 @@ export function RoomWorkbench() {
       {/* Reconnecting banner */}
       {isReconnecting && (
         <div className="ll-banner warn" role="status">
-          <span>网络波动，正在尝试重新连接房间…（已保留当前聊天记录，重连后将保持闭麦）</span>
+          <span>正在自动重连，恢复后可重新发起共享。聊天记录已保留，麦克风将保持关闭。</span>
           <button
             type="button"
             className="ll-btn sm"
@@ -593,6 +599,7 @@ export function RoomWorkbench() {
                       <button
                         type="button"
                         className="ll-btn sm"
+                        disabled={isReconnecting}
                         onClick={() => openModal("source_picker", { sourcePickerMode: "switch" })}
                       >
                         切换画面
@@ -825,21 +832,22 @@ export function RoomWorkbench() {
               <button
                 type="button"
                 className="ll-btn primary ll-split-main"
-                disabled={changingSenderPreset}
+                disabled={changingSenderPreset || !canStartShare}
                 onClick={() => openModal("source_picker", { sourcePickerMode: "start" })}
               >
                 <Monitor size={16} strokeWidth={1.75} aria-hidden="true" />
-                <span>共享屏幕 · {presetSpec.shortLabel}</span>
+                <span>{isReconnecting ? "共享屏幕 · 正在重连" : `共享屏幕 · ${presetSpec.shortLabel}`}</span>
               </button>
 
               <Popover.Root
-                open={sharePresetMenuOpen}
+                open={canStartShare && sharePresetMenuOpen}
                 onOpenChange={setSharePresetMenuOpen}
               >
                 <Popover.Trigger asChild>
                   <button
                     type="button"
                     className="ll-btn primary ll-split-caret"
+                    disabled={!canStartShare}
                     aria-label="选择发送画质预设"
                     title="选择发送画质预设"
                   >

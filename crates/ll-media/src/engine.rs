@@ -21,15 +21,16 @@ use ll_proto::{
     CtrlRealtimePacket, CtrlReliableMsg, EncodedVideoCallback, ErrorCode, LlError, MediaEnginePort,
     MediaEpoch, MediaStatsSummary, PeerId, QualityPresetId, ShareEpoch, MAX_ROOM_PEERS,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::debug;
 
 use crate::bitrate::{MultiViewerBitrateController, ViewerBitrateAllocation};
 use crate::chat_dc::{encode_text_message, prepare_image_transfer, ChatDcSession};
 use crate::latency::{EncoderCapabilities, EncoderFallbackChain, LowLatencyConfig};
 use crate::peer::{
-    now_unix_ms, ControlSender, ControlTransportStats, IceCandidatePayload, OutboundSignal,
-    PeerSession, PeerSessionParams, RemoteAudioCallback, RoomMediaAuth,
+    now_unix_ms, ControlSender, ControlTransportStats, DiagnosticProvider,
+    DiagnosticResponseHandler, IceCandidatePayload, OutboundSignal, PeerSession,
+    PeerSessionParams, RemoteAudioCallback, RoomMediaAuth,
 };
 use crate::video::{needs_turn_refresh, VideoTapHandle};
 use ll_proto::VideoEncoderPreference;
@@ -83,6 +84,8 @@ pub struct MediaEngine {
     inbound_queue: crate::inbound::InboundQueue,
     inbound_event_rx: StdMutex<Option<crate::inbound::InboundMediaReceiver>>,
     keyframe_requests: Arc<AtomicU64>,
+    diagnostic_waiters: Arc<StdMutex<HashMap<String, oneshot::Sender<String>>>>,
+    diagnostic_provider: Arc<StdMutex<DiagnosticProvider>>,
 }
 
 impl Default for MediaEngine {
@@ -154,6 +157,55 @@ impl MediaEngine {
             inbound_queue,
             inbound_event_rx: StdMutex::new(Some(inbound_event_rx)),
             keyframe_requests: Arc::new(AtomicU64::new(0)),
+            diagnostic_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            diagnostic_provider: Arc::new(StdMutex::new(Arc::new(|| None))),
+        }
+    }
+
+    /// Installs the host's periodically refreshed, already-sanitized local report.
+    pub fn set_diagnostic_provider(&self, provider: DiagnosticProvider) {
+        if let Ok(mut current) = self.diagnostic_provider.lock() {
+            *current = provider;
+        }
+    }
+
+    /// Requests one sanitized diagnostic snapshot from an authenticated peer.
+    pub async fn request_peer_diagnostic(&self, peer_id: &PeerId) -> Result<String, LlError> {
+        let request_id = uuid::Uuid::now_v7().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.diagnostic_waiters
+            .lock()
+            .map_err(|_| LlError::new(ErrorCode::Internal))?
+            .insert(request_id.clone(), tx);
+        let result = {
+            let peers = self.peers.lock().await;
+            if let Some(session) = peers.get(peer_id) {
+                session.send_ctrl_json(&serde_json::json!({
+                    "t": "diagnosticRequest",
+                    "requestId": request_id,
+                    "schemaVersion": 2,
+                }))
+            } else {
+                Err(LlError::new(ErrorCode::InvalidState))
+            }
+        };
+        if let Err(err) = result {
+            if let Ok(mut waiters) = self.diagnostic_waiters.lock() {
+                waiters.remove(&request_id);
+            }
+            return Err(err);
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+            Ok(Ok(report)) => Ok(report),
+            _ => {
+                if let Ok(mut waiters) = self.diagnostic_waiters.lock() {
+                    waiters.remove(&request_id);
+                }
+                Err(LlError::with_detail(
+                    ErrorCode::SignalingTimeout,
+                    "remote diagnostic response timeout",
+                ))
+            }
         }
     }
 
@@ -904,6 +956,20 @@ impl MediaEnginePort for MediaEngine {
         let source_tag = self.video_tap.register_source(peer_id);
         webrtc_sys::encoded_decoder_tap::ffi::set_next_decoder_tap_source(source_tag);
         let peer_factory = PeerConnectionFactory::with_zero_playout_delay();
+        let diagnostic_waiters = Arc::clone(&self.diagnostic_waiters);
+        let diagnostic_provider = self
+            .diagnostic_provider
+            .lock()
+            .map(|provider| Arc::clone(&*provider))
+            .unwrap_or_else(|_| Arc::new(|| None));
+        let diagnostic_response_handler: DiagnosticResponseHandler =
+            Arc::new(move |request_id, report| {
+                if let Ok(mut waiters) = diagnostic_waiters.lock() {
+                    if let Some(waiter) = waiters.remove(&request_id) {
+                        let _ = waiter.send(report);
+                    }
+                }
+            });
         let mut session = PeerSession::new(
             &peer_factory,
             PeerSessionParams {
@@ -929,6 +995,8 @@ impl MediaEnginePort for MediaEngine {
                 outbound_signal_tx: self.outbound_signal_tx.clone(),
                 inbound_queue: self.inbound_queue.clone(),
                 inbound_generation,
+                diagnostic_provider,
+                diagnostic_response_handler,
             },
         )?;
 

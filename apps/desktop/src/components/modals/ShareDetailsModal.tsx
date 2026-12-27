@@ -183,6 +183,7 @@ export function ShareDetailsModal() {
                 type="button"
                 className="ll-btn"
                 onClick={() => void handleResetReconnect()}
+                disabled={isReconnecting}
               >
                 <RefreshCw size={15} strokeWidth={1.75} aria-hidden="true" />
                 <span>重置网络并重连</span>

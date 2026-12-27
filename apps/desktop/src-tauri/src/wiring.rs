@@ -558,6 +558,11 @@ pub struct AppRuntime {
     pub timeline: RwLock<Vec<DiagTimelineEntry>>,
     pub started_at: Instant,
     pub output_switched_count: AtomicU32,
+    reconnect: Mutex<ReconnectStats>,
+    /// Most recent sanitized local diagnostic used to answer a peer's one-shot
+    /// diagnostics request without touching UI state from a WebRTC callback.
+    pub diagnostic_cache: Arc<RwLock<Option<String>>>,
+    pub diagnostic_cache_at_ms: AtomicU64,
     pub latest_manifest: RwLock<Option<UpdateManifest>>,
     pub downloaded_installer_path: RwLock<Option<String>>,
     pub key_reveal_generation: AtomicU64,
@@ -590,6 +595,37 @@ impl Drop for UserShareStop<'_> {
             .unwrap_or_else(|e| e.into_inner());
         if self.is_current() {
             gate.2 = gate.2.saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconnectStats {
+    episodes: u64,
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    consecutive_failures: u64,
+    active: bool,
+    last_cause: Option<&'static str>,
+    last_failure_code: Option<ErrorCode>,
+    last_started_offset_ms: Option<u64>,
+    last_success_offset_ms: Option<u64>,
+    last_failure_offset_ms: Option<u64>,
+    last_duration_ms: Option<u64>,
+    total_downtime_ms: u64,
+    #[serde(skip)]
+    recent: std::collections::VecDeque<u64>,
+}
+
+impl ReconnectStats {
+    fn finish(&mut self, now: u64) {
+        if self.active {
+            self.active = false;
+            let duration = now.saturating_sub(self.last_started_offset_ms.unwrap_or(now));
+            self.last_duration_ms = Some(duration);
+            self.total_downtime_ms += duration;
         }
     }
 }
@@ -635,8 +671,13 @@ impl AppRuntime {
         } else {
             (Arc::new(MockVideoCapture::default()), None)
         };
+        let diagnostic_cache = Arc::new(RwLock::new(None));
         let (media, real_media, outbound_signal_rx, inbound_media_rx) = if enable_os_hooks {
             let engine = Arc::new(MediaEngine::new(MediaEngineConfig::default()));
+            let provider_cache = Arc::clone(&diagnostic_cache);
+            engine.set_diagnostic_provider(Arc::new(move || {
+                provider_cache.read().ok().and_then(|guard| guard.clone())
+            }));
             engine.set_video_encoder_preference(settings.advanced.video_encoder);
             let out_rx = engine
                 .take_outbound_signals()
@@ -696,6 +737,7 @@ impl AppRuntime {
         rt.real_media = real_media;
         rt.outbound_signal_rx = outbound_signal_rx;
         rt.inbound_media_rx = inbound_media_rx;
+        rt.diagnostic_cache = diagnostic_cache;
         rt.signaling_base_url = signaling_base_url;
         rt.input = input;
         rt
@@ -786,6 +828,9 @@ impl AppRuntime {
             timeline: RwLock::new(Vec::new()),
             started_at: Instant::now(),
             output_switched_count: AtomicU32::new(0),
+            reconnect: Mutex::default(),
+            diagnostic_cache: Arc::new(RwLock::new(None)),
+            diagnostic_cache_at_ms: AtomicU64::new(0),
             latest_manifest: RwLock::new(None),
             downloaded_installer_path: RwLock::new(None),
             key_reveal_generation: AtomicU64::new(0),
@@ -853,6 +898,80 @@ impl AppRuntime {
                 code: code_str,
             });
         }
+    }
+
+    fn reconnect_stats(&self) -> std::sync::MutexGuard<'_, ReconnectStats> {
+        self.reconnect.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Driver updates run under with_current_room_sync. Never export raw WebSocket errors.
+    pub fn reconnect_started(&self, reason: &str) {
+        let cause = match reason {
+            "local reset" => "local_reset",
+            "driver ended" => "driver_ended",
+            "ws stream closed" => "stream_closed",
+            s if s.starts_with("ws heartbeat failed:") => "heartbeat_write",
+            s if s.starts_with("ws error:") => "socket_error",
+            s if s.starts_with("ws send failed:")
+                || s.starts_with("ws rtc_signal send failed:") =>
+            {
+                "socket_write"
+            }
+            s if s.starts_with("closed (") || s == "closed by remote" => "remote_close",
+            _ => "unknown",
+        };
+        let mut stats = self.reconnect_stats();
+        let now = self.control_now_ms();
+        stats.episodes += 1;
+        stats.active = true;
+        stats.last_cause = Some(cause);
+        stats.last_started_offset_ms = Some(now);
+        stats.recent.retain(|t| now.saturating_sub(*t) < 300_000);
+        stats.recent.push_back(now);
+        self.record_event("warn", &format!("signaling.disconnected.{cause}"), None);
+    }
+
+    pub fn reconnect_attempt_started(&self) {
+        self.reconnect_stats().attempts += 1;
+        self.record_event("info", "signaling.reconnect_attempt", None);
+    }
+
+    pub fn reconnect_attempt_failed(&self, code: ErrorCode) {
+        let mut stats = self.reconnect_stats();
+        stats.failures += 1;
+        stats.consecutive_failures += 1;
+        stats.last_failure_offset_ms = Some(self.control_now_ms());
+        stats.last_failure_code = Some(code);
+        self.record_event("warn", "signaling.reconnect_failed", Some(code));
+    }
+
+    pub fn reconnect_succeeded(&self) {
+        let mut stats = self.reconnect_stats();
+        let now = self.control_now_ms();
+        stats.successes += 1;
+        stats.consecutive_failures = 0;
+        stats.last_success_offset_ms = Some(now);
+        stats.finish(now);
+        self.record_event("info", "signaling.reconnected", None);
+    }
+
+    fn reconnect_diagnostics(&self) -> Value {
+        let stats = self.reconnect_stats();
+        let now = self.control_now_ms();
+        let mut report = json!(&*stats);
+        let elapsed = if stats.active {
+            now.saturating_sub(stats.last_started_offset_ms.unwrap_or(now))
+        } else {
+            0
+        };
+        report["currentDowntimeMs"] = json!(elapsed);
+        report["totalDowntimeMs"] = json!(stats.total_downtime_ms + elapsed);
+        report["episodesLast5Min"] = json!(stats
+            .recent
+            .iter()
+            .filter(|&&t| now.saturating_sub(t) < 300_000)
+            .count());
+        report
     }
 
     pub fn refresh_wake_lock(&self) {
@@ -1016,6 +1135,7 @@ impl AppRuntime {
         if let Some(capture) = &self.real_capture {
             capture.clear_local_preview();
         }
+        *self.reconnect_stats() = ReconnectStats::default();
         let mut generation = 0;
         self.room_generation.send_modify(|g| {
             *g = g.wrapping_add(1);
@@ -1038,6 +1158,7 @@ impl AppRuntime {
             .local_sender_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.reconnect_stats().finish(self.control_now_ms());
         gate.1 = true;
         gate.0 = gate.0.wrapping_add(1);
         self.room_generation.send_modify(|g| *g = g.wrapping_add(1));
@@ -2892,6 +3013,14 @@ impl AppRuntime {
                 if !in_room {
                     continue;
                 }
+                // Keep a fresh sanitized snapshot available for a peer's
+                // authenticated diagnostic request. This avoids doing async
+                // work inside a libwebrtc DataChannel callback.
+                if Self::now_ms().saturating_sub(rt.diagnostic_cache_at_ms.load(Ordering::Acquire))
+                    >= 5_000
+                {
+                    let _ = rt.build_sanitized_diagnostic_json().await;
+                }
                 let snapshot = rt.ui_snapshot();
                 let identity = snapshot.img_base_url;
                 let share_epoch = snapshot.coord.as_ref().map(|coord| coord.share.share_epoch);
@@ -3041,9 +3170,66 @@ impl AppRuntime {
                 "transport": self.real_media.as_ref().and_then(|media| media.control_transport_stats()),
             });
         }
-        audit_and_redact(&raw.to_string(), &secrets).0
+        raw["reconnect"] = self.reconnect_diagnostics();
+        let json = audit_and_redact(&raw.to_string(), &secrets).0;
+        if let Ok(mut cache) = self.diagnostic_cache.write() {
+            *cache = Some(json.clone());
+        }
+        self.diagnostic_cache_at_ms
+            .store(Self::now_ms(), Ordering::Release);
+        json
     }
 
+    /// Exports one local snapshot and requests a sanitized snapshot from each
+    /// currently connected peer. The envelope intentionally uses arrays so a
+    /// future multi-peer room can be represented without changing the format.
+    pub async fn build_sanitized_diagnostic_pair_json(&self) -> String {
+        let local_json = self.build_sanitized_diagnostic_json().await;
+        let local = serde_json::from_str::<serde_json::Value>(&local_json)
+            .unwrap_or_else(|_| serde_json::json!({"status": "invalid_local_snapshot"}));
+        let peer_ids = self
+            .session
+            .read()
+            .ok()
+            .and_then(|session| {
+                session.coord.as_ref().map(|coord| {
+                    coord
+                        .peers
+                        .iter()
+                        .filter(|peer| {
+                            session.self_peer_id.as_deref() != Some(peer.peer_id.as_str())
+                        })
+                        .map(|peer| peer.peer_id.clone())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
+        let mut remote = Vec::with_capacity(peer_ids.len());
+        if peer_ids.is_empty() {
+            remote.push(serde_json::json!({
+                "status": "unavailable",
+                "reason": "no_connected_peer",
+            }));
+        }
+        if let Some(media) = &self.real_media {
+            for peer_id in peer_ids {
+                let value = match media.request_peer_diagnostic(&peer_id).await {
+                    Ok(json) => serde_json::from_str::<serde_json::Value>(&json).unwrap_or_else(
+                        |_| serde_json::json!({"status": "invalid_remote_snapshot"}),
+                    ),
+                    Err(_) => serde_json::json!({"status": "timeout"}),
+                };
+                remote.push(value);
+            }
+        }
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schemaVersion": 2,
+            "generatedAtUtc": format!("{}ms", Self::now_ms()),
+            "local": [local],
+            "remote": remote,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned())
+    }
     /// Full cleanup on room leave or window close: revokes remote control, stops capture & audio,
     /// disconnects media & signaling, wipes chat & keys, rotates nonce, and releases wake lock.
     pub async fn shutdown_all(&self) {
@@ -3275,6 +3461,11 @@ mod wake_and_diagnostic_tests {
         assert_eq!(report["aecActive"], json!(false));
         assert_eq!(report["nsActive"], json!(false));
         assert_eq!(report["agcActive"], json!(false));
+        let pair: serde_json::Value =
+            serde_json::from_str(&rt.build_sanitized_diagnostic_pair_json().await).unwrap();
+        assert_eq!(pair["schemaVersion"], json!(2));
+        assert_eq!(pair["local"].as_array().map(|v| v.len()), Some(1));
+        assert_eq!(pair["remote"].as_array().map(|v| v.len()), Some(1));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -106,7 +106,13 @@ export function App() {
         state.setLobbyError(reasons[entry.reason] ?? "入房申请未获批准");
       },
       resolved: (entry) => { if (active) useAppStore.getState().removeEntryRequest(entry.requestId); },
-      error: (err) => { if (active) useAppStore.getState().showToast(`信令请求失败：${err.code ?? "未知错误"}`, "warn"); },
+      error: (err) => {
+        if (!active) return;
+        const state = useAppStore.getState();
+        // The persistent reconnect banner covers repeated transport timeouts.
+        if (state.snapshot.phase === "reconnecting" && err.code === "LL_E_SIGNALING_TIMEOUT") return;
+        state.showToast(extractErrorMessage({ code: err.code }), "warn");
+      },
     }).then((fn) => { if (active) unlisteners.push(fn); else fn(); })
       .catch((err) => { if (active) useAppStore.getState().showToast(extractErrorMessage(err), "warn"); });
 

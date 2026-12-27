@@ -58,6 +58,11 @@ pub const DC_LABEL_CHAT: &str = "chat";
 pub const DC_LABEL_CTRL_RELIABLE: &str = "ctrl-reliable";
 pub const DC_LABEL_CTRL_REALTIME: &str = "ctrl-realtime";
 pub const DC_LABEL_FILE: &str = "file";
+const DIAGNOSTIC_MAX_MESSAGE_BYTES: usize = 128 * 1024;
+
+/// Sanitized diagnostic exchange hooks owned by the host application.
+pub type DiagnosticProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type DiagnosticResponseHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 
 const SCTP_BACKPRESSURE_THRESHOLD_BYTES: u64 = 128 * 1024;
 const SCTP_BACKPRESSURE_MAX_WAIT_ITERS: usize = 400; // up to ~2s per chunk
@@ -496,6 +501,8 @@ pub struct PeerSessionParams {
     pub outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     pub(crate) inbound_queue: crate::inbound::InboundQueue,
     pub(crate) inbound_generation: (u64, u64),
+    pub diagnostic_provider: DiagnosticProvider,
+    pub diagnostic_response_handler: DiagnosticResponseHandler,
 }
 
 /// Manages a single `PeerConnection` to one remote peer and its 4 negotiated SCTP DataChannels.
@@ -550,6 +557,8 @@ impl PeerSession {
             outbound_signal_tx,
             inbound_queue,
             inbound_generation,
+            diagnostic_provider,
+            diagnostic_response_handler,
         } = params;
         let pc = factory.create_peer_connection(rtc_config).map_err(|e| {
             LlError::with_detail(ErrorCode::Internal, format!("create_peer_connection: {e}"))
@@ -736,6 +745,8 @@ impl PeerSession {
             Arc::clone(&viewer_max_preset),
             Arc::clone(&last_allocation),
             inbound_event_tx.clone(),
+            diagnostic_provider,
+            diagnostic_response_handler,
         );
         Self::wire_ctrl_realtime_dc(&dc_ctrl_realtime, &peer_id, inbound_event_tx.clone());
         Self::wire_file_dc(&dc_file, &peer_id, inbound_event_tx.clone());
@@ -897,17 +908,76 @@ impl PeerSession {
         viewer_max_preset: Arc<Mutex<Option<QualityPresetId>>>,
         last_allocation: Arc<Mutex<Option<ViewerBitrateAllocation>>>,
         tx: crate::inbound::PeerIngress,
+        diagnostic_provider: DiagnosticProvider,
+        diagnostic_response_handler: DiagnosticResponseHandler,
     ) {
         Self::wire_open_event(dc, peer_id, DC_LABEL_CTRL_RELIABLE, tx.clone());
         let peer = peer_id.to_owned();
         let last_keyframe_request_ms = AtomicU64::new(0);
+        let last_diagnostic_request_ms = AtomicU64::new(0);
+        let diagnostic_dc = dc.clone();
         dc.on_message(Some(Box::new(move |buf| {
-            if !tx.is_current() || buf.binary || buf.data.len() > CTRL_RELIABLE_MAX_MESSAGE_BYTES {
+            if !tx.is_current() || buf.binary || buf.data.len() > DIAGNOSTIC_MAX_MESSAGE_BYTES {
                 return;
             }
             // Immediate authenticated peer-to-peer keyframe message (works even before the
             // receiver has decoded its first frame). Decoder-triggered RTCP remains a fallback.
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(buf.data) {
+                if value.get("t").and_then(|v| v.as_str()) == Some("diagnosticRequest") {
+                    if buf.data.len() > CTRL_RELIABLE_MAX_MESSAGE_BYTES {
+                        return;
+                    }
+                    let Some(request_id) = value.get("requestId").and_then(|v| v.as_str()) else {
+                        return;
+                    };
+                    let now = now_unix_ms();
+                    if now.saturating_sub(last_diagnostic_request_ms.load(Ordering::Acquire))
+                        < 5_000
+                    {
+                        return;
+                    }
+                    last_diagnostic_request_ms.store(now, Ordering::Release);
+                    let Some(report) = (diagnostic_provider)() else {
+                        return;
+                    };
+                    let Ok(report_value) = serde_json::from_str::<serde_json::Value>(&report)
+                    else {
+                        return;
+                    };
+                    let response = serde_json::json!({
+                        "t": "diagnosticResponse",
+                        "requestId": request_id,
+                        "report": report_value,
+                    });
+                    let Ok(encoded) = serde_json::to_vec(&response) else {
+                        return;
+                    };
+                    if encoded.len() <= DIAGNOSTIC_MAX_MESSAGE_BYTES
+                        && control_buffer_has_capacity(
+                            diagnostic_dc.buffered_amount(),
+                            encoded.len(),
+                            DIAGNOSTIC_MAX_MESSAGE_BYTES as u64,
+                        )
+                    {
+                        let _ = diagnostic_dc.send(&encoded, false);
+                    }
+                    return;
+                }
+                if value.get("t").and_then(|v| v.as_str()) == Some("diagnosticResponse") {
+                    if buf.data.len() > DIAGNOSTIC_MAX_MESSAGE_BYTES {
+                        return;
+                    }
+                    let Some(request_id) = value.get("requestId").and_then(|v| v.as_str()) else {
+                        return;
+                    };
+                    let Some(report) = value.get("report") else {
+                        return;
+                    };
+                    if let Ok(report) = serde_json::to_string(report) {
+                        diagnostic_response_handler(request_id.to_owned(), report);
+                    }
+                    return;
+                }
                 if value.get("t").and_then(|v| v.as_str()) == Some("videoKeyframeRequest") {
                     let epoch = share_epoch.load(Ordering::Acquire);
                     let owner = share_owner.read().ok();
@@ -1554,6 +1624,38 @@ impl PeerSession {
 
     pub fn send_ctrl_reliable(&self, msg: &CtrlReliableMsg) -> Result<(), LlError> {
         self.control_sender.send_ctrl_reliable(msg)
+    }
+
+    /// Sends a bounded non-input JSON message on the reliable control channel.
+    /// Diagnostic exchange messages are authenticated by the already-established
+    /// peer connection and must never fault the remote-input safety watchdog.
+    pub fn send_ctrl_json(&self, value: &serde_json::Value) -> Result<(), LlError> {
+        if !self.control_sender.ingress.is_current()
+            || self.dc_ctrl_reliable.state() != DataChannelState::Open
+        {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "ctrl-reliable DataChannel not open",
+            ));
+        }
+        let json = serde_json::to_vec(value).map_err(|e| {
+            LlError::with_detail(ErrorCode::Internal, format!("serialize diagnostic: {e}"))
+        })?;
+        if json.len() > DIAGNOSTIC_MAX_MESSAGE_BYTES
+            || !control_buffer_has_capacity(
+                self.dc_ctrl_reliable.buffered_amount(),
+                json.len(),
+                DIAGNOSTIC_MAX_MESSAGE_BYTES as u64,
+            )
+        {
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                "diagnostic response backpressure",
+            ));
+        }
+        self.dc_ctrl_reliable
+            .send(&json, false)
+            .map_err(|e| LlError::with_detail(ErrorCode::Internal, format!("send diagnostic: {e}")))
     }
 
     pub fn send_ctrl_realtime(&self, pkt: &CtrlRealtimePacket) -> Result<(), LlError> {

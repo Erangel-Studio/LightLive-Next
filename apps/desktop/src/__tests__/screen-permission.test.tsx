@@ -21,7 +21,7 @@ const refreshButton = () => screen.getByRole("button", { name: "重新检测权�
 describe("explicit macOS screen recording permission flow", () => {
   beforeEach(() => {
     useAppStore.getState().resetForTests();
-    useAppStore.setState({ platform: "macos" });
+    useAppStore.setState(({ snapshot }) => ({ platform: "macos", snapshot: { ...snapshot, phase: "active" } }));
   });
   afterEach(() => {
     cleanup();

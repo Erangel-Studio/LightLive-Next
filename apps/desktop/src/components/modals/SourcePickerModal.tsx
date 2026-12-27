@@ -35,6 +35,9 @@ export function SourcePickerModal() {
     return () => clearInterval(timer);
   }, [open, mode, swapId]);
   const swapAllowed = mode !== "swap_commit" || approvedSwap(snapshot, swapId, Math.max(nowMs, Date.now()));
+  const roomCanMutate = snapshot.phase === "active" &&
+    (mode === "start" ? snapshot.coord?.share.status !== "active" :
+      mode !== "switch" || (snapshot.coord?.share.status === "active" && snapshot.coord.share.sharerPeerId === snapshot.selfPeerId));
   const selectedPreset = useAppStore((s) => s.selectedPreset);
   const platform = useAppStore((s) => s.platform);
   const isMac = platform === "macos";
@@ -155,6 +158,7 @@ export function SourcePickerModal() {
   const presetSpec = getPresetSpec(selectedPreset);
 
   const handleConfirm = async () => {
+    if (!roomCanMutate || useAppStore.getState().snapshot.phase !== "active") return;
     if (!selectedSource || (withAudio && !audioSelected) || submitLock.current || (mode === "swap_commit" && !approvedSwap(useAppStore.getState().snapshot, swapId, Date.now()))) return;
     submitLock.current = true;
     setSubmitting(true);
@@ -189,6 +193,20 @@ export function SourcePickerModal() {
       }
       closeModal();
     } catch (err) {
+      const code = typeof err === "string" ? err : (err as { code?: string })?.code;
+      if (useAppStore.getState().snapshot.phase === "reconnecting" &&
+          (code === "LL_E_SIGNALING_TIMEOUT" || code === "LL_E_INVALID_STATE" || code === "LL_E_SHARE_START_TIMEOUT")) {
+        showToast("正在重连，连接恢复后即可共享屏幕", "info");
+        return;
+      }
+      if (code === "LL_E_SIGNALING_TIMEOUT") {
+        showToast("房间连接暂不可用，请在连接恢复后重新确认共享", "warn");
+        return;
+      }
+      if (code === "LL_E_INVALID_STATE" && mode !== "swap_commit") {
+        showToast("暂时无法共享，请确认房间连接和当前共享状态后重试", "warn");
+        return;
+      }
       if (isMac && isScreenPermissionError(err)) {
         // Permission can be revoked between enumeration and actual capture.
         selectionIntent.current = null;
@@ -262,6 +280,9 @@ export function SourcePickerModal() {
             </div>
 
             {!swapAllowed && <div role="alert">切换申请已过期或失效，原共享保持不变。请重新申请。</div>}
+            {!roomCanMutate && <div role="status">{snapshot.phase === "reconnecting"
+              ? "正在重连，连接恢复后请重新确认共享。"
+              : "房间或共享状态已变化，请关闭窗口后重新选择。"}</div>}
             {loading && <div role="status">{requestingPermission ? "正在等待系统权限申请…" : isMac && screenPermission === "unknown" ? "正在检测屏幕录制权限…" : "正在获取可共享画面…"}</div>}
             {isMac && !screenAllowed && (!loading || requestingPermission) && <ScreenPermissionRecovery
               requesting={requestingPermission} disabled={submitting}
@@ -347,7 +368,7 @@ export function SourcePickerModal() {
             <button
               type="button"
               className="ll-btn primary"
-              disabled={!selectedSource || (withAudio && !audioSelected) || submitting || loading || !swapAllowed}
+              disabled={!roomCanMutate || !selectedSource || (withAudio && !audioSelected) || submitting || loading || !swapAllowed}
               onClick={() => void handleConfirm()}
             >
               {mode === "switch" ? "确认切换" : "开始共享"}
