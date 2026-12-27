@@ -333,6 +333,15 @@ impl VideoTapHandle {
                 *cached = None;
             }
         }
+        // The receiver tap may have been waiting for its first IDR while the
+        // authoritative owner/source route was being established. Request a
+        // fresh keyframe now that the source is known, instead of relying on a
+        // decoder-side PLI that cannot fire until the tap has seen a frame.
+        let source = route.current_source();
+        drop(route);
+        if let Some(source) = source {
+            let _ = webrtc_sys::encoded_decoder_tap::ffi::generate_tap_sender_keyframe(source);
+        }
     }
 
     pub fn set_share_epoch(&self, epoch: ShareEpoch) {
