@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <algorithm>
 #include <memory>
+#include <deque>
 #include <vector>
 
 #include "NvEncoder.h"
@@ -15,7 +16,8 @@ struct NvencD3D11Encoder {
   uint32_t width = 0, height = 0, fps = 60, bitrate = 0;
   int32_t last_error = 0;
   int32_t last_stage = 0;
-  NV_ENC_REGISTERED_PTR registered = nullptr;
+  struct Resource { void* texture; NV_ENC_REGISTERED_PTR registered; };
+  std::deque<Resource> resources;
   uint64_t origin_us = 0;
   bool have_origin = false;
 };
@@ -64,9 +66,10 @@ extern "C" NvencD3D11Encoder* nvenc_d3d11_encoder_create(
     config.rcParams.averageBitRate = bitrate_bps;
     config.rcParams.maxBitRate = bitrate_bps;
     out->encoder->CreateEncoder(&init);
-    out->registered = out->encoder->RegisterExternalResource(
+    auto registered = out->encoder->RegisterExternalResource(
         raw_texture, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, width, height, 0,
         NV_ENC_BUFFER_FORMAT_NV12);
+    out->resources.push_back({raw_texture, registered});
     return out;
   } catch (const NVENCException& e) {
     out->last_error = static_cast<int32_t>(e.getErrorCode());
@@ -82,8 +85,23 @@ extern "C" bool nvenc_d3d11_encoder_submit(
   if (!encoder || !encoder->encoder || !texture) return false;
   try {
     std::vector<std::vector<uint8_t>> packets;
+    auto it = std::find_if(encoder->resources.begin(), encoder->resources.end(),
+                           [&](const auto& r) { return r.texture == texture; });
+    if (it == encoder->resources.end()) {
+      auto registered = encoder->encoder->RegisterExternalResource(
+          texture, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
+          static_cast<int>(encoder->width), static_cast<int>(encoder->height), 0,
+          NV_ENC_BUFFER_FORMAT_NV12);
+      encoder->resources.push_back({texture, registered});
+      it = std::prev(encoder->resources.end());
+      while (encoder->resources.size() > 3) {
+        auto old = encoder->resources.front();
+        encoder->resources.pop_front();
+        encoder->encoder->UnregisterResource(old.registered);
+      }
+    }
     encoder->encoder->EncodeMappedRegisteredResource(
-        packets, encoder->registered, static_cast<int>(encoder->width),
+        packets, it->registered, static_cast<int>(encoder->width),
         static_cast<int>(encoder->height), force_keyframe, &encoder->last_stage);
     if (!encoder->have_origin) {
       encoder->origin_us = timestamp_us;
@@ -114,9 +132,8 @@ extern "C" int32_t nvenc_d3d11_encoder_stage(NvencD3D11Encoder* encoder) {
 
 extern "C" void nvenc_d3d11_encoder_destroy(NvencD3D11Encoder* encoder) {
   if (!encoder) return;
-  if (encoder->encoder && encoder->registered) {
-    try { encoder->encoder->UnregisterResource(encoder->registered); }
-    catch (...) { }
+  if (encoder->encoder) for (const auto& r : encoder->resources) {
+    try { encoder->encoder->UnregisterResource(r.registered); } catch (...) { }
   }
   encoder->encoder.reset();
   if (encoder->device) encoder->device->Release();
