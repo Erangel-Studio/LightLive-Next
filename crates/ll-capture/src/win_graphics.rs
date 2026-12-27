@@ -269,10 +269,10 @@ impl WgcCapture {
                 }
                 if matched.is_some() { break; }
             }
-            Some(matched.ok_or_else(|| LlError::with_detail(
-                ErrorCode::InvalidState,
-                "no DXGI adapter output matched the selected display",
-            ))?.into())
+            if matched.is_none() {
+                warn!("no DXGI output matched display; using default hardware adapter");
+            }
+            matched.map(Into::into)
         } else {
             None
         };
@@ -293,15 +293,33 @@ impl WgcCapture {
                 Some(ctx),
             )
         };
+        let create_default = |driver,
+                              dev: &mut Option<ID3D11Device>,
+                              ctx: &mut Option<ID3D11DeviceContext>| unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>, driver, HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+                Some(dev), None, Some(ctx),
+            )
+        };
         if create(D3D_DRIVER_TYPE_HARDWARE, &mut native_device, &mut context).is_err() {
             if !window {
-                return Err(LlError::with_detail(
-                    ErrorCode::InvalidState,
-                    "matched display adapter could not create a hardware D3D11 device",
-                ));
+                // Some hybrid systems expose the monitor through an adapter
+                // that cannot create a D3D11 device for this process. Retry
+                // the default hardware adapter rather than failing startup.
+                native_device = None;
+                context = None;
+                if create_default(D3D_DRIVER_TYPE_HARDWARE, &mut native_device, &mut context).is_err() {
+                    return Err(LlError::with_detail(
+                        ErrorCode::InvalidState,
+                        "no usable hardware D3D11 adapter for display capture",
+                    ));
+                }
             }
-            create(D3D_DRIVER_TYPE_WARP, &mut native_device, &mut context)
-                .map_err(|e| error("D3D11 device", e))?;
+            if window {
+                create(D3D_DRIVER_TYPE_WARP, &mut native_device, &mut context)
+                    .map_err(|e| error("D3D11 device", e))?;
+            }
         }
         let native_device = native_device.ok_or_else(|| LlError::new(ErrorCode::Internal))?;
         let context = context.ok_or_else(|| LlError::new(ErrorCode::Internal))?;
