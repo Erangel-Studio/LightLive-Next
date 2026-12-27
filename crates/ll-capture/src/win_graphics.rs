@@ -212,6 +212,10 @@ pub(super) struct WgcCapture {
     feedback_callback: Option<EncodeFeedbackCallback>,
     encoded_since_poll: bool,
     native_encoder_failures: u32,
+    // Native encoding consumes the WGC texture without producing a raw frame.
+    // Sample a low-rate CPU readback only for the local preview; the transport
+    // path remains GPU-native and never depends on this preview copy.
+    last_preview_readback: Option<Instant>,
     diagnostics: Arc<std::sync::Mutex<NativeCaptureDiagnostics>>,
     _apartment: Apartment,
 }
@@ -385,6 +389,7 @@ impl WgcCapture {
             feedback_callback,
             encoded_since_poll: false,
             native_encoder_failures: 0,
+            last_preview_readback: None,
             diagnostics,
             _apartment: apartment,
         };
@@ -596,6 +601,15 @@ impl WgcCapture {
                     d.cpu_fallback_active = false;
                 }
                 self.encoded_since_poll = true;
+                let preview_due = self
+                    .last_preview_readback
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(200));
+                if preview_due {
+                    let state = self.staging.as_mut().expect("created staging");
+                    let index = state.order.stage(timestamp_us);
+                    unsafe { self.context.CopyResource(&state.textures[index], &texture) };
+                    self.last_preview_readback = Some(Instant::now());
+                }
                 let _ = frame.Close();
                 return Ok(());
             }
