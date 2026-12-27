@@ -486,6 +486,10 @@ impl WgcCapture {
             if self.native_encoder_failures == 1 || self.native_encoder_failures % 30 == 0 {
                 warn!(
                     failures = self.native_encoder_failures,
+                    hresult = encoder.error(),
+                    texture_width = desc.Width,
+                    texture_height = desc.Height,
+                    texture_format = desc.Format.0,
                     "WGC native texture encoder failed for a frame; retrying GPU path and using CPU fallback for this frame"
                 );
             }

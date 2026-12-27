@@ -79,6 +79,10 @@ fn configure_windows_encoder(
     preference: VideoEncoderPreference,
 ) {
     let backend = match preference {
+        // Keep the normal hardware selector until the first native encoded
+        // access unit arrives. This preserves the raw-frame test/software
+        // path; the capture callback switches the live sender to PreEncoded
+        // immediately before injecting the first GPU-produced H.264 frame.
         VideoEncoderPreference::Hardware => libwebrtc::rtp_sender::VideoEncoderBackend::Hardware,
         VideoEncoderPreference::Software => libwebrtc::rtp_sender::VideoEncoderBackend::Software,
     };
@@ -1163,6 +1167,32 @@ impl PeerSession {
             *guard = Some(sender);
         }
         self.apply_video_preset(share_preset, Some(source.video_resolution()))
+    }
+
+    /// Switch an already attached Windows sender to the pre-encoded passthrough
+    /// backend once WGC has produced a native H.264 access unit. Selecting the
+    /// ordinary hardware backend for the initial track is intentional: it
+    /// keeps synthetic/raw capture working until the native GPU path proves it
+    /// is active.
+    #[cfg(target_os = "windows")]
+    pub fn activate_native_encoded_video_backend(&self) {
+        if let Ok(guard) = self.video_sender.lock() {
+            if let Some(sender) = guard.as_ref() {
+                sender.set_video_encoder_backend(
+                    libwebrtc::rtp_sender::VideoEncoderBackend::PreEncoded,
+                );
+                // SetEncoderSelector is only consulted when libwebrtc creates
+                // the encoder. Re-applying the current track is required here;
+                // otherwise the sender keeps the already-created MF raw-frame
+                // encoder and the first native access unit is still reported as
+                // the CPU I420 path.
+                if let Some(track) = sender.track() {
+                    if let Err(error) = sender.set_track(Some(track)) {
+                        warn!(%error, "failed to reselect pre-encoded Windows video backend");
+                    }
+                }
+            }
+        }
     }
 
     /// Removes the attached screen video track if present.
@@ -2798,9 +2828,24 @@ fn encoder_details(
     } else {
         EncoderImplementationKind::Other
     };
+    // Only label the zero-copy path when WebRTC explicitly reports the
+    // pass-through encoder.  A Media Foundation encoder name by itself only
+    // proves that the compressed H.264 encoder is hardware-backed; it does
+    // not prove that WGC supplied a GPU texture instead of a CPU I420 frame.
+    // Conversely, OpenH264 is unambiguous evidence that the compatibility
+    // path is active.  Keeping Media Foundation as "unverified" avoids both
+    // claiming GPU success and falsely claiming a CPU readback.
     let native_input = implementation.contains("pre-encoded")
         || implementation.contains("passthrough")
         || implementation.contains("native_texture");
+    let cpu_fallback = implementation.contains("openh264");
+    let input_path = if native_input {
+        Some("d3d11_nv12".to_owned())
+    } else if cpu_fallback {
+        Some("cpu_i420".to_owned())
+    } else {
+        None
+    };
     MediaEncoderDetails {
         quality_limitation_reason: reason,
         encoder_implementation: Some(encoder_implementation),
@@ -2819,13 +2864,13 @@ fn encoder_details(
         encoded_fps: None,
         mean_encode_ms: None,
         fps_below_target: None,
-        input_path: Some(if native_input {
-            "d3d11_nv12".to_owned()
+        input_path,
+        fallback_active: if native_input || cpu_fallback {
+            Some(cpu_fallback)
         } else {
-            "cpu_i420".to_owned()
-        }),
-        fallback_active: Some(!native_input),
-        fallback_reason: (!native_input).then_some("gpu_texture_input_unavailable".to_owned()),
+            None
+        },
+        fallback_reason: cpu_fallback.then_some("gpu_texture_input_unavailable".to_owned()),
     }
 }
 
@@ -3346,6 +3391,14 @@ mod stats_tests {
             ),
             (Some(EncoderImplementationKind::MediaFoundation), Some(true))
         );
+        let mf_fixture = serde_json::json!([{"type":"outbound-rtp","id":"mf-video","kind":"video","active":true,
+            "frameWidth":3840,"frameHeight":2160,"bytesSent":1000,
+            "encoderImplementation":"MediaFoundationH264","powerEfficientEncoder":true}]);
+        let mf_stats: Vec<RtcStats> = serde_json::from_value(mf_fixture).unwrap();
+        let mf_details = encoder_details(&mf_stats, video_outbound(&mf_stats).unwrap(), None);
+        assert_eq!(mf_details.input_path, None);
+        assert_eq!(mf_details.fallback_active, None);
+        assert_eq!(mf_details.fallback_reason, None);
         assert_eq!(
             check(
                 "OpenH264 (fallback from MediaFoundationH264 private-device)",
@@ -3353,6 +3406,27 @@ mod stats_tests {
             ),
             (Some(EncoderImplementationKind::OpenH264), Some(false))
         );
+        let openh264_fixture = serde_json::json!([{"type":"outbound-rtp","id":"openh264-video","kind":"video","active":true,
+            "frameWidth":3840,"frameHeight":2160,"bytesSent":1000,
+            "encoderImplementation":"OpenH264","powerEfficientEncoder":false}]);
+        let openh264_stats: Vec<RtcStats> = serde_json::from_value(openh264_fixture).unwrap();
+        let openh264_details =
+            encoder_details(&openh264_stats, video_outbound(&openh264_stats).unwrap(), None);
+        assert_eq!(openh264_details.input_path.as_deref(), Some("cpu_i420"));
+        assert_eq!(openh264_details.fallback_active, Some(true));
+        assert_eq!(
+            openh264_details.fallback_reason.as_deref(),
+            Some("gpu_texture_input_unavailable")
+        );
+        let preencoded_fixture = serde_json::json!([{"type":"outbound-rtp","id":"preencoded-video","kind":"video","active":true,
+            "frameWidth":3840,"frameHeight":2160,"bytesSent":1000,
+            "encoderImplementation":"LiveKit pre-encoded passthrough","powerEfficientEncoder":false}]);
+        let preencoded_stats: Vec<RtcStats> = serde_json::from_value(preencoded_fixture).unwrap();
+        let preencoded_details =
+            encoder_details(&preencoded_stats, video_outbound(&preencoded_stats).unwrap(), None);
+        assert_eq!(preencoded_details.input_path.as_deref(), Some("d3d11_nv12"));
+        assert_eq!(preencoded_details.fallback_active, Some(false));
+        assert_eq!(preencoded_details.fallback_reason, None);
     }
 
     #[test]

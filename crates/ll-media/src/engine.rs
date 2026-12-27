@@ -79,6 +79,8 @@ pub struct MediaEngine {
     low_latency_config: LowLatencyConfig,
     share_epoch: Arc<AtomicU32>,
     source_resolution: Arc<StdMutex<Option<VideoResolution>>>,
+    #[cfg(target_os = "windows")]
+    native_encoded_backend_active: AtomicBool,
     outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     outbound_signal_rx: StdMutex<Option<mpsc::UnboundedReceiver<OutboundSignal>>>,
     inbound_queue: crate::inbound::InboundQueue,
@@ -152,6 +154,8 @@ impl MediaEngine {
             low_latency_config: LowLatencyConfig::default(),
             share_epoch: Arc::new(AtomicU32::new(0)),
             source_resolution: Arc::new(StdMutex::new(None)),
+            #[cfg(target_os = "windows")]
+            native_encoded_backend_active: AtomicBool::new(false),
             outbound_signal_tx,
             outbound_signal_rx: StdMutex::new(Some(outbound_signal_rx)),
             inbound_queue,
@@ -753,6 +757,18 @@ impl MediaEngine {
             resolution: VideoResolution { width, height },
             frame_metadata: None,
         })
+    }
+
+    /// Selects the pre-encoded sender backend immediately before the first
+    /// native Windows WGC H.264 access unit is injected. Raw/synthetic capture
+    /// remains on the normal encoder selector until this evidence arrives.
+    #[cfg(target_os = "windows")]
+    pub fn activate_native_encoded_video_backend(&self) {
+        if let Ok(mut peers) = self.peers.try_lock() {
+            for peer in peers.values_mut() {
+                peer.activate_native_encoded_video_backend();
+            }
+        }
     }
 
     /// Polls feedback raised by the pre-encoded sender. Capture workers use this

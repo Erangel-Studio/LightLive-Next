@@ -237,9 +237,10 @@ struct NativeTextureEncoderImpl {
     auto* texture = static_cast<ID3D11Texture2D*>(raw_texture);
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
     input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    if (FAILED(video_device->CreateVideoProcessorInputView(
-            texture, processor_enum.Get(), &input_desc, &input_view))) {
-      last_error = E_FAIL;
+    const HRESULT input_view_hr = video_device->CreateVideoProcessorInputView(
+        texture, processor_enum.Get(), &input_desc, &input_view);
+    if (FAILED(input_view_hr)) {
+      last_error = input_view_hr;
       return false;
     }
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
@@ -247,21 +248,27 @@ struct NativeTextureEncoderImpl {
     stream.pInputSurface = input_view.Get();
     video_context->VideoProcessorSetStreamFrameFormat(
         processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-    if (FAILED(video_context->VideoProcessorBlt(processor.Get(), output_view.Get(),
-                                                0, 1, &stream))) {
-      last_error = E_FAIL;
+    const HRESULT blt_hr = video_context->VideoProcessorBlt(
+        processor.Get(), output_view.Get(), 0, 1, &stream);
+    if (FAILED(blt_hr)) {
+      last_error = blt_hr;
       return false;
     }
 
     ComPtr<IMFMediaBuffer> buffer;
-    if (FAILED(MFCreateDXGISurfaceBuffer(IID_ID3D11Texture2D, nv12_texture.Get(),
-                                         0, FALSE, &buffer))) {
-      last_error = E_FAIL;
+    const HRESULT surface_hr = MFCreateDXGISurfaceBuffer(
+        IID_ID3D11Texture2D, nv12_texture.Get(), 0, FALSE, &buffer);
+    if (FAILED(surface_hr)) {
+      last_error = surface_hr;
       return false;
     }
     ComPtr<IMFSample> sample;
-    if (FAILED(MFCreateSample(&sample)) || FAILED(sample->AddBuffer(buffer.Get()))) {
-      last_error = E_FAIL;
+    const HRESULT sample_hr = MFCreateSample(&sample);
+    const HRESULT add_buffer_hr = SUCCEEDED(sample_hr)
+                                      ? sample->AddBuffer(buffer.Get())
+                                      : sample_hr;
+    if (FAILED(add_buffer_hr)) {
+      last_error = add_buffer_hr;
       return false;
     }
     if (!have_origin) {
