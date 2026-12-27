@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "lightlive-desktop"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "hex",
@@ -2313,7 +2313,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "ll-audio"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "ll-proto",
@@ -2323,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "ll-capture"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "ll-proto",
@@ -2335,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "ll-crypto"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "ll-input"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "ll-proto",
  "ll-room",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "ll-media"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "ll-proto"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "serde",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "ll-room"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "ll-proto",
  "regex",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "ll-updater"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "futures-util",

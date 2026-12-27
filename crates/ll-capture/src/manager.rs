@@ -11,8 +11,8 @@ use ll_proto::{
 
 use crate::anti_mirror::is_window_mostly_on_display;
 use crate::backend::{
-    CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame,
-    EncodeFeedbackCallback, EncodedFrameCallback, FrameCallback, NativeCaptureDiagnostics,
+    CaptureEvent, CaptureEventCallback, CaptureOsBackend, CapturedRawFrame, EncodeFeedbackCallback,
+    EncodedFrameCallback, FrameCallback, NativeCaptureDiagnostics,
 };
 
 #[cfg(target_os = "macos")]

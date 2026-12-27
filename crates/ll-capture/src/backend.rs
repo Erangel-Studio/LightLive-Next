@@ -176,7 +176,9 @@ pub trait CaptureOsBackend: Send + Sync {
     /// ignore it and continue to emit raw frames through `FrameCallback`.
     fn set_encoded_frame_callback(&self, _callback: Option<EncodedFrameCallback>) {}
     fn set_encode_feedback_callback(&self, _callback: Option<EncodeFeedbackCallback>) {}
-    fn native_capture_diagnostics(&self) -> Option<NativeCaptureDiagnostics> { None }
+    fn native_capture_diagnostics(&self) -> Option<NativeCaptureDiagnostics> {
+        None
+    }
 }
 
 #[cfg(test)]

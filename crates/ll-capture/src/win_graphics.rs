@@ -281,16 +281,15 @@ impl WgcCapture {
         let (width, height) =
             fit_dimensions_to_preset(size.Width as u32, size.Height as u32, preset);
         let encoder = encoded_callback.and_then(|callback| {
-            let encoder =
-                NativeTextureEncoder::new(
-                    &native_device,
-                    size.Width as u32,
-                    size.Height as u32,
-                    width,
-                    height,
-                    preset,
-                    callback,
-                );
+            let encoder = NativeTextureEncoder::new(
+                &native_device,
+                size.Width as u32,
+                size.Height as u32,
+                width,
+                height,
+                preset,
+                callback,
+            );
             if encoder.is_some() {
                 info!(width, height, "WGC native D3D11 texture encoder enabled");
             } else {
@@ -354,7 +353,9 @@ impl WgcCapture {
             d.poll_count = d.poll_count.saturating_add(1);
             d.poll_last_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
             d.pending_frames = pending;
-            if ready { d.output_count = d.output_count.saturating_add(1); }
+            if ready {
+                d.output_count = d.output_count.saturating_add(1);
+            }
         }
         if !ready {
             let code = encoder.error();
@@ -501,7 +502,9 @@ impl WgcCapture {
                 .as_ref()
                 .map(|callback| callback())
                 .unwrap_or((false, None));
-            let bitrate_bps = rate.map(|(bitrate, _)| bitrate).unwrap_or(encoder.bitrate_bps);
+            let bitrate_bps = rate
+                .map(|(bitrate, _)| bitrate)
+                .unwrap_or(encoder.bitrate_bps);
             let started = Instant::now();
             let submitted = encoder.submit(&texture, timestamp_us, force_keyframe, bitrate_bps);
             let pending = encoder.pending();
@@ -512,6 +515,9 @@ impl WgcCapture {
             }
             if submitted {
                 self.native_encoder_failures = 0;
+                if let Ok(mut d) = self.diagnostics.lock() {
+                    d.cpu_fallback_active = false;
+                }
                 self.encoded_since_poll = true;
                 let _ = frame.Close();
                 return Ok(());
