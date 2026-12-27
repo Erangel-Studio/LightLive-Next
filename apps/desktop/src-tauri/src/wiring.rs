@@ -546,6 +546,8 @@ pub struct AppRuntime {
     pub grant_generation: AtomicU64,
     pub active_grant_generation: AtomicU64,
     pub pill_ready: AtomicBool,
+    #[cfg(target_os = "windows")]
+    native_pill: RwLock<Option<(u64, crate::remote_pill::WindowsMiniPillIdentity)>>,
     pub(crate) host_input_latency: crate::remote_safety::HostInputLatency,
 
     pub updater: Arc<dyn UpdaterPort>,
@@ -817,6 +819,8 @@ impl AppRuntime {
             grant_generation: AtomicU64::new(1),
             active_grant_generation: AtomicU64::new(0),
             pill_ready: AtomicBool::new(false),
+            #[cfg(target_os = "windows")]
+            native_pill: RwLock::new(None),
             host_input_latency: crate::remote_safety::HostInputLatency::default(),
             updater,
             update_op: AsyncMutex::new(()),
@@ -1319,9 +1323,9 @@ impl AppRuntime {
         &self,
         timing: &mut crate::remote_safety::HostInputTiming,
     ) -> bool {
+        let generation = self.grant_generation.load(Ordering::Acquire);
         if self.host_control_blocker_timed(timing).is_some()
-            || self.active_grant_generation.load(Ordering::Acquire)
-                != self.grant_generation.load(Ordering::Acquire)
+            || self.active_grant_generation.load(Ordering::Acquire) != generation
         {
             return false;
         }
@@ -1340,6 +1344,9 @@ impl AppRuntime {
         // Preserve the live visibility gate. A cached atomic is not a proof
         // that the safety UI is still visible; Tauri has no hide event here.
         let started = Instant::now();
+        #[cfg(target_os = "windows")]
+        let visible = self.native_pill_visible_for(generation);
+        #[cfg(not(target_os = "windows"))]
         let visible = self
             .app_handle
             .read()
@@ -1351,10 +1358,26 @@ impl AppRuntime {
             })
             .is_some_and(|w| w.is_visible().unwrap_or(false));
         timing.window_visibility_us = Some(crate::remote_safety::elapsed_us(started));
-        visible
+        // The generation may have been invalidated while the OS query ran.
+        visible && self.grant_generation.load(Ordering::Acquire) == generation
+    }
+
+    #[cfg(target_os = "windows")]
+    fn native_pill_visible_for(&self, generation: u64) -> bool {
+        self.native_pill.read().is_ok_and(|pill| {
+            pill.as_ref().is_some_and(|(bound_generation, identity)| {
+                *bound_generation == generation && identity.is_live_visible()
+            })
+        })
     }
 
     pub fn hide_control_pill(&self) {
+        #[cfg(target_os = "windows")]
+        if let Ok(mut pill) = self.native_pill.write() {
+            // Drop removes only this identity's cookie; no OS visibility is
+            // accepted when the slot is absent. Release before the UI dispatch.
+            drop(pill.take());
+        }
         if let Ok(handle) = self.app_handle.read() {
             if let Some(app) = handle.as_ref() {
                 crate::remote_pill::hide_mini_pill(app);
@@ -1402,17 +1425,30 @@ impl AppRuntime {
             .map_err(|_| LlError::new(ErrorCode::Internal))?
             .clone()
             .ok_or_else(|| LlError::new(ErrorCode::Internal))?;
-        let rect = crate::remote_pill::show_mini_pill_on_display(&handle, source.bounds)
-            .map_err(|e| LlError::with_detail(ErrorCode::CtrlHotkeyConflict, e.to_string()))?
-            .ok_or_else(|| LlError::new(ErrorCode::CtrlHotkeyConflict))?;
+        // All three callers (approve, direct grant, resume) hold room_op for
+        // this whole preparation. A failed preparation can clean up its shown
+        // pill without racing another local grant preparation.
+        let pill = match crate::remote_pill::show_mini_pill_on_display(&handle, source.bounds).await
         {
+            Ok(Some(pill)) => pill,
+            Ok(None) => {
+                self.hide_control_pill();
+                return Err(LlError::new(ErrorCode::CtrlHotkeyConflict));
+            }
+            Err(err) => {
+                self.hide_control_pill();
+                return Err(LlError::with_detail(
+                    ErrorCode::CtrlHotkeyConflict,
+                    err.to_string(),
+                ));
+            }
+        };
+        let result = (|| {
             let mut pending = self
                 .pending_local_grant
                 .lock()
                 .map_err(|_| LlError::new(ErrorCode::Internal))?;
             if self.grant_generation.load(Ordering::Acquire) != generation {
-                drop(pending);
-                self.hide_control_pill();
                 return Err(LlError::new(ErrorCode::InvalidState));
             }
             let mut session = self
@@ -1423,7 +1459,15 @@ impl AppRuntime {
                 .self_peer_id
                 .clone()
                 .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
-            session.guard.update_pill_rect(Some(rect));
+            #[cfg(target_os = "windows")]
+            {
+                let mut native = self
+                    .native_pill
+                    .write()
+                    .map_err(|_| LlError::new(ErrorCode::Internal))?;
+                *native = Some((generation, pill.native_identity));
+            }
+            session.guard.update_pill_rect(Some(pill.bounds));
             session.local_control.mini_pill_visible = true;
             *pending = Some((
                 generation,
@@ -1437,9 +1481,12 @@ impl AppRuntime {
                     expected_epoch,
                 },
             ));
+            Ok(())
+        })();
+        if result.is_err() {
+            self.hide_control_pill();
         }
-
-        Ok(())
+        result
     }
 
     pub fn has_pending_local_grant(&self, expected_epoch: u32) -> bool {
@@ -1535,6 +1582,8 @@ impl AppRuntime {
             let local_host = snapshot.control.host_peer_id.is_some()
                 && snapshot.control.host_peer_id == session.self_peer_id;
             if let Some((generation, consent)) = pending {
+                #[cfg(target_os = "windows")]
+                let eligible = eligible && self.native_pill_visible_for(generation);
                 let result =
                     if eligible && self.grant_generation.load(Ordering::Acquire) == generation {
                         crate::remote_safety::activate_confirmed_grant(

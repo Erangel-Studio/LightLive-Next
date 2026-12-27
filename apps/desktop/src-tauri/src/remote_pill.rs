@@ -166,12 +166,157 @@ pub fn extract_pill_display_bounds<R: Runtime>(window: &WebviewWindow<R>) -> Opt
     ))
 }
 
+/// A grant may use this exact shown window, not a later replacement with the same label.
+pub struct PreparedMiniPill {
+    pub bounds: DisplayBounds,
+    #[cfg(target_os = "windows")]
+    pub native_identity: WindowsMiniPillIdentity,
+}
+
+/// The identity, never visibility, is captured off the per-input hot path.
+/// A window property ties this opaque HWND to its lifetime and this grant;
+/// Windows discards properties when the window is destroyed. A recycled HWND
+/// cannot authenticate a later window, even within this process.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub struct WindowsMiniPillIdentity {
+    hwnd: usize,
+    cookie: usize,
+}
+
+#[cfg(target_os = "windows")]
+mod win_visibility {
+    use std::{
+        ffi::c_void,
+        sync::{Mutex, OnceLock},
+    };
+
+    pub static PROPERTY_WRITE_GATE: Mutex<()> = Mutex::new(());
+
+    pub type Hwnd = *mut c_void;
+    pub type Handle = *mut c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+        pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        pub fn IsIconic(hwnd: Hwnd) -> i32;
+        pub fn SetPropW(hwnd: Hwnd, key: *const u16, value: Handle) -> i32;
+        pub fn GetPropW(hwnd: Hwnd, key: *const u16) -> Handle;
+        pub fn RemovePropW(hwnd: Hwnd, key: *const u16) -> Handle;
+    }
+
+    pub fn property_key() -> &'static [u16] {
+        static KEY: OnceLock<Vec<u16>> = OnceLock::new();
+        KEY.get_or_init(|| {
+            "LightLive.RemoteControl.MiniPillGrant.v1"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect()
+        })
+    }
+
+    pub fn own_window(hwnd: Hwnd) -> bool {
+        let mut pid = 0;
+        // SAFETY: HWND is an opaque OS handle (never dereferenced); pid points
+        // to a writable u32 and the API returns zero for invalid windows.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == std::process::id() }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsMiniPillIdentity {
+    fn bind(hwnd: usize) -> Option<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COOKIE: AtomicUsize = AtomicUsize::new(1);
+        let mut cookie = COOKIE.load(Ordering::Relaxed);
+        loop {
+            match COOKIE.compare_exchange_weak(
+                cookie,
+                cookie.checked_add(1)?,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cookie = actual,
+            }
+        }
+        let identity = Self { hwnd, cookie };
+        let hwnd = hwnd as win_visibility::Hwnd;
+        // Serialize the property writers, never the hot-path visibility reads:
+        // an old grant's Drop must not remove a new grant's cookie between its
+        // comparison and RemovePropW. The guard drops before identity on error.
+        {
+            let _gate = win_visibility::PROPERTY_WRITE_GATE.lock().ok()?;
+            if !win_visibility::own_window(hwnd) {
+                return None;
+            }
+            // SAFETY: The key is stable, NUL-terminated UTF-16. SetProp stores the
+            // integer cookie as an opaque HANDLE value and does not dereference it.
+            if unsafe {
+                win_visibility::SetPropW(
+                    hwnd,
+                    win_visibility::property_key().as_ptr(),
+                    cookie as win_visibility::Handle,
+                ) == 0
+            } {
+                return None;
+            }
+        }
+        identity.is_live_visible().then_some(identity)
+    }
+
+    /// Live, kernel/window-manager backed checks. These user32 queries do not
+    /// synchronously dispatch a Tauri event to the WebView's busy UI thread.
+    /// A missing, hidden, minimized, destroyed or rebound window fails closed.
+    pub fn is_live_visible(&self) -> bool {
+        let hwnd = self.hwnd as win_visibility::Hwnd;
+        if !win_visibility::own_window(hwnd) {
+            return false;
+        }
+        let key = win_visibility::property_key().as_ptr();
+        // SAFETY: All HWNDs and HANDLEs are opaque values; the API accepts
+        // stale handles and fails, and the UTF-16 key has static storage.
+        unsafe {
+            win_visibility::GetPropW(hwnd, key) as usize == self.cookie
+                && win_visibility::IsWindowVisible(hwnd) != 0
+                && win_visibility::IsIconic(hwnd) == 0
+                && win_visibility::GetPropW(hwnd, key) as usize == self.cookie
+        }
+    }
+
+    /// Retire the identity before hiding/revoking; do not remove a replacement's cookie.
+    fn invalidate(&self) {
+        let Ok(_gate) = win_visibility::PROPERTY_WRITE_GATE.lock() else {
+            return;
+        };
+        let hwnd = self.hwnd as win_visibility::Hwnd;
+        if !win_visibility::own_window(hwnd) {
+            return;
+        }
+        let key = win_visibility::property_key().as_ptr();
+        // SAFETY: As above. No property value is dereferenced or freed.
+        unsafe {
+            if win_visibility::GetPropW(hwnd, key) as usize == self.cookie {
+                win_visibility::RemovePropW(hwnd, key);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsMiniPillIdentity {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
 /// Positions the 34px mini pill centered at the top edge of `locked_display` and shows it
 /// without stealing keyboard focus. Returns the active pill rect for `RemoteGuard::update_pill_rect`.
-pub fn show_mini_pill_on_display<R: Runtime>(
+pub async fn show_mini_pill_on_display<R: Runtime>(
     app: &AppHandle<R>,
     locked_display: DisplayBounds,
-) -> tauri::Result<Option<DisplayBounds>> {
+) -> tauri::Result<Option<PreparedMiniPill>> {
     let spec = MiniPillSpec::default();
     let window = ensure_mini_pill_window(app, &spec)?;
 
@@ -251,7 +396,35 @@ pub fn show_mini_pill_on_display<R: Runtime>(
         window.hide()?;
         return Ok(None);
     }
-    Ok(actual)
+    let Some(bounds) = actual else {
+        window.hide()?;
+        return Ok(None);
+    };
+    #[cfg(target_os = "windows")]
+    let native_identity = {
+        // Only at grant setup, never per native input. Resolve and tag the
+        // authoritative Tauri window on its owning UI thread so a concurrently
+        // destroyed/recreated same-label window cannot be bound in its place.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let target = window.clone();
+        window.run_on_main_thread(move || {
+            let identity = target
+                .hwnd()
+                .ok()
+                .and_then(|hwnd| WindowsMiniPillIdentity::bind(hwnd.0 as usize));
+            let _ = tx.send(identity);
+        })?;
+        let Some(identity) = rx.await.ok().flatten() else {
+            window.hide()?;
+            return Ok(None);
+        };
+        identity
+    };
+    Ok(Some(PreparedMiniPill {
+        bounds,
+        #[cfg(target_os = "windows")]
+        native_identity,
+    }))
 }
 
 /// Pure sizing in the target monitor's coordinate space. Never use the
@@ -312,6 +485,91 @@ pub fn handle_mini_pill_window_event<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real user32 lifetime semantics, without Tauri/WebView or a visible test
+    /// surface near the user's workspace. Verifies the hot-path gate against
+    /// hidden, destroyed, and same-HWND re-bound windows.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_visibility_checks_live_window_and_exact_binding() {
+        use std::{ffi::c_void, ptr};
+        use win_visibility::Hwnd;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowExW(
+                ex_style: u32,
+                class_name: *const u16,
+                window_name: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+                parent: Hwnd,
+                menu: *mut c_void,
+                instance: *mut c_void,
+                param: *mut c_void,
+            ) -> Hwnd;
+            fn ShowWindow(hwnd: Hwnd, command: i32) -> i32;
+            fn DestroyWindow(hwnd: Hwnd) -> i32;
+        }
+
+        struct TestWindow(Hwnd);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the window and remains on its creator
+                // thread; null is used after a successful explicit destruction.
+                if !self.0.is_null() {
+                    unsafe { DestroyWindow(self.0) };
+                }
+            }
+        }
+
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: predefined Win32 STATIC class, valid NUL-terminated strings,
+        // nullable optional handles; off-screen nonactivating tool window.
+        let mut window = TestWindow(unsafe {
+            CreateWindowExW(
+                0x0800_0080, // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+                class.as_ptr(),
+                [0_u16].as_ptr(),
+                0x8000_0000, // WS_POPUP, initially hidden
+                -32000,
+                -32000,
+                10,
+                10,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        });
+        assert!(!window.0.is_null());
+        assert!(WindowsMiniPillIdentity::bind(window.0 as usize).is_none());
+        // SAFETY: The live test-owned HWND accepts ShowWindow on this thread.
+        unsafe { ShowWindow(window.0, 4) }; // SW_SHOWNOACTIVATE
+        let first = WindowsMiniPillIdentity::bind(window.0 as usize).unwrap();
+        assert!(first.is_live_visible());
+        let second = WindowsMiniPillIdentity::bind(window.0 as usize).unwrap();
+        assert!(!first.is_live_visible());
+        drop(first);
+        assert!(second.is_live_visible());
+        // SAFETY: same test-owned window, SW_HIDE then SW_SHOWNOACTIVATE.
+        unsafe { ShowWindow(window.0, 0) };
+        assert!(!second.is_live_visible());
+        unsafe { ShowWindow(window.0, 4) };
+        assert!(second.is_live_visible());
+        second.invalidate();
+        assert!(!second.is_live_visible());
+        drop(second);
+        let third = WindowsMiniPillIdentity::bind(window.0 as usize).unwrap();
+        // SAFETY: same thread that created this window.
+        assert_ne!(unsafe { DestroyWindow(window.0) }, 0);
+        window.0 = ptr::null_mut();
+        assert!(!third.is_live_visible());
+        assert!(WindowsMiniPillIdentity::bind(0).is_none());
+    }
 
     #[test]
     fn mini_pill_spec_defaults_match_security_contract() {
