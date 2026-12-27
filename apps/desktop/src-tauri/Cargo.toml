@@ -2,7 +2,7 @@
 
 [package]
 name = "lightlive-desktop"
-version = "0.1.49"
+version = "0.1.50"
 edition = "2021"
 license = "Apache-2.0"
 

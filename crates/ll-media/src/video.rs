@@ -378,6 +378,21 @@ impl VideoTapHandle {
     }
 
     pub(crate) fn register_source(&self, peer_id: &str) -> u64 {
+        // Keep a stable decoder source tag while a peer reconnects. A
+        // PeerConnection can still deliver a few frames from its old decoder
+        // after the signaling layer starts the replacement connection. If we
+        // allocate a new tag on every reconnect, those in-flight frames no
+        // longer match current_source() and are silently filtered, leaving
+        // decodeInvocations high but dispatchedFrames at zero. Reusing the
+        // peer's tag keeps old and new decoder instances on the same routing
+        // lane until the peer is actually unregistered.
+        if let Ok(route) = self.subscriber.routing.lock() {
+            if let Some(existing) = route.sources.get(peer_id).copied() {
+                drop(route);
+                let _ = webrtc_sys::encoded_decoder_tap::ffi::generate_tap_sender_keyframe(existing);
+                return existing;
+            }
+        }
         let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
         let mut request_keyframe = None;
         if let Ok(mut route) = self.subscriber.routing.lock() {
@@ -712,6 +727,14 @@ mod tests {
         assert!(needs_turn_refresh(3_300_000, expires));
         assert!(needs_turn_refresh(4_000_000, expires));
         assert!(needs_turn_refresh(0, 100_000));
+    }
+
+    #[test]
+    fn reconnect_reuses_decoder_source_tag_for_same_peer() {
+        let handle = VideoTapHandle::register(0);
+        let first = handle.register_source("peer-a");
+        let second = handle.register_source("peer-a");
+        assert_eq!(first, second);
     }
 
     #[test]
