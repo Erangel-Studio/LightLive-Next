@@ -330,25 +330,34 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         {
             Ok(source) => source,
             Err(error) => {
+                // Backend start is transactional and preserves an existing capture on replacement failure.
                 self.backend.set_encoded_frame_callback(None);
                 self.backend.set_encode_feedback_callback(None);
                 return Err(error);
             }
         };
 
-        let mut guard = self.state.write().map_err(|_| {
-            LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned")
-        })?;
         if closed.load(Ordering::Acquire) {
-            guard.active_source = None;
-            guard.active_preset = None;
-            guard.generation = 0;
-            guard.local_preview.clear();
+            {
+                let mut guard = self.state.write().map_err(|_| {
+                    LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned")
+                })?;
+                guard.active_source = None;
+                guard.active_preset = None;
+                guard.generation = 0;
+                guard.local_preview.clear();
+            }
+            let _ = self.backend.stop_capture().await;
+            self.backend.set_encoded_frame_callback(None);
+            self.backend.set_encode_feedback_callback(None);
             return Err(LlError::with_detail(
                 ErrorCode::InvalidState,
                 "capture source closed during initialization",
             ));
         }
+        let mut guard = self.state.write().map_err(|_| {
+            LlError::with_detail(ErrorCode::Internal, "capture state lock poisoned")
+        })?;
         guard.generation = generation;
         guard.closed_generation = None;
         guard.native_encoded_active = false;
@@ -402,6 +411,7 @@ impl<B: CaptureOsBackend> VideoCapturePort for CaptureManager<B> {
         })?;
         guard.active_source = None;
         guard.active_preset = None;
+        guard.native_encoded_active = false;
         Ok(())
     }
 

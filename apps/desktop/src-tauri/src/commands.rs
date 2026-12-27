@@ -1830,6 +1830,13 @@ fn effective_sender_preset(runtime: &AppRuntime, requested: QualityPresetId) -> 
     effective
 }
 
+async fn cleanup_failed_share_pipeline(runtime: &AppRuntime) {
+    let _ = runtime.audio.stop_share_audio().await;
+    if let Some(engine) = &runtime.real_media {
+        let _ = engine.stop_screen_video().await;
+    }
+    let _ = runtime.capture.stop_capture().await;
+}
 async fn configure_share_pipeline(
     runtime: &AppRuntime,
     token: (u64, u64),
@@ -1878,20 +1885,29 @@ async fn configure_share_pipeline(
     }
     let (w, h) = ll_capture::fit_source_dimensions_to_preset(&source, preset);
     if let Some(engine) = &runtime.real_media {
-        engine
-            .start_screen_video(w, h, preset)
-            .await
-            .inspect_err(|err| {
-                runtime.record_event("warn", "share.pipeline.media_failed", Some(err.code));
-            })?;
+        if let Err(err) = engine.start_screen_video(w, h, preset).await {
+            runtime.record_event("warn", "share.pipeline.media_failed", Some(err.code));
+            cleanup_failed_share_pipeline(runtime).await;
+            return Err(err);
+        }
         engine.set_share_audio_active(with_audio);
     }
-    runtime.media.set_share_preset(preset).await?;
+    if let Err(err) = runtime.media.set_share_preset(preset).await {
+        cleanup_failed_share_pipeline(runtime).await;
+        return Err(err);
+    }
     if with_audio {
-        runtime.prepare_share_audio_pcm()?;
-        runtime.audio.start_share_audio(pid).await?;
-    } else {
-        runtime.audio.stop_share_audio().await?;
+        if let Err(err) = runtime.prepare_share_audio_pcm() {
+            cleanup_failed_share_pipeline(runtime).await;
+            return Err(err);
+        }
+        if let Err(err) = runtime.audio.start_share_audio(pid).await {
+            cleanup_failed_share_pipeline(runtime).await;
+            return Err(err);
+        }
+    } else if let Err(err) = runtime.audio.stop_share_audio().await {
+        cleanup_failed_share_pipeline(runtime).await;
+        return Err(err);
     }
     runtime.record_event("info", "share.pipeline.ready", None);
     Ok((w, h))

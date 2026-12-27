@@ -56,9 +56,30 @@ struct TapRate {
     accepted: u64,
     keyframes: u64,
     dispatched: u64,
+    // Native decoder counters are process-global in webrtc-sys. Keep an epoch
+    // baseline so diagnostics describe this room/share epoch instead of
+    // accumulating stale work from previous rooms.
+    native_decode_invocations_base: u64,
+    native_decode_keyframes_base: u64,
+    native_keyframe_requests_base: u64,
+    native_keyframe_request_successes_base: u64,
+    native_configured_decoders_base: u64,
 }
 
 impl TapRate {
+    fn reset_native_baselines(&mut self) {
+        self.native_decode_invocations_base =
+            webrtc_sys::encoded_decoder_tap::ffi::tap_decode_invocations();
+        self.native_decode_keyframes_base =
+            webrtc_sys::encoded_decoder_tap::ffi::tap_decode_keyframes();
+        self.native_keyframe_requests_base =
+            webrtc_sys::encoded_decoder_tap::ffi::tap_keyframe_requests();
+        self.native_keyframe_request_successes_base =
+            webrtc_sys::encoded_decoder_tap::ffi::tap_keyframe_request_successes();
+        self.native_configured_decoders_base =
+            webrtc_sys::encoded_decoder_tap::ffi::tap_configured_decoders();
+    }
+
     fn prune(&mut self, now: Instant) {
         while self
             .recent
@@ -102,14 +123,18 @@ impl TapRate {
             keyframes: self.keyframes,
             frames_dispatched_to_callback: self.dispatched,
             native_decode_invocations:
-                webrtc_sys::encoded_decoder_tap::ffi::tap_decode_invocations(),
-            native_decode_keyframes: webrtc_sys::encoded_decoder_tap::ffi::tap_decode_keyframes(),
-            native_keyframe_requests:
-                webrtc_sys::encoded_decoder_tap::ffi::tap_keyframe_requests(),
+                webrtc_sys::encoded_decoder_tap::ffi::tap_decode_invocations()
+                    .saturating_sub(self.native_decode_invocations_base),
+            native_decode_keyframes: webrtc_sys::encoded_decoder_tap::ffi::tap_decode_keyframes()
+                .saturating_sub(self.native_decode_keyframes_base),
+            native_keyframe_requests: webrtc_sys::encoded_decoder_tap::ffi::tap_keyframe_requests()
+                .saturating_sub(self.native_keyframe_requests_base),
             native_keyframe_request_successes:
-                webrtc_sys::encoded_decoder_tap::ffi::tap_keyframe_request_successes(),
+                webrtc_sys::encoded_decoder_tap::ffi::tap_keyframe_request_successes()
+                    .saturating_sub(self.native_keyframe_request_successes_base),
             native_configured_decoders:
-                webrtc_sys::encoded_decoder_tap::ffi::tap_configured_decoders(),
+                webrtc_sys::encoded_decoder_tap::ffi::tap_configured_decoders()
+                    .saturating_sub(self.native_configured_decoders_base),
         }
     }
 }
@@ -298,6 +323,9 @@ impl VideoTapHandle {
             last_keyframe: Mutex::new(None),
         });
 
+        if let Ok(mut routing) = subscriber.routing.lock() {
+            routing.rate.reset_native_baselines();
+        }
         let mut reg = registry().lock().expect("tap registry mutex poisoned");
         reg.subscribers.insert(id, Arc::clone(&subscriber));
         if !reg.native_installed
@@ -344,6 +372,7 @@ impl VideoTapHandle {
             route.epoch = epoch;
             route.owner = owner.map(str::to_owned);
             route.rate = TapRate::default();
+            route.rate.reset_native_baselines();
             self.reset_stream_config();
             if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
                 *cached = None;
@@ -370,6 +399,7 @@ impl VideoTapHandle {
                 route.owner = None;
             }
             route.rate = TapRate::default();
+            route.rate.reset_native_baselines();
             self.reset_stream_config();
             if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
                 *cached = None;

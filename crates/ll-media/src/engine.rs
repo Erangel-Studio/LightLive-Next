@@ -37,6 +37,30 @@ use ll_proto::VideoEncoderPreference;
 
 const MAX_REMOTE_PEERS: usize = MAX_ROOM_PEERS - 1; // Full-mesh up to 3 room members = 2 remote PCs
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeEncodedDiagnostics {
+    pub callback_frames: u64,
+    pub callback_bytes: u64,
+    pub accepted_frames: u64,
+    pub rejected_invalid: u64,
+    pub rejected_gate: u64,
+    pub rejected_no_source: u64,
+    pub rejected_capture: u64,
+}
+
+impl NativeEncodedDiagnostics {
+    pub fn as_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "callbackFrames": self.callback_frames,
+            "callbackBytes": self.callback_bytes,
+            "acceptedFrames": self.accepted_frames,
+            "rejectedInvalid": self.rejected_invalid,
+            "rejectedGate": self.rejected_gate,
+            "rejectedNoSource": self.rejected_no_source,
+            "rejectedCapture": self.rejected_capture,
+        })
+    }
+}
 /// Construction options for [`MediaEngine`].
 #[derive(Clone, Default)]
 pub struct MediaEngineConfig {
@@ -86,6 +110,13 @@ pub struct MediaEngine {
     inbound_queue: crate::inbound::InboundQueue,
     inbound_event_rx: StdMutex<Option<crate::inbound::InboundMediaReceiver>>,
     keyframe_requests: Arc<AtomicU64>,
+    native_encoded_callback_frames: AtomicU64,
+    native_encoded_callback_bytes: AtomicU64,
+    native_encoded_accepted_frames: AtomicU64,
+    native_encoded_rejected_invalid: AtomicU64,
+    native_encoded_rejected_gate: AtomicU64,
+    native_encoded_rejected_no_source: AtomicU64,
+    native_encoded_rejected_capture: AtomicU64,
     diagnostic_waiters: Arc<StdMutex<HashMap<String, oneshot::Sender<String>>>>,
     diagnostic_provider: Arc<StdMutex<DiagnosticProvider>>,
 }
@@ -161,6 +192,13 @@ impl MediaEngine {
             inbound_queue,
             inbound_event_rx: StdMutex::new(Some(inbound_event_rx)),
             keyframe_requests: Arc::new(AtomicU64::new(0)),
+            native_encoded_callback_frames: AtomicU64::new(0),
+            native_encoded_callback_bytes: AtomicU64::new(0),
+            native_encoded_accepted_frames: AtomicU64::new(0),
+            native_encoded_rejected_invalid: AtomicU64::new(0),
+            native_encoded_rejected_gate: AtomicU64::new(0),
+            native_encoded_rejected_no_source: AtomicU64::new(0),
+            native_encoded_rejected_capture: AtomicU64::new(0),
             diagnostic_waiters: Arc::new(StdMutex::new(HashMap::new())),
             diagnostic_provider: Arc::new(StdMutex::new(Arc::new(|| None))),
         }
@@ -521,7 +559,8 @@ impl MediaEngine {
         preset: QualityPresetId,
     ) -> Result<NativeVideoSource, LlError> {
         #[cfg(target_os = "windows")]
-        self.native_encoded_backend_active.store(false, Ordering::Release);
+        self.native_encoded_backend_active
+            .store(false, Ordering::Release);
         if width < 2
             || height < 2
             || width > 8192
@@ -739,14 +778,24 @@ impl MediaEngine {
         timestamp_us: u64,
         keyframe: bool,
     ) -> bool {
+        self.native_encoded_callback_frames
+            .fetch_add(1, Ordering::Relaxed);
+        self.native_encoded_callback_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
         if width < 2 || height < 2 || width > 8192 || height > 8192 || payload.is_empty() {
+            self.native_encoded_rejected_invalid
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let Ok(owner) = self.share_owner.read() else {
+            self.native_encoded_rejected_gate
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         };
         if !self.local_share_allowed.load(Ordering::Acquire) || !self.owner_is_local(owner.as_ref())
         {
+            self.native_encoded_rejected_gate
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let source = self
@@ -755,9 +804,11 @@ impl MediaEngine {
             .ok()
             .and_then(|r| r.video_source.clone());
         let Some(source) = source else {
+            self.native_encoded_rejected_no_source
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        source.capture_encoded_frame(&EncodedVideoFrame {
+        let accepted = source.capture_encoded_frame(&EncodedVideoFrame {
             codec: EncodedVideoCodec::H264,
             payload,
             timestamp_us: timestamp_us as i64,
@@ -768,9 +819,30 @@ impl MediaEngine {
             },
             resolution: VideoResolution { width, height },
             frame_metadata: None,
-        })
+        });
+        if accepted {
+            self.native_encoded_accepted_frames
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.native_encoded_rejected_capture
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        accepted
     }
 
+    pub fn native_encoded_diagnostics(&self) -> NativeEncodedDiagnostics {
+        NativeEncodedDiagnostics {
+            callback_frames: self.native_encoded_callback_frames.load(Ordering::Relaxed),
+            callback_bytes: self.native_encoded_callback_bytes.load(Ordering::Relaxed),
+            accepted_frames: self.native_encoded_accepted_frames.load(Ordering::Relaxed),
+            rejected_invalid: self.native_encoded_rejected_invalid.load(Ordering::Relaxed),
+            rejected_gate: self.native_encoded_rejected_gate.load(Ordering::Relaxed),
+            rejected_no_source: self
+                .native_encoded_rejected_no_source
+                .load(Ordering::Relaxed),
+            rejected_capture: self.native_encoded_rejected_capture.load(Ordering::Relaxed),
+        }
+    }
     /// Selects the pre-encoded sender backend immediately before the first
     /// native Windows WGC H.264 access unit is injected. Raw/synthetic capture
     /// remains on the normal encoder selector until this evidence arrives.
@@ -859,7 +931,8 @@ impl MediaEngine {
     /// Stops screen video capture and detaches the video sender from connected peers.
     pub async fn stop_screen_video(&self) -> Result<(), LlError> {
         #[cfg(target_os = "windows")]
-        self.native_encoded_backend_active.store(false, Ordering::Release);
+        self.native_encoded_backend_active
+            .store(false, Ordering::Release);
         self.set_local_share_allowed(false);
         self.set_share_audio_active(false);
         if let Ok(mut rt) = self.runtime.write() {

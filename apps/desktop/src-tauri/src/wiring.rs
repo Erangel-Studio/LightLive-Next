@@ -2090,10 +2090,14 @@ impl AppRuntime {
             // (or no decodable frame at all). Request again after the gate
             // opens, with bounded retries covering the negotiation window.
             if let Some(engine) = self.real_media.as_ref().map(Arc::clone) {
+                let expected_epoch = epoch;
                 tauri::async_runtime::spawn(async move {
                     for delay in [0_u64, 250, 750] {
                         if delay != 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                        if engine.share_epoch() != expected_epoch {
+                            break;
                         }
                         let _ = engine.request_keyframe().await;
                     }
@@ -3255,6 +3259,7 @@ impl AppRuntime {
         }
         raw["reconnect"] = self.reconnect_diagnostics();
         if let Some(media) = self.real_media.as_ref() {
+            raw["nativeEncoded"] = media.native_encoded_diagnostics().as_json();
             let tap = media.video_tap_statistics();
             raw["videoTap"] = json!({
                 "decodeInvocations": tap.native_decode_invocations,
@@ -3268,7 +3273,11 @@ impl AppRuntime {
                 "note": "decodeInvocations=0 means RTP/H264 negotiation or decoder factory selection failed before tap; configuredDecoders=0 means tap decoder was not created"
             });
         }
-        if let Some(d) = self.real_capture.as_ref().and_then(|capture| capture.native_capture_diagnostics()) {
+        if let Some(d) = self
+            .real_capture
+            .as_ref()
+            .and_then(|capture| capture.native_capture_diagnostics())
+        {
             raw["nativeCapture"] = json!({
                 "active": d.active,
                 "inputPath": d.input_path,

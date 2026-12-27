@@ -289,6 +289,16 @@ void forget_decoder_source(uint64_t source) {
   {
     std::lock_guard<std::mutex> lock(g_tap_mutex);
     g_pending_keyframes.erase(source);
+    // A peer can leave between source registration and factory construction.
+    // Remove any not-yet-consumed handoff so a later peer cannot inherit the
+    // departed peer's decoder source tag.
+    for (auto it = g_next_sources.begin(); it != g_next_sources.end();) {
+      if (*it == source) {
+        it = g_next_sources.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
   register_tap_video_sender(source, nullptr);
 }
