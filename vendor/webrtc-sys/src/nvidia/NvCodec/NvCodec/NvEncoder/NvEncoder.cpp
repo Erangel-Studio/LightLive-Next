@@ -553,16 +553,11 @@ void NvEncoder::EncodeRegisteredResource(
 
   const uint32_t buffer_index = m_iToSend % m_nEncoderBuffer;
   NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
-  params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-  params.inputBuffer = map.mappedResource;
-  params.bufferFmt = bufferFormat;
-  params.inputWidth = width;
-  params.inputHeight = height;
-  params.outputBitstream = m_vBitstreamOutputBuffer[buffer_index];
-  params.completionEvent = GetCompletionEvent(buffer_index);
   if (forceKeyFrame) params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
   if (stage) *stage = 3;
-  const NVENCSTATUS status = m_nvenc.nvEncEncodePicture(m_hEncoder, &params);
+  const NVENCSTATUS status =
+      DoEncode(map.mappedResource, m_vBitstreamOutputBuffer[buffer_index],
+               &params);
   if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
     ++m_iToSend;
     GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
