@@ -74,10 +74,18 @@ export function ShareDetailsModal() {
         : "等待连接";
 
   const hasVideo = Boolean(mediaStats && mediaStats.width > 2 && mediaStats.height > 2 && displayFps != null && displayFps > 0 && mediaStats.bitrateKbps > 0 && (isSharer || videoFrameAvailable));
+  // Native arrival does not establish smooth rendering. Only flag local
+  // pipeline pressure when there are actual input frames to compare; quiet
+  // static scenes and unavailable samples must not look like dropped frames.
+  const rendererInput = renderer?.inputFps;
+  const rendererLimited = rendererInput != null && rendererInput >= 10 && (
+    (renderer?.decodedFps != null && renderer.decodedFps < rendererInput / 2) ||
+    (renderer?.renderedFps != null && renderer.renderedFps < rendererInput / 2)
+  );
   const qualityLabel = isReconnecting ? "正在重连" : !isSharing ? "未共享画面" :
     isSharer && noViewers ? "本机共享中 · 暂无观众（无发送统计）" :
     !hasVideo ? (isSharer && permissions.screen !== "granted" ? "等待有效画面（请检查录屏权限）" : "等待有效画面或采集异常") :
-    isSharer ? "发送中（未验证对端出画）" : mediaStats?.qualityState === "degraded"
+    isSharer ? "发送中（未验证对端出画）" : rendererLimited ? "接收中 · 解码/绘制波动" : mediaStats?.qualityState === "degraded"
       ? "画质受限"
       : mediaStats?.qualityState === "recovered"
         ? "已恢复"
@@ -153,12 +161,16 @@ export function ShareDetailsModal() {
                   <Metric label="IPC 到达帧率" value={optionalNumber(renderer?.inputFps, "fps")} />
                   <Metric label="解码输出帧率" value={optionalNumber(renderer?.decodedFps, "fps")} />
                   <Metric label="Canvas 绘制帧率" value={optionalNumber(renderer?.renderedFps, "fps")} />
-                  <Metric label="4K 解码能力" value={renderer?.decoderSupport === "supported" ? "支持" : renderer?.decoderSupport === "unsupported" ? "不支持" : renderer?.decoderSupport === "probe_failed" ? "探测失败" : "探测中"} />
-                  <Metric label="解码策略" value={renderer?.decoderHardwareAcceleration === "prefer-hardware" ? "优先硬件" : renderer?.decoderHardwareAcceleration ?? "--"} />
-                  <Metric label="IPC 丢弃帧" value={optionalNumber(renderer?.ipcDroppedFrames, "帧")} />
-                  <Metric label="IPC 待确认" value={optionalNumber(renderer?.ipcInFlight, "帧")} />
-                  <Metric label="IPC 最老待确认" value={optionalNumber(renderer?.ipcOldestPendingMs, "ms")} />
-                  <Metric label="IPC 最大确认延迟" value={optionalNumber(renderer?.ipcMaxAckAgeMs, "ms")} />
+                  <Metric label="4K decoder support" value={renderer?.decoderSupport === "supported" ? "supported" : renderer?.decoderSupport === "unsupported" ? "unsupported" : renderer?.decoderSupport === "probe_failed" ? "probe failed" : "probing"} />
+                  <Metric label="decoder acceleration" value={renderer?.decoderHardwareAcceleration === "prefer-hardware" ? "prefer-hardware" : renderer?.decoderHardwareAcceleration ?? "--"} />
+                  <Metric label="IPC dropped" value={optionalNumber(renderer?.ipcDroppedFrames, "frames")} />
+                  <Metric label="IPC in flight" value={optionalNumber(renderer?.ipcInFlight, "frames")} />
+                  <Metric label="IPC oldest pending" value={optionalNumber(renderer?.ipcOldestPendingMs, "ms")} />
+                  <Metric label="IPC max ack age" value={optionalNumber(renderer?.ipcMaxAckAgeMs, "ms")} />
+                  <Metric label="decode drops" value={renderer?.decodeDrops?.toString() ?? "--"} />
+                  <Metric label="decoder resets" value={renderer?.decoderResets?.toString() ?? "--"} />
+                  <Metric label="decode P95" value={optionalNumber(renderer?.decodeToOutputP95Ms, "ms", 1)} />
+                  <Metric label="draw P95" value={optionalNumber(renderer?.canvasDrawP95Ms, "ms", 1)} />
                 </>}
                 <Metric label="视频码率" value={formatRate(mediaStats?.bitrateKbps)} />
                 <Metric label="当前状态" value={qualityLabel} />

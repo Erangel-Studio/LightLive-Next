@@ -1856,10 +1856,22 @@ async fn configure_share_pipeline(
     }
     runtime.reset_share_pipeline(token)?;
     runtime.audio.stop_share_audio().await?;
-    let source = runtime.capture.start_capture(kind, id, preset).await?;
+    let source = runtime
+        .capture
+        .start_capture(kind, id, preset)
+        .await
+        .inspect_err(|err| {
+            runtime.record_event("warn", "share.pipeline.capture_failed", Some(err.code));
+        })?;
+    runtime.record_event("info", "share.pipeline.capture_ready", None);
     let (w, h) = ll_capture::fit_source_dimensions_to_preset(&source, preset);
     if let Some(engine) = &runtime.real_media {
-        engine.start_screen_video(w, h, preset).await?;
+        engine
+            .start_screen_video(w, h, preset)
+            .await
+            .inspect_err(|err| {
+                runtime.record_event("warn", "share.pipeline.media_failed", Some(err.code));
+            })?;
         engine.set_share_audio_active(with_audio);
     }
     runtime.media.set_share_preset(preset).await?;
@@ -1869,7 +1881,58 @@ async fn configure_share_pipeline(
     } else {
         runtime.audio.stop_share_audio().await?;
     }
+    runtime.record_event("info", "share.pipeline.ready", None);
     Ok((w, h))
+}
+
+/// Restore the existing sender after a source selection failed *before* native
+/// capture committed a replacement. Re-starting a healthy capture is both slow
+/// and can lose access to the original source. Only reuse the exact generation;
+/// the standard authority gate still validates the original epoch and source.
+async fn restore_unchanged_share_pipeline(
+    runtime: &AppRuntime,
+    token: (u64, u64),
+    capture_generation: Option<u64>,
+    source: &CaptureSourceInfo,
+    coord: &RoomCoordSnapshot,
+    audio_pid: Option<u32>,
+) -> bool {
+    let Some(capture_generation) = capture_generation else {
+        return false;
+    };
+    if !runtime
+        .real_capture
+        .as_ref()
+        .is_some_and(|capture| capture.active_generation() == Some(capture_generation))
+        || runtime.reset_share_pipeline(token).is_err()
+    {
+        return false;
+    }
+    let audio_restored = async {
+        runtime.audio.stop_share_audio().await?;
+        if coord.share.has_audio {
+            runtime.prepare_share_audio_pcm()?;
+            runtime.audio.start_share_audio(audio_pid).await?;
+        }
+        Ok::<(), LlError>(())
+    }
+    .await;
+    if audio_restored.is_err() {
+        return false;
+    }
+    if let Some(engine) = &runtime.real_media {
+        engine.set_share_audio_active(coord.share.has_audio);
+    }
+    runtime.open_share_if_current(
+        token,
+        coord.share.share_epoch,
+        coord.state_epoch,
+        source.kind,
+        &source.id,
+        coord.share.display_width,
+        coord.share.display_height,
+        coord.share.has_audio,
+    )
 }
 
 fn share_gate_error(runtime: &AppRuntime) -> LlError {
@@ -2108,6 +2171,10 @@ pub async fn share_switch_source_impl(
             .as_ref()
             .and_then(|m| m.active_source())
             .ok_or_else(|| LlError::new(ErrorCode::InvalidState))?;
+        let old_capture_generation = runtime
+            .real_capture
+            .as_ref()
+            .and_then(|capture| capture.active_generation());
         let old_pid = *runtime
             .share_audio_pid
             .lock()
@@ -2143,8 +2210,12 @@ pub async fn share_switch_source_impl(
                 "displayWidth":w,"displayHeight":h,"hasAudio":with_audio})) {
                 Ok(()) => {
                     signaled=true;
+                    runtime.record_event("info", "share.switch.signaled", None);
                     if wait_for_share_ack(runtime,token,coord.share.share_epoch.saturating_add(1),coord.state_epoch,source_kind,&source_id,w,h,with_audio).await {Ok(())}
-                    else {Err(LlError::new(ErrorCode::ShareStartTimeout))}
+                    else {
+                        runtime.record_event("warn", "share.switch.ack_failed", Some(ErrorCode::ShareStartTimeout));
+                        Err(LlError::new(ErrorCode::ShareStartTimeout))
+                    }
                 }
                 Err(err)=>Err(err),
             },
@@ -2154,6 +2225,19 @@ pub async fn share_switch_source_impl(
         if let Err(err) = result {
             let rolled_back = if !runtime.share_transition_current(token) {
                 false
+            } else if !signaled
+                && restore_unchanged_share_pipeline(
+                    runtime,
+                    token,
+                    old_capture_generation,
+                    &old_source,
+                    coord,
+                    old_pid,
+                )
+                .await
+            {
+                runtime.record_event("info", "share.switch.existing_restored", None);
+                true
             } else {
                 match configure_share_pipeline(
                     runtime,
@@ -2196,6 +2280,15 @@ pub async fn share_switch_source_impl(
                     Err(_) => false,
                 }
             };
+            runtime.record_event(
+                if rolled_back { "info" } else { "warn" },
+                if rolled_back {
+                    "share.switch.rolled_back"
+                } else {
+                    "share.switch.rollback_failed"
+                },
+                Some(err.code),
+            );
             if !rolled_back {
                 runtime.stop_local_share().await;
                 let epoch = runtime

@@ -108,6 +108,33 @@ fn cg_rect_to_display_bounds(rect: CGRect) -> DisplayBounds {
     }
 }
 
+/// A window's CoreGraphics bounds are logical points, just like display bounds.
+/// Use the display with the greatest visible intersection as its backing-scale
+/// estimate; ties prefer the primary display. Keep the point-space geometry for
+/// input mapping and only apply the scale when sizing the captured frame.
+fn window_scale_factor_pct(window: DisplayBounds, displays: &[CaptureSourceInfo]) -> u16 {
+    let overlap = |display: DisplayBounds| {
+        let x1 = i64::from(window.x).max(i64::from(display.x));
+        let y1 = i64::from(window.y).max(i64::from(display.y));
+        let x2 = (i64::from(window.x) + i64::from(window.width))
+            .min(i64::from(display.x) + i64::from(display.width));
+        let y2 = (i64::from(window.y) + i64::from(window.height))
+            .min(i64::from(display.y) + i64::from(display.height));
+        (x2 - x1).max(0) * (y2 - y1).max(0)
+    };
+    displays
+        .iter()
+        .filter(|display| {
+            display.kind == ShareSourceKind::Display
+                && display.bounds.coord_space == DisplayCoordSpace::MacGlobalPt
+                && (50..=400).contains(&display.scale_factor_pct)
+        })
+        .map(|display| (overlap(display.bounds), display))
+        .filter(|(area, _)| *area > 0)
+        .max_by_key(|(area, display)| (*area, display.is_primary))
+        .map_or(100, |(_, display)| display.scale_factor_pct)
+}
+
 fn read_cf_string(cf_str: *const c_void) -> Option<String> {
     if cf_str.is_null() {
         return None;
@@ -330,6 +357,13 @@ impl MacSckBackend {
 
     /// Enumerates visible normal-layer on-screen windows via `CGWindowListCopyWindowInfo`.
     pub fn enumerate_onscreen_windows() -> Vec<CaptureSourceInfo> {
+        let displays = Self::enumerate_active_displays().unwrap_or_default();
+        Self::enumerate_onscreen_windows_with_displays(&displays)
+    }
+
+    fn enumerate_onscreen_windows_with_displays(
+        displays: &[CaptureSourceInfo],
+    ) -> Vec<CaptureSourceInfo> {
         let options =
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
         // SAFETY: Standard CoreGraphics call returning a retained CFArrayRef (or null).
@@ -384,13 +418,15 @@ impl MacSckBackend {
                 (true, true) => continue,
             };
 
+            let bounds = cg_rect_to_display_bounds(cg_rect);
+            let scale_factor_pct = window_scale_factor_pct(bounds, displays);
             windows.push(CaptureSourceInfo {
                 id: format!("window:{window_num}"),
                 name: label,
                 kind: ShareSourceKind::Window,
                 is_primary: false,
-                bounds: cg_rect_to_display_bounds(cg_rect),
-                scale_factor_pct: 100,
+                bounds,
+                scale_factor_pct,
                 thumb_data_url: None,
             });
         }
@@ -432,7 +468,8 @@ impl CaptureOsBackend for MacSckBackend {
             return Err(LlError::new(ErrorCode::ScreenPermDenied));
         }
         let mut sources = Self::enumerate_active_displays()?;
-        sources.extend(Self::enumerate_onscreen_windows());
+        let windows = Self::enumerate_onscreen_windows_with_displays(&sources);
+        sources.extend(windows);
         Ok(sources)
     }
 
@@ -562,6 +599,76 @@ mod tests {
         assert_eq!(compute_scale_factor_pct(3840, 2560.0), 150);
         assert_eq!(compute_scale_factor_pct(0, 1512.0), 100);
         assert_eq!(compute_scale_factor_pct(1920, 0.0), 100);
+    }
+
+    fn bounds(x: i32, y: i32, width: i32, height: i32) -> DisplayBounds {
+        DisplayBounds {
+            x,
+            y,
+            width,
+            height,
+            coord_space: DisplayCoordSpace::MacGlobalPt,
+        }
+    }
+
+    fn display(id: &str, bounds: DisplayBounds, scale: u16, primary: bool) -> CaptureSourceInfo {
+        CaptureSourceInfo {
+            id: id.into(),
+            name: id.into(),
+            kind: ShareSourceKind::Display,
+            is_primary: primary,
+            bounds,
+            scale_factor_pct: scale,
+            thumb_data_url: None,
+        }
+    }
+
+    #[test]
+    fn retina_window_uses_backing_pixels_without_changing_point_geometry() {
+        let window_bounds = bounds(100, 50, 1500, 960);
+        let displays = [display("retina", bounds(0, 0, 1728, 1117), 200, true)];
+        let source = CaptureSourceInfo {
+            id: "window:42".into(),
+            name: "Fixture".into(),
+            kind: ShareSourceKind::Window,
+            bounds: window_bounds,
+            scale_factor_pct: window_scale_factor_pct(window_bounds, &displays),
+            is_primary: false,
+            thumb_data_url: None,
+        };
+        assert_eq!(
+            fit_source_dimensions_to_preset(&source, QualityPresetId::Ultra4k60),
+            (3000, 1920)
+        );
+        assert_eq!(source.bounds, window_bounds);
+    }
+
+    #[test]
+    fn mixed_dpi_window_uses_largest_intersection_and_primary_tie_break() {
+        let displays = [
+            display("external", bounds(-1920, 0, 1920, 1080), 100, false),
+            display("retina", bounds(0, 0, 1728, 1117), 200, true),
+        ];
+        assert_eq!(
+            window_scale_factor_pct(bounds(-500, 20, 600, 400), &displays),
+            100
+        );
+        assert_eq!(
+            window_scale_factor_pct(bounds(-100, 20, 600, 400), &displays),
+            200
+        );
+        assert_eq!(
+            window_scale_factor_pct(bounds(-300, 20, 600, 400), &displays),
+            200
+        );
+        assert_eq!(
+            window_scale_factor_pct(bounds(3000, 20, 600, 400), &displays),
+            100
+        );
+        assert_eq!(
+            window_scale_factor_pct(bounds(10, 10, 0, 400), &displays),
+            100
+        );
     }
 
     #[test]

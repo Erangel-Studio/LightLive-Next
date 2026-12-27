@@ -13,7 +13,10 @@ export interface WebCodecsCanvasProps {
   className?: string;
 }
 
+// IPC may deliver a few fresh frames in one burst. Do not discard the
+// entire GOP just because the decoder has three immediately queued inputs.
 const DECODE_QUEUE_BACKPRESSURE_LIMIT = 2;
+const DECODE_QUEUE_PRESSURE_AGE_MS = 50;
 const MAX_PENDING_DECODE = 8;
 const MAX_DECODE_AGE_MS = 120;
 const TELEMETRY_INTERVAL_MS = 250;
@@ -384,10 +387,12 @@ export function WebCodecsCanvas({
       }
 
       const current = decoderRef.decoder;
+      const oldestPendingAge = pendingDecode.length > 0 ? performance.now() - pendingDecode[0].at : 0;
       const backlog = current && current.state === "configured" && (
-        current.decodeQueueSize > DECODE_QUEUE_BACKPRESSURE_LIMIT ||
+        current.decodeQueueSize >= MAX_PENDING_DECODE ||
         pendingDecode.length >= MAX_PENDING_DECODE ||
-        (pendingDecode.length > 0 && performance.now() - pendingDecode[0].at >= MAX_DECODE_AGE_MS)
+        oldestPendingAge >= MAX_DECODE_AGE_MS ||
+        (current.decodeQueueSize > DECODE_QUEUE_BACKPRESSURE_LIMIT && oldestPendingAge >= DECODE_QUEUE_PRESSURE_AGE_MS)
       );
       if (backlog) {
         // Discard the old GOP and ignore all of its outstanding outputs.
