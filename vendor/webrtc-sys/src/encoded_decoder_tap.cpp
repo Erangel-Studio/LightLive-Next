@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -38,7 +39,11 @@ using BoundTapCallback = rust::Fn<void(uint64_t, uint8_t, bool, uint16_t, uint16
 std::optional<BoundTapCallback> g_bound_cb;
 std::set<uint64_t> g_pending_keyframes;
 std::map<uint64_t, webrtc::scoped_refptr<webrtc::RtpSenderInterface>> g_video_senders;
-thread_local uint64_t g_next_source = 0;
+// Decoder factories run on WebRTC worker threads, while peer setup calls
+// set_next_decoder_tap_source on the signaling thread. A thread-local handoff
+// loses the source tag and routes frames through the legacy callback (which is
+// unset in production), producing decoded-but-never-dispatched video.
+std::deque<uint64_t> g_next_sources;
 std::atomic<uint64_t> g_decode_invocations{0};
 std::atomic<uint64_t> g_decode_keyframes{0};
 std::atomic<uint64_t> g_keyframe_requests{0};
@@ -230,8 +235,17 @@ void set_bound_encoded_video_tap(BoundTapCallback cb) {
   g_bound_cb = cb;
   g_tap_enabled.store(true, std::memory_order_release);
 }
-void set_next_decoder_tap_source(uint64_t source) { g_next_source = source; }
-uint64_t take_next_decoder_tap_source() { const auto source = g_next_source; g_next_source = 0; return source; }
+void set_next_decoder_tap_source(uint64_t source) {
+  std::lock_guard<std::mutex> lock(g_tap_mutex);
+  g_next_sources.push_back(source);
+}
+uint64_t take_next_decoder_tap_source() {
+  std::lock_guard<std::mutex> lock(g_tap_mutex);
+  if (g_next_sources.empty()) return 0;
+  const auto source = g_next_sources.front();
+  g_next_sources.pop_front();
+  return source;
+}
 void request_decoder_keyframe(uint64_t source) {
   if (source == 0) return;
   std::lock_guard<std::mutex> lock(g_tap_mutex);
@@ -287,6 +301,7 @@ void clear_encoded_video_tap() {
     g_tap_cb.reset();
     g_bound_cb.reset();
     g_pending_keyframes.clear();
+    g_next_sources.clear();
     senders.swap(g_video_senders);
   }
 }
