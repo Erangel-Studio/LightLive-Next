@@ -209,6 +209,10 @@ pub(super) struct WgcCapture {
     size: SizeInt32,
     staging: Option<StagingTextures>,
     encoder: Option<NativeTextureEncoder>,
+    // Keep the callback separately from the native encoder so a WGC resize can
+    // rebuild the encoder with the new input dimensions. The encoder owns its
+    // boxed FFI callback, so it cannot be safely extracted during recreation.
+    encoder_callback: Option<EncodedFrameCallback>,
     feedback_callback: Option<EncodeFeedbackCallback>,
     encoded_since_poll: bool,
     native_encoder_failures: u32,
@@ -343,6 +347,7 @@ impl WgcCapture {
         // Never disable Windows' default capture border or user permission mechanisms.
         let (width, height) =
             fit_dimensions_to_preset(size.Width as u32, size.Height as u32, preset);
+        let encoder_callback = encoded_callback.clone();
         let encoder = encoded_callback.and_then(|callback| {
             let encoder = NativeTextureEncoder::new(
                 &native_device,
@@ -386,6 +391,7 @@ impl WgcCapture {
             size,
             staging: None,
             encoder,
+            encoder_callback,
             feedback_callback,
             encoded_since_poll: false,
             native_encoder_failures: 0,
@@ -465,7 +471,7 @@ impl WgcCapture {
             }
         }
         if let Some(frame) = frame {
-            self.stage_frame(frame)?;
+            self.stage_frame(frame, preset)?;
         }
         self.read_ready_frame(preset)
     }
@@ -473,6 +479,7 @@ impl WgcCapture {
     fn stage_frame(
         &mut self,
         frame: windows::Graphics::Capture::Direct3D11CaptureFrame,
+        preset: QualityPresetId,
     ) -> Result<(), LlError> {
         let size = frame
             .ContentSize()
@@ -490,6 +497,10 @@ impl WgcCapture {
         }
         if size != self.size {
             // Recreate to avoid stale texture contents beyond the visible resized source.
+            // The native encoder's VideoProcessorEnumerator is dimension-bound;
+            // retaining it across a WGC resize can make input-view/Blt fail or
+            // produce black frames. Tear it down and build a matching encoder
+            // before accepting the next frame.
             frame.Close().map_err(|e| error("close resized frame", e))?;
             self.pool
                 .Recreate(
@@ -501,6 +512,45 @@ impl WgcCapture {
                 .map_err(|e| error("resize frame pool", e))?;
             self.size = size;
             self.staging = None;
+            if let Some(callback) = self.encoder_callback.clone() {
+                let (width, height) = fit_dimensions_to_preset(
+                    size.Width as u32,
+                    size.Height as u32,
+                    preset,
+                );
+                self.encoder = NativeTextureEncoder::new(
+                    &self.native_device,
+                    size.Width as u32,
+                    size.Height as u32,
+                    width,
+                    height,
+                    preset,
+                    callback,
+                );
+                if self.encoder.is_none() {
+                    if let Ok(mut d) = self.diagnostics.lock() {
+                        d.active = false;
+                        d.input_path = None;
+                        d.encoder_backend = None;
+                        d.cpu_fallback_active = true;
+                    }
+                    return Err(LlError::with_detail(
+                        ErrorCode::InvalidState,
+                        "native encoder recreation failed after capture resize",
+                    ));
+                }
+                if let Ok(mut d) = self.diagnostics.lock() {
+                    d.active = true;
+                    d.input_path = Some("d3d11_nv12".into());
+                    d.encoder_backend = self.encoder.as_ref().map(|e| e.backend().into());
+                    d.nvenc_stage = self.encoder.as_ref().and_then(|e| e.nvenc_stage());
+                    d.source_width = Some(size.Width as u32);
+                    d.source_height = Some(size.Height as u32);
+                    d.target_width = Some(width);
+                    d.target_height = Some(height);
+                    d.cpu_fallback_active = false;
+                }
+            }
             return Ok(());
         }
         let surface = frame.Surface().map_err(|e| error("frame surface", e))?;

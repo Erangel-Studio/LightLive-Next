@@ -316,12 +316,20 @@ async fn apply_inbound_rtc_signal(
     media: &MediaEngine,
     self_peer_id: &str,
     connected_peers: &mut HashSet<PeerId>,
+    authoritative_peers: &HashSet<PeerId>,
     payload: &Value,
 ) {
     let Some(from) = payload.get("fromPeerId").and_then(Value::as_str) else {
         return;
     };
     let from_id = from.to_owned();
+    // RTC signals are not membership authority.  A delayed signal from a
+    // departed peer must not trigger lazy connect and recreate a PeerSession
+    // after reconcile_mesh_peers removed it from the authoritative snapshot.
+    if !is_authoritative_peer(authoritative_peers, &from_id) {
+        debug!(peer = %from_id, "ignoring RTC signal from non-member peer");
+        return;
+    }
     if !connected_peers.contains(&from_id) {
         let polite = is_polite_peer(self_peer_id, &from_id);
         if let Err(err) = media.connect_peer(&from_id, polite).await {
@@ -377,6 +385,11 @@ async fn apply_inbound_rtc_signal(
         }
         _ => {}
     }
+}
+
+#[inline]
+fn is_authoritative_peer(authoritative_peers: &HashSet<PeerId>, peer_id: &str) -> bool {
+    authoritative_peers.contains(peer_id)
 }
 
 async fn reconcile_mesh_peers(
@@ -607,6 +620,12 @@ pub async fn connect_and_drive_signaling_with_resume(
 
     // 6. Connect WebRTC peers already in the room
     let mut connected_peers = HashSet::new();
+    let mut authoritative_peers: HashSet<PeerId> = initial_snapshot
+        .peers
+        .iter()
+        .filter(|peer| peer.peer_id != self_peer_id)
+        .map(|peer| peer.peer_id.clone())
+        .collect();
     reconcile_mesh_peers(
         &media,
         &self_peer_id,
@@ -693,6 +712,7 @@ pub async fn connect_and_drive_signaling_with_resume(
                                         &driver_media,
                                         &driver_self_id,
                                         &mut connected_peers,
+                                        &authoritative_peers,
                                         &env.payload,
                                     )
                                     .await;
@@ -706,6 +726,12 @@ pub async fn connect_and_drive_signaling_with_resume(
                                                 .and_then(Value::as_str)
                                                 .unwrap_or("sync")
                                                 .to_owned();
+                                            authoritative_peers = snapshot
+                                                .peers
+                                                .iter()
+                                                .filter(|peer| peer.peer_id != driver_self_id)
+                                                .map(|peer| peer.peer_id.clone())
+                                                .collect();
                                             reconcile_mesh_peers(
                                                 &driver_media,
                                                 &driver_self_id,
@@ -807,6 +833,13 @@ mod tests {
         let frame = (*rx.borrow()).frame();
         assert_eq!(u16::from(frame.code), 4000);
         assert_eq!(frame.reason.as_str(), "Room left");
+    }
+
+    #[test]
+    fn rtc_signal_membership_must_come_from_authoritative_snapshot() {
+        let authoritative = HashSet::from([PeerId::from("peer-a")]);
+        assert!(is_authoritative_peer(&authoritative, "peer-a"));
+        assert!(!is_authoritative_peer(&authoritative, "departed-peer"));
     }
 
     #[test]

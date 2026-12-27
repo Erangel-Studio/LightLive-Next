@@ -1475,6 +1475,23 @@ impl PeerSession {
             )?;
         }
 
+        // A PeerSession is recreated with a monotonically increasing media
+        // epoch on reconnect.  Delayed SDP from the previous session must not
+        // be applied to the new RTCPeerConnection: doing so can move the
+        // signaling state backwards after a share/source transition and leave
+        // the sender/receiver m-lines out of sync.  Newer epochs are allowed
+        // because the remote side may reconnect first; the answer below then
+        // carries the adopted epoch back to it.
+        if is_stale_media_epoch(media_epoch, self.media_epoch) {
+            debug!(
+                peer = %self.peer_id,
+                incoming_epoch = media_epoch,
+                current_epoch = self.media_epoch,
+                "ignoring stale remote SDP media epoch"
+            );
+            return Ok(None);
+        }
+
         let sdp_type: SdpType = sdp_type_str.parse().map_err(|_| {
             LlError::with_detail(
                 ErrorCode::InvalidState,
@@ -1935,6 +1952,11 @@ impl PeerSession {
         self.dc_file.close();
         self.pc.close();
     }
+}
+
+#[inline]
+fn is_stale_media_epoch(incoming: MediaEpoch, current: MediaEpoch) -> bool {
+    incoming < current
 }
 
 /// A cloneable, generation-scoped sender, independent of SDP/ICE's async peer map.
@@ -2398,6 +2420,13 @@ mod resolution_scale_tests {
             "profile-level-id=42e01f;packetization-mode=0"
         )));
         assert!(!windows_hardware_h264_profile(None));
+    }
+
+    #[test]
+    fn stale_media_epoch_is_rejected_but_newer_epoch_can_be_adopted() {
+        assert!(is_stale_media_epoch(1, 2));
+        assert!(!is_stale_media_epoch(2, 2));
+        assert!(!is_stale_media_epoch(3, 2));
     }
 
     #[test]

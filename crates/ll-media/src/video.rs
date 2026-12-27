@@ -143,6 +143,7 @@ struct TapRouting {
     epoch: ShareEpoch,
     owner: Option<String>,
     sources: BTreeMap<String, u64>,
+    awaiting_keyframe: bool,
     rate: TapRate,
 }
 
@@ -216,6 +217,12 @@ fn dispatch_tapped_frame(
             };
             if source == 0 || routing.current_source() != Some(source) {
                 continue;
+            }
+            if routing.awaiting_keyframe {
+                if !is_keyframe {
+                    continue;
+                }
+                routing.awaiting_keyframe = false;
             }
             let epoch = routing.epoch;
             routing
@@ -316,6 +323,7 @@ impl VideoTapHandle {
                 epoch: initial_share_epoch,
                 owner: None,
                 sources: BTreeMap::new(),
+                awaiting_keyframe: initial_share_epoch != 0,
                 rate: TapRate::default(),
             }),
             callback: Arc::new(RwLock::new(None)),
@@ -371,6 +379,7 @@ impl VideoTapHandle {
         if route.epoch != epoch || route.owner.as_deref() != owner {
             route.epoch = epoch;
             route.owner = owner.map(str::to_owned);
+            route.awaiting_keyframe = epoch != 0;
             route.rate = TapRate::default();
             route.rate.reset_native_baselines();
             self.reset_stream_config();
@@ -399,6 +408,7 @@ impl VideoTapHandle {
             if epoch == 0 {
                 route.owner = None;
             }
+            route.awaiting_keyframe = epoch != 0;
             route.rate = TapRate::default();
             route.rate.reset_native_baselines();
             self.reset_stream_config();
@@ -439,6 +449,7 @@ impl VideoTapHandle {
             let previous = route.current_source();
             let old = route.sources.insert(peer_id.to_owned(), tag);
             if previous != route.current_source() {
+                route.awaiting_keyframe = route.epoch != 0;
                 route.rate = TapRate::default();
                 self.reset_stream_config();
                 if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
@@ -466,6 +477,7 @@ impl VideoTapHandle {
             let previous = route.current_source();
             let old = route.sources.remove(peer_id);
             if previous != route.current_source() {
+                route.awaiting_keyframe = route.epoch != 0;
                 route.rate = TapRate::default();
                 self.reset_stream_config();
                 if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
@@ -854,6 +866,32 @@ mod tests {
             (frames[1].share_epoch, frames[1].payload.as_slice()),
             (2, &[3u8][..])
         );
+    }
+
+    #[test]
+    fn epoch_switch_drops_deltas_until_a_fresh_keyframe() {
+        let handle = VideoTapHandle::register(0);
+        let source = handle.register_source("peer-a");
+        let received = Arc::new(Mutex::new(Vec::<VideoFramePacket>::new()));
+        let target = Arc::clone(&received);
+        handle.set_callback(Some(Arc::new(move |pkt| target.lock().unwrap().push(pkt))));
+
+        handle.set_share_owner(1, Some("peer-a"));
+        dispatch_tapped_frame(source, VIDEO_CODEC_H264_ANNEXB, true, 10, 10, 1, &[1]);
+        dispatch_tapped_frame(source, VIDEO_CODEC_H264_ANNEXB, false, 10, 10, 2, &[2]);
+
+        // Same owner, new epoch: the old decoder may still emit deltas, but
+        // they are not safe to relabel as the new stream.
+        handle.set_share_owner(2, Some("peer-a"));
+        dispatch_tapped_frame(source, VIDEO_CODEC_H264_ANNEXB, false, 10, 10, 3, &[3]);
+        dispatch_tapped_frame(source, VIDEO_CODEC_H264_ANNEXB, true, 10, 10, 4, &[4]);
+        dispatch_tapped_frame(source, VIDEO_CODEC_H264_ANNEXB, false, 10, 10, 5, &[5]);
+
+        let frames = received.lock().unwrap();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[2].share_epoch, 2);
+        assert_eq!(frames[2].flags, VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG_RESET);
+        assert_eq!(frames[3].payload.as_slice(), &[5]);
     }
 
     #[test]
