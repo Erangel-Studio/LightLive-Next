@@ -256,9 +256,9 @@ impl WgcCapture {
             let monitor = HMONITOR(handle);
             let mut matched = None;
             for index in 0..32u32 {
-                let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } else { break };
+                let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
                 for output_index in 0..32u32 {
-                    let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } else { break };
+                    let Ok(output) = (unsafe { adapter.EnumOutputs(output_index) }) else { break };
                     let desc = unsafe { output.GetDesc() }
                         .map_err(|e| error("describe DXGI output", e))?;
                     if desc.Monitor == monitor {
@@ -272,7 +272,7 @@ impl WgcCapture {
             Some(matched.ok_or_else(|| LlError::with_detail(
                 ErrorCode::InvalidState,
                 "no DXGI adapter output matched the selected display",
-            ))?)
+            ))?.into())
         } else {
             None
         };
