@@ -237,7 +237,7 @@ export function FullscreenStage() {
           <span className="tabular-nums mono">
             {mediaStats ? `${mediaStats.width}×${mediaStats.height}` : "--"}
           </span>
-          <span className="tabular-nums mono">
+          <span className="tabular-nums mono" title={isSharer ? "编码帧率" : "原生接收帧率（非 Canvas 绘制帧率）"}>
             {mediaStats && displayFps != null ? `${displayFps} fps` : "--"}
           </span>
           <span className="tabular-nums mono">视频 {formatRate(mediaStats?.bitrateKbps)}</span>

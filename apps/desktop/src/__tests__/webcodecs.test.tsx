@@ -1,7 +1,7 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipcClient, normalizeVideoChannelPacket } from "../ipc/client";
-import { WebCodecsCanvas } from "../renderer/WebCodecsCanvas";
+import { WebCodecsCanvas, getVideoRendererLatencyDiagnostics } from "../renderer/WebCodecsCanvas";
 import {
   encodeVideoFramePacket,
   VIDEO_CODEC_H264_ANNEXB,
@@ -21,7 +21,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
   const origEncodedVideoChunk = globalThis.EncodedVideoChunk;
 
   beforeEach(() => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     packetHandler = null;
     configuredArgs = [];
     decodedChunks = [];
@@ -105,7 +105,7 @@ describe("WebCodecsCanvas renderer invariants", () => {
     const { getByTestId } = render(<WebCodecsCanvas shareEpoch={5} isControlFocused={true} />);
     await vi.advanceTimersByTimeAsync(0);
     expect(packetHandler).not.toBeNull();
-    expect(ipcClient.attachVideoChannel).toHaveBeenCalledWith(expect.any(Function),5,expect.any(Function),expect.any(Function));
+    expect(ipcClient.attachVideoChannel).toHaveBeenCalledWith(expect.any(Function),5,expect.any(Function),expect.any(Function),expect.any(Function));
 
     const sps4k = new Uint8Array([
       0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x33,
@@ -195,6 +195,11 @@ describe("WebCodecsCanvas renderer invariants", () => {
     expect(getByTestId("video-renderer").dataset.videoRendered).toBe("1");
     expect(getByTestId("video-renderer").dataset.videoStaleOutputs).toBe("1");
     expect(getByTestId("video-renderer").dataset.videoDecoderResets).toBe("1");
+    expect(getVideoRendererLatencyDiagnostics(5)).toMatchObject({
+      inputFps: 3, decodedFps: 1, renderedFps: 1,
+      receivedFrames: 3, submittedFrames: 2, renderedFrames: 1,
+    });
+    expect(getVideoRendererLatencyDiagnostics(6)).toBeNull();
 
     const requestsBeforeErrors = vi.mocked(ipcClient.videoRequestKeyframe).mock.calls.length;
     act(() => { for (let i = 0; i < 10; i++) mockErrorCb!(new DOMException("decode")); });
@@ -203,6 +208,9 @@ describe("WebCodecsCanvas renderer invariants", () => {
     // 5. After 2,000 ms without new decoded frames while focused, reports decoder stall
     await act(async () => { await vi.advanceTimersByTimeAsync(2250); });
     expect(ipcClient.ctrlReportDecoderStall).toHaveBeenCalledTimes(1);
+    expect(getVideoRendererLatencyDiagnostics(5)).toMatchObject({
+      inputFps: 0, decodedFps: 0, renderedFps: 0,
+    });
   });
 
   it("never reconfigures on delta configReset, keeps canvas visible across static stalls/recovery, and awaits keyframe after backpressure drop", async () => {

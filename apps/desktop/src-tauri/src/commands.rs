@@ -2991,7 +2991,10 @@ fn send_video_packet(
 // Tauri's Channel queues raw bodies before the WebView fetch completes and
 // delivers strictly in index order. Keep the native outstanding window
 // bounded independently of WebCodecs' decoder queue.
-const VIDEO_IPC_MAX_PENDING: usize = 4;
+// Eight frames cover up to ~133 ms at 60 fps (observed ACK age 125 ms).
+// Both count and age limits remain independent of payload size.
+const VIDEO_IPC_MAX_PENDING: usize = 8;
+const VIDEO_IPC_MAX_AGE_MS: u64 = 150;
 const VIDEO_IPC_MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 const VIDEO_IPC_STUCK_MS: u64 = 500;
 
@@ -3003,7 +3006,16 @@ pub struct VideoIpcFlow {
     sent: u64,
     consumed: u64,
     dropped_frames: u64,
+    dropped_window: u64,
+    dropped_bytes: u64,
+    dropped_age: u64,
+    dropped_waiting_keyframe: u64,
+    dropped_poisoned: u64,
     max_ack_age_ms: u64,
+    max_dispatch_us: u64,
+    dispatch_failed: u64,
+    renderer: Option<FrontendVideoLatency>,
+    renderer_at: Option<std::time::Instant>,
     awaiting_keyframe: bool,
     poisoned: bool,
 }
@@ -3017,12 +3029,25 @@ impl VideoIpcFlow {
         }
     }
 
-    fn admit(&mut self, keyframe: bool, bytes: usize) -> bool {
-        if self.poisoned
-            || self.pending.len() >= VIDEO_IPC_MAX_PENDING
-            || self.pending_bytes.saturating_add(bytes) > VIDEO_IPC_MAX_PENDING_BYTES
-            || (self.awaiting_keyframe && !keyframe)
+    fn admit(&mut self, keyframe: bool, bytes: usize, now: std::time::Instant) -> bool {
+        let reason = if self.poisoned {
+            Some(&mut self.dropped_poisoned)
+        } else if self
+            .oldest_pending_ms(now)
+            .is_some_and(|age| age >= VIDEO_IPC_MAX_AGE_MS)
         {
+            Some(&mut self.dropped_age)
+        } else if self.pending.len() >= VIDEO_IPC_MAX_PENDING {
+            Some(&mut self.dropped_window)
+        } else if self.pending_bytes.saturating_add(bytes) > VIDEO_IPC_MAX_PENDING_BYTES {
+            Some(&mut self.dropped_bytes)
+        } else if self.awaiting_keyframe && !keyframe {
+            Some(&mut self.dropped_waiting_keyframe)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            *reason = reason.saturating_add(1);
             self.awaiting_keyframe = true;
             self.dropped_frames = self.dropped_frames.saturating_add(1);
             return false;
@@ -3030,13 +3055,45 @@ impl VideoIpcFlow {
         true
     }
 
-    fn mark_sent(&mut self, at: std::time::Instant, keyframe: bool, bytes: usize) {
+    /// Reserve capacity before handing a frame to the dispatcher. Count and
+    /// bytes include both queued Rust frames and outstanding WebView bodies.
+    fn mark_enqueued(&mut self, at: std::time::Instant, keyframe: bool, bytes: usize) {
         self.pending.push_back((at, bytes));
         self.pending_bytes += bytes;
-        self.sent = self.sent.saturating_add(1);
         if keyframe {
             self.awaiting_keyframe = false;
         }
+    }
+
+    /// Only dispatched Channel indices can be acknowledged, not queued frames.
+    fn mark_dispatching(&mut self) {
+        self.sent = self.sent.saturating_add(1);
+    }
+
+    fn queued(&self) -> usize {
+        self.pending
+            .len()
+            .saturating_sub(self.sent.saturating_sub(self.consumed) as usize)
+    }
+
+    /// Poisoning requires a new Channel, so release all undispatched payload
+    /// reservations. Dispatched indices remain for legitimate cumulative ACKs.
+    fn discard_queued(&mut self, stale: bool) {
+        let queued = self.queued();
+        for _ in 0..queued {
+            if let Some((_, bytes)) = self.pending.pop_back() {
+                self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
+            }
+        }
+        let count = queued as u64;
+        self.dropped_frames = self.dropped_frames.saturating_add(count);
+        if stale {
+            self.dropped_age = self.dropped_age.saturating_add(count);
+        } else {
+            self.dropped_poisoned = self.dropped_poisoned.saturating_add(count);
+        }
+        self.poisoned = true;
+        self.awaiting_keyframe = true;
     }
 
     fn acknowledge(&mut self, consumed: u64, now: std::time::Instant) -> Result<(), LlError> {
@@ -3068,6 +3125,9 @@ impl VideoIpcFlow {
 
     fn diagnostics(&self, now: std::time::Instant) -> serde_json::Value {
         let age = self.oldest_pending_ms(now);
+        let renderer_sample_age_ms = self
+            .renderer_at
+            .map(|at| now.saturating_duration_since(at).as_millis() as u64);
         json!({
             "consumed":self.consumed,
             "inFlight":self.pending.len(),
@@ -3075,6 +3135,16 @@ impl VideoIpcFlow {
             "oldestPendingMs":age,
             "maxAckAgeMs":self.max_ack_age_ms,
             "droppedFrames":self.dropped_frames,
+            "droppedWindow":self.dropped_window,
+            "droppedBytes":self.dropped_bytes,
+            "droppedAge":self.dropped_age,
+            "droppedWaitingKeyframe":self.dropped_waiting_keyframe,
+            "droppedPoisoned":self.dropped_poisoned,
+            "queued":self.queued(),
+            "maxDispatchUs":self.max_dispatch_us,
+            "dispatchFailed":self.dispatch_failed,
+            "rendererSampleAgeMs":renderer_sample_age_ms,
+            "renderer":self.renderer.as_ref().filter(|_| renderer_sample_age_ms.is_some_and(|age| age < 1_000)),
             "awaitingKeyframe":self.awaiting_keyframe,
             "needsReattach":self.poisoned || age.is_some_and(|age| age >= VIDEO_IPC_STUCK_MS),
         })
@@ -3099,6 +3169,7 @@ pub fn video_ack_channel(
     share_epoch: ShareEpoch,
     subscription: u32,
     consumed: u64,
+    renderer: Option<FrontendVideoLatency>,
 ) -> Result<serde_json::Value, LlError> {
     runtime.validate_video_epoch(share_epoch)?;
     let mut flow = runtime
@@ -3112,6 +3183,10 @@ pub fn video_ack_channel(
     }
     let now = std::time::Instant::now();
     flow.acknowledge(consumed, now)?;
+    if let Some(renderer) = renderer {
+        flow.renderer = Some(renderer);
+        flow.renderer_at = Some(now);
+    }
     Ok(flow.diagnostics(now))
 }
 
@@ -3137,6 +3212,73 @@ fn video_attach_channel_impl(
         .lock()
         .map_err(|_| LlError::new(ErrorCode::Internal))? = VideoIpcFlow::new(subscription);
     let weak = Arc::downgrade(runtime);
+    // Never call WebView eval synchronously on the native WebRTC decoder
+    // thread. This queue shares the existing flow window: admission reserves
+    // count/bytes for both Rust queue and pending WebView Channel bodies.
+    let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::channel::<(
+        ll_proto::VideoFramePacket,
+        std::time::Instant,
+    )>(VIDEO_IPC_MAX_PENDING);
+    let dispatch_weak = weak.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some((pkt, queued_at)) = dispatch_rx.recv().await {
+            let Some(rt) = dispatch_weak.upgrade() else {
+                break;
+            };
+            if rt.video_channel_generation.load(Ordering::Acquire) != subscription
+                || *rt.room_generation.borrow() != room_generation
+                || rt.validate_video_epoch(share_epoch).is_err()
+            {
+                break;
+            }
+            {
+                let Ok(mut flow) = rt.video_ipc_flow.lock() else {
+                    break;
+                };
+                if flow.subscription != subscription
+                    || rt.video_channel_generation.load(Ordering::Acquire) != subscription
+                    || flow.poisoned
+                {
+                    break;
+                }
+                // Do not play catch-up on frames blocked behind a stalled
+                // platform WebView. Reattach rather than replay old deltas.
+                if queued_at.elapsed().as_millis() >= u128::from(VIDEO_IPC_MAX_AGE_MS) {
+                    flow.discard_queued(true);
+                    break;
+                }
+                // ACK may arrive as soon as eval reaches the WebView: mark the
+                // index before dispatch, but never hold the flow lock in eval.
+                flow.mark_dispatching();
+            }
+            let started = std::time::Instant::now();
+            let result = send_video_packet(&on_frame, &pkt);
+            let dispatch_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let Ok(mut flow) = rt.video_ipc_flow.lock() else {
+                break;
+            };
+            if flow.subscription != subscription
+                || rt.video_channel_generation.load(Ordering::Acquire) != subscription
+            {
+                break;
+            }
+            flow.max_dispatch_us = flow.max_dispatch_us.max(dispatch_us);
+            if result.is_err() {
+                // A failed Channel index would block every subsequent index.
+                flow.dispatch_failed = flow.dispatch_failed.saturating_add(1);
+                flow.discard_queued(false);
+                let failures = rt.video_channel_failed.fetch_add(1, Ordering::Relaxed) + 1;
+                if failures == 1 {
+                    eprintln!("[LightLive] video IPC delivery failed");
+                }
+                break;
+            }
+            let sent = rt.video_channel_sent.fetch_add(1, Ordering::Relaxed) + 1;
+            if sent == 1 {
+                eprintln!("[LightLive] video IPC first packet sent (epoch={share_epoch})");
+            }
+        }
+    });
     // set_encoded_video_callback may synchronously replay the cached IDR
     // from an earlier GOP. That is not a continuous stream: its intervening
     // delta frames were not delivered to this subscription. Wait for a new IDR
@@ -3172,7 +3314,8 @@ fn video_attach_channel_impl(
                 .payload
                 .len()
                 .saturating_add(ll_proto::VIDEO_FRAME_HEADER_LEN);
-            if !flow.admit(keyframe, bytes) {
+            let at = std::time::Instant::now();
+            if !flow.admit(keyframe, bytes, at) {
                 return;
             }
             // After dropping an encoded delta, none of its dependent pictures
@@ -3181,26 +3324,14 @@ fn video_attach_channel_impl(
             if flow.awaiting_keyframe && keyframe {
                 pkt.flags |= ll_proto::VIDEO_FLAG_CONFIG_RESET;
             }
-            let at = std::time::Instant::now();
-            match send_video_packet(&on_frame, &pkt) {
-                Ok(()) => {
-                    flow.mark_sent(at, keyframe, bytes);
-                    let sent = rt.video_channel_sent.fetch_add(1, Ordering::Relaxed) + 1;
-                    if sent == 1 {
-                        eprintln!("[LightLive] video IPC first packet sent (epoch={share_epoch})");
-                    }
-                }
-                Err(_) => {
-                    // Channel increments the ordered index even when delivery
-                    // fails. Reusing the same channel could block every later
-                    // frame behind that missing index.
-                    flow.poisoned = true;
-                    flow.awaiting_keyframe = true;
-                    let failures = rt.video_channel_failed.fetch_add(1, Ordering::Relaxed) + 1;
-                    if failures == 1 {
-                        eprintln!("[LightLive] video IPC delivery failed");
-                    }
-                }
+            if dispatch_tx.try_send((pkt, at)).is_ok() {
+                flow.mark_enqueued(at, keyframe, bytes);
+            } else {
+                // Normally impossible: the queue is no larger than the flow
+                // window. Fail closed if its dispatcher is gone.
+                flow.dropped_frames = flow.dropped_frames.saturating_add(1);
+                flow.dropped_poisoned = flow.dropped_poisoned.saturating_add(1);
+                flow.discard_queued(false);
             }
         })));
     live_only.store(true, Ordering::Release);
@@ -4341,6 +4472,12 @@ pub struct FrontendVideoLatency {
     decode_drops: Option<u64>,
     stale_outputs: Option<u64>,
     ipc_reattaches: Option<u64>,
+    input_fps: Option<u64>,
+    decoded_fps: Option<u64>,
+    rendered_fps: Option<u64>,
+    received_frames: Option<u64>,
+    submitted_frames: Option<u64>,
+    rendered_frames: Option<u64>,
 }
 
 fn append_frontend_latency(
@@ -5226,15 +5363,17 @@ mod tests {
         use std::time::{Duration, Instant};
         let mut flow = VideoIpcFlow::new(1);
         let now = Instant::now();
-        assert!(!flow.admit(false, 100)); // No GOP base on new subscriber.
-        assert!(flow.admit(true, 100));
-        flow.mark_sent(now, true, 100);
+        assert!(!flow.admit(false, 100, now)); // No GOP base on new subscriber.
+        assert!(flow.admit(true, 100, now));
+        flow.mark_enqueued(now, true, 100);
+        flow.mark_dispatching();
         for _ in 1..VIDEO_IPC_MAX_PENDING {
-            assert!(flow.admit(false, 100));
-            flow.mark_sent(now, false, 100);
+            assert!(flow.admit(false, 100, now));
+            flow.mark_enqueued(now, false, 100);
+            flow.mark_dispatching();
         }
-        assert!(!flow.admit(false, 100));
-        assert!(!flow.admit(true, 100));
+        assert!(!flow.admit(false, 100, now));
+        assert!(!flow.admit(true, 100, now));
         assert_eq!(flow.pending.len(), VIDEO_IPC_MAX_PENDING);
         assert!(flow.acknowledge(flow.sent + 1, now).is_err());
         let late = now + Duration::from_millis(VIDEO_IPC_STUCK_MS);
@@ -5244,19 +5383,71 @@ mod tests {
         assert_eq!(flow.consumed, 2);
         assert_eq!(flow.pending.len(), VIDEO_IPC_MAX_PENDING - 2);
         assert_eq!(flow.pending_bytes, (VIDEO_IPC_MAX_PENDING - 2) * 100);
-        assert!(!flow.admit(false, 100)); // Missing dependent frame.
-        assert!(!flow.admit(true, VIDEO_IPC_MAX_PENDING_BYTES));
-        assert!(flow.admit(true, 100));
-        flow.mark_sent(late, true, 100);
+        assert!(!flow.admit(false, 100, late)); // Old pending is too stale.
+        flow.acknowledge(flow.sent, late).unwrap();
+        assert!(!flow.admit(false, 100, late)); // Missing dependent frame.
+        assert!(!flow.admit(true, VIDEO_IPC_MAX_PENDING_BYTES + 1, late));
+        assert!(flow.admit(true, 100, late));
+        flow.mark_enqueued(late, true, 100);
+        flow.mark_dispatching();
         assert!(!flow.awaiting_keyframe);
-        assert!(flow.admit(false, 100));
+        assert!(flow.admit(false, 100, late));
         flow.acknowledge(flow.sent, late).unwrap();
         assert_eq!(flow.pending.len(), 0);
         assert_eq!(flow.pending_bytes, 0);
         assert_eq!(flow.diagnostics(late)["needsReattach"], false);
         flow.poisoned = true;
-        assert!(!flow.admit(true, 100));
+        assert!(!flow.admit(true, 100, now));
         assert_eq!(flow.diagnostics(late)["needsReattach"], true);
+    }
+
+    #[test]
+    fn video_ipc_slow_ack_keeps_60fps_bounded_and_queued_frames_unacknowledgeable() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut flow = VideoIpcFlow::new(1);
+        for i in 0..8 {
+            let at = now + Duration::from_millis(i * 16);
+            assert!(flow.admit(i == 0, 1000, at));
+            flow.mark_enqueued(at, i == 0, 1000);
+            assert!(flow.acknowledge(flow.sent + 1, at).is_err());
+            flow.mark_dispatching();
+        }
+        let ack_at = now + Duration::from_millis(125);
+        flow.acknowledge(8, ack_at).unwrap();
+        assert_eq!(flow.diagnostics(ack_at)["maxAckAgeMs"], 125);
+        assert!(flow.admit(false, 1000, ack_at));
+        flow.mark_enqueued(ack_at, false, 1000);
+        let late = ack_at + Duration::from_millis(VIDEO_IPC_MAX_AGE_MS);
+        assert!(!flow.admit(false, 1000, late));
+        assert_eq!(flow.diagnostics(late)["droppedAge"], 1);
+        assert_eq!(flow.diagnostics(late)["queued"], 1);
+        assert!(flow.acknowledge(9, late).is_err());
+        flow.mark_dispatching();
+        flow.acknowledge(9, late).unwrap();
+        assert!(!flow.admit(false, 1000, late));
+        assert_eq!(flow.diagnostics(late)["droppedWaitingKeyframe"], 1);
+        assert!(flow.admit(true, 1000, late));
+    }
+
+    #[test]
+    fn video_ipc_stale_queued_discard_preserves_dispatched_ack_indices() {
+        let now = std::time::Instant::now();
+        let mut flow = VideoIpcFlow::new(1);
+        for i in 0..4 {
+            assert!(flow.admit(i == 0, 100, now));
+            flow.mark_enqueued(now, i == 0, 100);
+        }
+        flow.mark_dispatching();
+        flow.discard_queued(true);
+        assert_eq!(flow.queued(), 0);
+        assert_eq!(flow.pending_bytes, 100);
+        assert_eq!(flow.dropped_frames, 3);
+        assert_eq!(flow.dropped_age, 3);
+        assert!(flow.acknowledge(2, now).is_err());
+        assert!(flow.acknowledge(1, now).is_ok());
+        assert_eq!(flow.pending_bytes, 0);
+        assert_eq!(flow.diagnostics(now)["needsReattach"], true);
     }
 
     #[tokio::test]

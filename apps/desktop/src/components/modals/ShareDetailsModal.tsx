@@ -20,6 +20,7 @@ export function ShareDetailsModal() {
   const sampledStats = useAppStore((s) => s.mediaStats);
   const videoFrameAvailable = useAppStore((s) => s.videoFrameAvailable);
   const isSharing = useAppStore((s) => s.snapshot.coord?.share.status === "active");
+  const shareEpoch = useAppStore((s) => s.snapshot.coord?.share.shareEpoch);
   const isReconnecting = useAppStore((s) => s.snapshot.phase === "reconnecting");
   const permissions = useAppStore((s) => s.permissions);
   const isSharer = useAppStore((s) => s.snapshot.coord?.share.sharerPeerId === s.snapshot.selfPeerId);
@@ -30,6 +31,11 @@ export function ShareDetailsModal() {
   const voice = mediaStats?.voiceTransport;
   const encoder = isSharing && isSharer ? mediaStats?.encoderDetails : null;
   const displayFps = displayVideoFps(mediaStats, isSharer);
+  // mediaStats ticks once per second; renderer telemetry is sampled locally
+  // and expires on idle/epoch transitions. Keep native receive and draw FPS separate.
+  const renderer = isSharing && !isReconnecting && !isSharer && shareEpoch != null
+    ? getVideoRendererLatencyDiagnostics(shareEpoch)
+    : null;
   const encoderLimitation = encoder ? ({ none: "无报告限制", cpu: "CPU", bandwidth: "带宽", other: "其他" }[encoder.qualityLimitationReason]) : "--";
 
 
@@ -142,7 +148,12 @@ export function ShareDetailsModal() {
               <h3 className="ll-diagnostic-heading">视频 · {isSharer ? "本端发送" : "本端接收"}</h3>
               <div className="ll-stats-grid">
                 <Metric label="画面分辨率" value={mediaStats && mediaStats.width > 2 && mediaStats.height > 2 ? `${mediaStats.width}×${mediaStats.height}` : "--"} />
-                <Metric label="实时帧率" value={optionalNumber(displayFps, "fps")} />
+                <Metric label={isSharer ? "编码帧率" : "原生接收帧率"} value={optionalNumber(displayFps, "fps")} />
+                {!isSharer && <>
+                  <Metric label="IPC 到达帧率" value={optionalNumber(renderer?.inputFps, "fps")} />
+                  <Metric label="解码输出帧率" value={optionalNumber(renderer?.decodedFps, "fps")} />
+                  <Metric label="Canvas 绘制帧率" value={optionalNumber(renderer?.renderedFps, "fps")} />
+                </>}
                 <Metric label="视频码率" value={formatRate(mediaStats?.bitrateKbps)} />
                 <Metric label="当前状态" value={qualityLabel} />
               </div>

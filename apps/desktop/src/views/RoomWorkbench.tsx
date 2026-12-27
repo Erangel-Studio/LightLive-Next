@@ -589,7 +589,7 @@ export function RoomWorkbench() {
                   <span className="truncate" style={{ fontWeight: "var(--ll-weight-semibold)" }}>
                     {isSharer ? "我正在共享屏幕" : `${sharerName} 正在共享屏幕`}
                   </span>
-                  <span className="ll-pill tabular-nums mono">{resolutionText}</span>
+                  <span className="ll-pill tabular-nums mono" title={isSharer ? "编码帧率" : "原生接收帧率（非 Canvas 绘制帧率）"}>{resolutionText}</span>
                   <LiveMediaMetrics stats={isReconnecting || peers.length <= 1 ? null : mediaStats} onDetails={() => openModal("details")} />
                 </div>
 

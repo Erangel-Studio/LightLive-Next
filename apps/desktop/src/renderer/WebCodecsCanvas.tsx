@@ -38,6 +38,12 @@ export function getVideoRendererLatencyDiagnostics(shareEpoch: number) {
     decodeDrops: number("videoDecodeDrops"),
     staleOutputs: number("videoStaleOutputs"),
     ipcReattaches: number("videoIpcReattaches"),
+    inputFps: number("videoInputFps"),
+    decodedFps: number("videoDecodedFps"),
+    renderedFps: number("videoRenderedFps"),
+    receivedFrames: number("videoAccepted"),
+    submittedFrames: number("videoSubmitted"),
+    renderedFrames: number("videoRendered"),
   };
 }
 
@@ -76,6 +82,21 @@ export function WebCodecsCanvas({
     let ipcRecoveryExhausted = false;
     const decodeTimes: number[] = [];
     const drawTimes: number[] = [];
+    // Count actual receiver-path frames, not the sender target or dummy
+    // native WebRTC decoding statistics. Older samples expire when idle.
+    const inputFrames: number[] = [];
+    const outputFrames: number[] = [];
+    const drawnFrames: number[] = [];
+    let contextCanvas: HTMLCanvasElement | null = null;
+    let context: CanvasRenderingContext2D | null = null;
+    const pruneFrames = (window: number[], now: number) => {
+      while (window.length && now - window[0] >= 1000) window.shift();
+    };
+    const recordFrame = (window: number[], now: number) => {
+      pruneFrames(window, now);
+      if (window.length >= 240) window.shift();
+      window.push(now);
+    };
     const pendingDecode: { timestamp: number; at: number }[] = [];
     const sample = (window: number[], value: number) => {
       if (!Number.isFinite(value) || value < 0) return;
@@ -93,7 +114,15 @@ export function WebCodecsCanvas({
     };
     const flushTelemetry = () => {
       const node = telemetryRef.current;
-      if (!node || disposed || !telemetryDirty) return;
+      if (!node || disposed) return;
+      const now = performance.now();
+      for (const [label, frames] of [["Input", inputFrames], ["Decoded", outputFrames], ["Rendered", drawnFrames]] as const) {
+        pruneFrames(frames, now);
+        const key = "video" + label + "Fps";
+        const value = String(frames.length);
+        if (node.dataset[key] !== value) node.dataset[key] = value;
+      }
+      if (!telemetryDirty) return;
       telemetryDirty = false;
       node.dataset.videoShareEpoch = String(shareEpoch);
       for (const [key, count] of Object.entries(counters)) node.dataset["video" + key[0].toUpperCase() + key.slice(1)] = String(count);
@@ -220,6 +249,7 @@ export function WebCodecsCanvas({
                 return;
               }
               const outputAt = performance.now();
+              recordFrame(outputFrames, outputAt);
               const index = pendingDecode.findIndex(entry => entry.timestamp === frame.timestamp);
               if (index >= 0) {
                 const [entry] = pendingDecode.splice(index, 1);
@@ -229,16 +259,23 @@ export function WebCodecsCanvas({
               if (!target) return;
               const dw = frame.displayWidth || target.width;
               const dh = frame.displayHeight || target.height;
-              const ctx = target.getContext("2d");
-              if (!ctx || dw <= 2 || dh <= 2) return;
+              // Reuse the GPU-friendly canvas context rather than looking it
+              // up for every frame; keep synchronous drawing for lowest latency.
+              if (contextCanvas !== target || !context) {
+                contextCanvas = target;
+                context = target.getContext("2d", { alpha: false, desynchronized: true });
+              }
+              if (!context || dw <= 2 || dh <= 2) return;
               // Resize only right before drawImage so the canvas never paints a blank cleared frame.
               if (target.width !== dw || target.height !== dh) {
                 target.width = dw;
                 target.height = dh;
               }
               const drawStarted = performance.now();
-              ctx.drawImage(frame, 0, 0, dw, dh);
-              sample(drawTimes, performance.now() - drawStarted);
+              context.drawImage(frame, 0, 0, dw, dh);
+              const drawnAt = performance.now();
+              recordFrame(drawnFrames, drawnAt);
+              sample(drawTimes, drawnAt - drawStarted);
               counters.rendered += 1;
               publishTelemetry("rendered");
               if (hasFailure) { hasFailure = false; setFailure(null); }
@@ -303,6 +340,7 @@ export function WebCodecsCanvas({
         return;
       }
       counters.accepted += 1;
+      recordFrame(inputFrames, performance.now());
       if (pkt.isKeyframe) counters.keyframes += 1;
       publishTelemetry(pkt.isKeyframe ? "keyframe-received" : "delta-received");
 
@@ -406,7 +444,7 @@ export function WebCodecsCanvas({
         // a fresh keyframe with CONFIG_RESET once capacity returns.
         requestKeyframe();
       }
-    }).then((fn) => {
+    }, () => getVideoRendererLatencyDiagnostics(shareEpoch)).then((fn) => {
       if (disposed) {
         fn();
       } else {

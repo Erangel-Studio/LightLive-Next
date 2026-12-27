@@ -111,11 +111,20 @@ export interface VideoIpcFlowStats {
   oldestPendingMs: number | null;
   maxAckAgeMs: number;
   droppedFrames: number;
+  droppedWindow: number;
+  droppedBytes: number;
+  droppedAge: number;
+  droppedWaitingKeyframe: number;
+  droppedPoisoned: number;
+  queued: number;
+  maxDispatchUs: number;
   awaitingKeyframe: boolean;
   needsReattach: boolean;
 }
 
-const VIDEO_ACK_INTERVAL_MS = 40;
+// Release slots promptly even if a frame arrives just after its predecessor's ACK.
+const VIDEO_ACK_INTERVAL_MS = 20;
+const VIDEO_TELEMETRY_INTERVAL_MS = 250;
 const VIDEO_IDLE_POLL_MS = 250;
 const VIDEO_REATTACH_COOLDOWN_MS = 1_000;
 const VIDEO_MAX_AUTO_REATTACH = 2;
@@ -1105,6 +1114,7 @@ export const ipcClient = {
     shareEpoch: number,
     onMalformed?: () => void,
     onFlow?: (stats: VideoIpcFlowStats | null, recovery?: "reattaching" | "exhausted") => void,
+    getRendererSample?: () => ReturnType<typeof import("../renderer/WebCodecsCanvas").getVideoRendererLatencyDiagnostics>,
   ): Promise<UnlistenFn> {
     if (!isTauriRuntime()) {
       return mockBackend.attachVideo(onPacket);
@@ -1116,6 +1126,7 @@ export const ipcClient = {
       acknowledged: number;
       polling: boolean;
       lastPoll: number;
+      lastTelemetry: number;
     }
     let active: Attachment | null = null;
     let disposed = false;
@@ -1133,7 +1144,7 @@ export const ipcClient = {
     };
     const open = async () => {
       const channel = new Channel<unknown>();
-      const item: Attachment = { channel, subscription: null, consumed: 0, acknowledged: 0, polling: false, lastPoll: 0 };
+      const item: Attachment = { channel, subscription: null, consumed: 0, acknowledged: 0, polling: false, lastPoll: 0, lastTelemetry: 0 };
       active = item;
       channel.onmessage = (raw) => {
         if (disposed || active !== item) return;
@@ -1161,6 +1172,8 @@ export const ipcClient = {
       }
       if (disposed || active !== item) {
         await detach(item);
+      } else if (item.consumed > item.acknowledged) {
+        void poll(item);
       }
     };
     const reconnect = async () => {
@@ -1196,10 +1209,15 @@ export const ipcClient = {
       item.lastPoll = Date.now();
       item.polling = true;
       const consumed = item.consumed;
+      let completed = false;
       try {
-        const stats = await invoke<VideoIpcFlowStats>("video_ack_channel", { shareEpoch, subscription: item.subscription, consumed });
+        const sampleDue = Date.now() - item.lastTelemetry >= VIDEO_TELEMETRY_INTERVAL_MS;
+        const renderer = sampleDue ? getRendererSample?.() ?? null : null;
+        const stats = await invoke<VideoIpcFlowStats>("video_ack_channel", { shareEpoch, subscription: item.subscription, consumed, renderer });
         if (disposed || active !== item) return;
         item.acknowledged = consumed;
+        if (sampleDue) item.lastTelemetry = Date.now();
+        completed = true;
         onFlow?.(stats);
         if (stats.needsReattach) void reconnect();
       } catch {
@@ -1207,6 +1225,13 @@ export const ipcClient = {
         // unverified authority transition. A valid ACK result drives recovery.
       } finally {
         item.polling = false;
+        // A cumulative ACK can be in flight while several newer frames are
+        // admitted. Flush those immediately on success instead of waiting for
+        // another pair of packets or the periodic timer. Failed ACKs remain
+        // timer-driven to avoid a tight retry loop.
+        if (completed && !disposed && active === item && item.consumed > item.acknowledged) {
+          queueMicrotask(() => { void poll(item); });
+        }
       }
     }
     await open();
