@@ -13,7 +13,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -302,7 +302,12 @@ impl WgcCapture {
                 Some(dev), None, Some(ctx),
             )
         };
-        if create(D3D_DRIVER_TYPE_HARDWARE, &mut native_device, &mut context).is_err() {
+        let driver = if display_adapter.is_some() {
+            D3D_DRIVER_TYPE(0)
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+        if create(driver, &mut native_device, &mut context).is_err() {
             if !window {
                 // Some hybrid systems expose the monitor through an adapter
                 // that cannot create a D3D11 device for this process. Retry
