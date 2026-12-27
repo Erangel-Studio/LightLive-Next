@@ -112,12 +112,32 @@ struct NativeTextureEncoderImpl {
   ComPtr<IMFDXGIDeviceManager> dxgi_manager;
   UINT dxgi_reset_token = 0;
   ComPtr<IMFTransform> transform;
+  ComPtr<IMFMediaEventGenerator> event_generator;
   ComPtr<IMFActivate> activation;
   DWORD input_id = 0;
   DWORD output_id = 0;
   MFT_OUTPUT_STREAM_INFO output_info{};
   std::deque<std::pair<LONGLONG, uint64_t>> pending_samples;
   bool last_poll_produced = false;
+  bool async_mft = false;
+  bool need_input = true;
+  bool have_output = false;
+
+  bool pump_events() {
+    if (!event_generator) return true;
+    for (int i = 0; i < 16; ++i) {
+      ComPtr<IMFMediaEvent> event;
+      const HRESULT hr = event_generator->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
+      if (hr == MF_E_NO_EVENTS_AVAILABLE) return true;
+      if (FAILED(hr)) { last_error = hr; return false; }
+      MediaEventType type = MEUnknown;
+      if (FAILED(event->GetType(&type))) continue;
+      if (type == METransformNeedInput) need_input = true;
+      else if (type == METransformHaveOutput) have_output = true;
+      else if (type == MEError) { last_error = E_FAIL; return false; }
+    }
+    return true;
+  }
 
   ~NativeTextureEncoderImpl() {
     if (transform) {
@@ -220,6 +240,12 @@ struct NativeTextureEncoderImpl {
       RTC_LOG(LS_INFO) << "Native texture H264 MFT async=" << asynchronous
                        << " attr_hr=0x" << std::hex << async_attr_hr
                        << " unlocked for GPU input";
+      async_mft = asynchronous != FALSE;
+    }
+    const HRESULT event_generator_hr = transform.As(&event_generator);
+    if (async_mft && FAILED(event_generator_hr)) {
+      last_error = event_generator_hr;
+      return false;
     }
     if (FAILED(transform->ProcessMessage(
             MFT_MESSAGE_SET_D3D_MANAGER,
@@ -251,6 +277,7 @@ struct NativeTextureEncoderImpl {
         FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,
                                          0)))
       return false;
+    if (async_mft && !pump_events()) return false;
     return true;
   }
 
@@ -261,6 +288,17 @@ struct NativeTextureEncoderImpl {
       return false;
     }
     if (bitrate_bps > 0 && bitrate_bps != bitrate) bitrate = bitrate_bps;
+    if (async_mft) {
+      if (!pump_events() || !need_input) {
+        // The capture texture is owned by the caller and the NV12 surface is
+        // reused on the next frame, so it cannot be queued safely here. A
+        // temporarily busy async MFT is backpressure, not encoder failure:
+        // drop this capture frame and keep the zero-copy path alive instead
+        // of returning false and making the Rust layer perform CPU readback.
+        last_error = S_OK;
+        return true;
+      }
+    }
     auto* texture = static_cast<ID3D11Texture2D*>(raw_texture);
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
     input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -341,12 +379,17 @@ struct NativeTextureEncoderImpl {
       return false;
     }
     pending_samples.emplace_back(time, timestamp_us);
+    if (async_mft) {
+      need_input = false;
+      pump_events();
+    }
     last_error = S_OK;
     return true;
   }
 
   bool drain(LONGLONG time, uint64_t timestamp_us) {
     last_poll_produced = false;
+    if (async_mft) have_output = false;
     MFT_OUTPUT_DATA_BUFFER output{};
     output.dwStreamID = output_id;
     ComPtr<IMFSample> sample;
@@ -435,6 +478,7 @@ extern "C" bool native_texture_encoder_submit(NativeTextureEncoder* encoder, voi
 // WGC capture does not synchronously wait for MF ProcessOutput on every frame.
 extern "C" bool native_texture_encoder_poll(NativeTextureEncoder* encoder) {
   if (!encoder) return false;
+  if (encoder->impl.async_mft && !encoder->impl.pump_events()) return false;
   bool produced_any = false;
   // Drain all access units already available from this bounded queue. Limiting
   // one output per poll would artificially cap the stream when MF finishes
@@ -443,6 +487,7 @@ extern "C" bool native_texture_encoder_poll(NativeTextureEncoder* encoder) {
        drained < kMaxPendingSamples && !encoder->impl.pending_samples.empty();
        ++drained) {
     const auto pending = encoder->impl.pending_samples.front();
+    if (encoder->impl.async_mft && !encoder->impl.have_output) break;
     if (!encoder->impl.drain(pending.first, pending.second) ||
         !encoder->impl.last_poll_produced) {
       break;
