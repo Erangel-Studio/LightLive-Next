@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
 #include <vector>
@@ -27,6 +28,12 @@ namespace {
 const GUID& kNv12 = MFVideoFormat_NV12;
 const GUID& kH264 = MFVideoFormat_H264;
 constexpr size_t kMaxPendingSamples = 4;
+
+struct PendingSample {
+  LONGLONG time = 0;
+  uint64_t timestamp_us = 0;
+  size_t surface = 0;
+};
 
 void SetVideoType(IMFMediaType* type, const GUID& subtype, uint32_t width,
                   uint32_t height, uint32_t fps, uint32_t bitrate) {
@@ -110,6 +117,12 @@ struct NativeTextureEncoderImpl {
   ComPtr<ID3D11Texture2D> nv12_texture;
   ComPtr<ID3D11VideoProcessorInputView> input_view;
   ComPtr<ID3D11VideoProcessorOutputView> output_view;
+  // An asynchronous MFT retains the DXGI surface until its output is drained.
+  // Keep one surface per pending sample so a later capture cannot overwrite
+  // pixels still owned by the transform.
+  std::array<ComPtr<ID3D11Texture2D>, kMaxPendingSamples> mft_textures;
+  std::array<ComPtr<ID3D11VideoProcessorOutputView>, kMaxPendingSamples>
+      mft_output_views;
   ComPtr<IMFDXGIDeviceManager> dxgi_manager;
   UINT dxgi_reset_token = 0;
   ComPtr<IMFTransform> transform;
@@ -119,7 +132,7 @@ struct NativeTextureEncoderImpl {
   DWORD input_id = 0;
   DWORD output_id = 0;
   MFT_OUTPUT_STREAM_INFO output_info{};
-  std::deque<std::pair<LONGLONG, uint64_t>> pending_samples;
+  std::deque<PendingSample> pending_samples;
   bool last_poll_produced = false;
   bool async_mft = false;
   bool need_input = true;
@@ -204,6 +217,8 @@ struct NativeTextureEncoderImpl {
             nv12_texture.Get(), processor_enum.Get(), &output_desc,
             &output_view)))
       return false;
+    mft_textures[0] = nv12_texture;
+    mft_output_views[0] = output_view;
 
     // Prefer direct NVENC once the shared D3D11 BGRA->NV12 conversion surface
     // is ready. MF remains the fallback when the NVIDIA driver/session is not
@@ -296,6 +311,15 @@ struct NativeTextureEncoderImpl {
         FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,
                                          0)))
       return false;
+    for (size_t i = 1; i < kMaxPendingSamples; ++i) {
+      if (FAILED(device->CreateTexture2D(&texture_desc, nullptr,
+                                         &mft_textures[i])))
+        return false;
+      if (FAILED(video_device->CreateVideoProcessorOutputView(
+              mft_textures[i].Get(), processor_enum.Get(), &output_desc,
+              &mft_output_views[i])))
+        return false;
+    }
     if (async_mft && !pump_events()) return false;
     return true;
   }
@@ -334,12 +358,26 @@ struct NativeTextureEncoderImpl {
       last_error = E_INVALIDARG;
       return false;
     }
+    size_t surface_index = kMaxPendingSamples;
+    for (size_t i = 0; i < kMaxPendingSamples; ++i) {
+      const bool in_flight = std::any_of(
+          pending_samples.begin(), pending_samples.end(),
+          [i](const PendingSample& pending) { return pending.surface == i; });
+      if (!in_flight) {
+        surface_index = i;
+        break;
+      }
+    }
+    if (surface_index == kMaxPendingSamples) {
+      // All GPU surfaces are still owned by the MFT. This is bounded
+      // backpressure, not an encoder failure; drop this capture frame.
+      last_error = S_OK;
+      return true;
+    }
     if (bitrate_bps > 0 && bitrate_bps != bitrate) bitrate = bitrate_bps;
     if (async_mft) {
       if (!pump_events() || !need_input) {
-        // The capture texture is owned by the caller and the NV12 surface is
-        // reused on the next frame, so it cannot be queued safely here. A
-        // temporarily busy async MFT is backpressure, not encoder failure:
+        // A temporarily busy async MFT is backpressure, not encoder failure:
         // drop this capture frame and keep the zero-copy path alive instead
         // of returning false and making the Rust layer perform CPU readback.
         last_error = S_OK;
@@ -361,7 +399,7 @@ struct NativeTextureEncoderImpl {
     video_context->VideoProcessorSetStreamFrameFormat(
         processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
     const HRESULT blt_hr = video_context->VideoProcessorBlt(
-        processor.Get(), output_view.Get(), 0, 1, &stream);
+        processor.Get(), mft_output_views[surface_index].Get(), 0, 1, &stream);
     if (FAILED(blt_hr)) {
       last_error = blt_hr;
       return false;
@@ -369,7 +407,8 @@ struct NativeTextureEncoderImpl {
 
     ComPtr<IMFMediaBuffer> buffer;
     const HRESULT surface_hr = MFCreateDXGISurfaceBuffer(
-        IID_ID3D11Texture2D, nv12_texture.Get(), 0, FALSE, &buffer);
+        IID_ID3D11Texture2D, mft_textures[surface_index].Get(), 0, FALSE,
+        &buffer);
     if (FAILED(surface_hr)) {
       last_error = surface_hr;
       return false;
@@ -402,7 +441,7 @@ struct NativeTextureEncoderImpl {
     force_keyframe = false;
     if (pending_samples.size() >= kMaxPendingSamples) {
       const auto pending = pending_samples.front();
-      if (!drain(pending.first, pending.second) || !last_poll_produced) {
+      if (!drain(pending.time, pending.timestamp_us) || !last_poll_produced) {
         last_error = MF_E_NOTACCEPTING;
         return false;
       }
@@ -414,7 +453,7 @@ struct NativeTextureEncoderImpl {
       // capture thread from synchronously waiting for the encoder on every
       // frame while still respecting the MFT's bounded input queue.
       const auto pending = pending_samples.front();
-      if (!drain(pending.first, pending.second) || !last_poll_produced) {
+      if (!drain(pending.time, pending.timestamp_us) || !last_poll_produced) {
         last_error = hr;
         return false;
       }
@@ -431,7 +470,7 @@ struct NativeTextureEncoderImpl {
       last_error = hr;
       return false;
     }
-    pending_samples.emplace_back(time, timestamp_us);
+    pending_samples.push_back(PendingSample{time, timestamp_us, surface_index});
     if (async_mft) {
       need_input = false;
       pump_events();
@@ -541,7 +580,7 @@ extern "C" bool native_texture_encoder_poll(NativeTextureEncoder* encoder) {
        ++drained) {
     const auto pending = encoder->impl.pending_samples.front();
     if (encoder->impl.async_mft && !encoder->impl.have_output) break;
-    if (!encoder->impl.drain(pending.first, pending.second) ||
+    if (!encoder->impl.drain(pending.time, pending.timestamp_us) ||
         !encoder->impl.last_poll_produced) {
       break;
     }
