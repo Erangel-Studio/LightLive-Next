@@ -243,6 +243,12 @@ struct NativeTextureEncoderImpl {
       async_mft = asynchronous != FALSE;
     }
     const HRESULT event_generator_hr = transform.As(&event_generator);
+    // Some vendor transforms expose the event interface but omit the
+    // MF_TRANSFORM_ASYNC attribute. Treat the event interface as authoritative
+    // so they still use the asynchronous path instead of calling ProcessInput
+    // with the legacy synchronous model.
+    if (!async_mft && SUCCEEDED(event_generator_hr) && event_generator)
+      async_mft = true;
     if (async_mft && FAILED(event_generator_hr)) {
       last_error = event_generator_hr;
       return false;
@@ -375,6 +381,12 @@ struct NativeTextureEncoderImpl {
       hr = transform->ProcessInput(input_id, sample.Get(), 0);
     }
     if (FAILED(hr)) {
+      if (async_mft && hr == MF_E_NOTACCEPTING) {
+        // Event timing can race the capture callback. This is temporary
+        // backpressure, not a reason to fall back to CPU readback.
+        last_error = S_OK;
+        return true;
+      }
       last_error = hr;
       return false;
     }
