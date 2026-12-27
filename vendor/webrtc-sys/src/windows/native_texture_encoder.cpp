@@ -562,6 +562,10 @@ extern "C" int32_t native_texture_encoder_nvenc_stage(
              : 0;
 }
 
+extern "C" int32_t native_texture_encoder_backend(NativeTextureEncoder* encoder) {
+  return encoder && encoder->impl.nvenc ? 1 : 2;
+}
+
 extern "C" uint32_t native_texture_encoder_pending(NativeTextureEncoder* encoder) {
   return encoder ? static_cast<uint32_t>(encoder->impl.pending_samples.size()) : 0;
 }

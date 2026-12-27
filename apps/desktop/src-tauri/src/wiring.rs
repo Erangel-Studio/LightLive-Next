@@ -3254,6 +3254,7 @@ impl AppRuntime {
                 "outputCount": d.output_count,
                 "submitFailures": d.submit_failures,
                 "lastHresult": d.last_hresult,
+                "nvencStage": d.nvenc_stage,
                 "cpuFallbackActive": d.cpu_fallback_active,
             });
         }

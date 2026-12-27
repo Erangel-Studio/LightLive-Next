@@ -174,6 +174,20 @@ impl NativeTextureEncoder {
     fn pending(&self) -> u32 {
         unsafe { webrtc_sys::native_texture_encoder::native_texture_encoder_pending(self.raw) }
     }
+
+    fn backend(&self) -> &'static str {
+        let kind = unsafe {
+            webrtc_sys::native_texture_encoder::native_texture_encoder_backend(self.raw)
+        };
+        if kind == 1 { "nvidia_nvenc_d3d11" } else { "media_foundation_gpu_mft" }
+    }
+
+    fn nvenc_stage(&self) -> Option<i32> {
+        let stage = unsafe {
+            webrtc_sys::native_texture_encoder::native_texture_encoder_nvenc_stage(self.raw)
+        };
+        (stage > 0).then_some(stage)
+    }
 }
 
 impl Drop for NativeTextureEncoder {
@@ -303,7 +317,8 @@ impl WgcCapture {
         if let Ok(mut d) = diagnostics.lock() {
             d.active = encoder.is_some();
             d.input_path = encoder.as_ref().map(|_| "d3d11_nv12".into());
-            d.encoder_backend = encoder.as_ref().map(|_| "media_foundation_gpu_mft".into());
+            d.encoder_backend = encoder.as_ref().map(|e| e.backend().into());
+            d.nvenc_stage = encoder.as_ref().and_then(|e| e.nvenc_stage());
             d.source_width = Some(size.Width as u32);
             d.source_height = Some(size.Height as u32);
             d.target_width = Some(width);
@@ -526,6 +541,7 @@ impl WgcCapture {
             if let Ok(mut d) = self.diagnostics.lock() {
                 d.submit_failures = d.submit_failures.saturating_add(1);
                 d.last_hresult = Some(encoder.error());
+                d.nvenc_stage = encoder.nvenc_stage();
                 d.cpu_fallback_active = true;
             }
             if self.native_encoder_failures == 1 || self.native_encoder_failures % 30 == 0 {

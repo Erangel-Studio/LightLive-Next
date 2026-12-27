@@ -33,6 +33,7 @@ extern "C" bool native_texture_encoder_submit(NativeTextureEncoder* encoder,
 extern "C" bool native_texture_encoder_poll(NativeTextureEncoder* encoder);
 extern "C" int32_t native_texture_encoder_error(NativeTextureEncoder* encoder);
 extern "C" int32_t native_texture_encoder_nvenc_stage(NativeTextureEncoder* encoder);
+extern "C" int32_t native_texture_encoder_backend(NativeTextureEncoder* encoder);
 extern "C" uint32_t native_texture_encoder_pending(NativeTextureEncoder* encoder);
 extern "C" void native_texture_encoder_destroy(NativeTextureEncoder* encoder);
 

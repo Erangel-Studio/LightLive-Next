@@ -81,6 +81,7 @@ pub struct NativeCaptureDiagnostics {
     pub output_count: u64,
     pub submit_failures: u64,
     pub last_hresult: Option<i32>,
+    pub nvenc_stage: Option<i32>,
     pub cpu_fallback_active: bool,
 }
 

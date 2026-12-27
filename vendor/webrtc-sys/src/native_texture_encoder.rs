@@ -31,6 +31,7 @@ extern "C" {
     pub fn native_texture_encoder_poll(encoder: *mut std::ffi::c_void) -> bool;
     pub fn native_texture_encoder_error(encoder: *mut std::ffi::c_void) -> i32;
     pub fn native_texture_encoder_nvenc_stage(encoder: *mut std::ffi::c_void) -> i32;
+    pub fn native_texture_encoder_backend(encoder: *mut std::ffi::c_void) -> i32;
     pub fn native_texture_encoder_pending(encoder: *mut std::ffi::c_void) -> u32;
     pub fn native_texture_encoder_destroy(encoder: *mut std::ffi::c_void);
 }
