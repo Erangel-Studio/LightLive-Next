@@ -2084,6 +2084,21 @@ impl AppRuntime {
             if let Some(capture) = &self.real_capture {
                 capture.enable_local_preview(epoch, kind, source_id);
             }
+            // A quality/source switch replaces the native sender while the
+            // local gate is closed. The first IDR request can race the new
+            // offer/answer and be lost, leaving the receiver with only deltas
+            // (or no decodable frame at all). Request again after the gate
+            // opens, with bounded retries covering the negotiation window.
+            if let Some(engine) = self.real_media.as_ref().map(Arc::clone) {
+                tauri::async_runtime::spawn(async move {
+                    for delay in [0_u64, 250, 750] {
+                        if delay != 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                        let _ = engine.request_keyframe().await;
+                    }
+                });
+            }
         }
         allowed
     }
