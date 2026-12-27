@@ -197,6 +197,25 @@ struct NativeTextureEncoderImpl {
     if (SUCCEEDED(transform.As(&attributes))) {
       attributes->SetUINT32(MF_SA_D3D11_AWARE, TRUE);
       attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+      // Hardware H.264 MFTs on current Windows/NVIDIA drivers are commonly
+      // asynchronous.  When an async MFT is used outside the Media Foundation
+      // pipeline it starts locked and every ProcessInput/ProcessOutput call
+      // returns MF_E_TRANSFORM_ASYNC_LOCKED until the client explicitly opts
+      // in.  The old native-texture path omitted this unlock, which made the
+      // supposedly zero-copy path fail on every frame and silently fall back
+      // to CPU readback.
+      UINT32 asynchronous = FALSE;
+      if (SUCCEEDED(attributes->GetUINT32(MF_TRANSFORM_ASYNC,
+                                          &asynchronous)) && asynchronous) {
+        const HRESULT unlock_hr =
+            attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        if (FAILED(unlock_hr)) {
+          last_error = unlock_hr;
+          return false;
+        }
+        RTC_LOG(LS_INFO)
+            << "Native texture H264 MFT async mode unlocked for GPU input";
+      }
     }
     if (FAILED(transform->ProcessMessage(
             MFT_MESSAGE_SET_D3D_MANAGER,
