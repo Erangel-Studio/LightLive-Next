@@ -36,6 +36,11 @@ bool generate_tap_sender_keyframe(uint64_t source);
 void clear_encoded_video_tap();
 
 bool is_encoded_video_tap_enabled();
+uint64_t tap_decode_invocations();
+uint64_t tap_decode_keyframes();
+uint64_t tap_keyframe_requests();
+uint64_t tap_keyframe_request_successes();
+uint64_t tap_configured_decoders();
 
 std::vector<webrtc::SdpVideoFormat> get_encoded_tap_supported_formats();
 

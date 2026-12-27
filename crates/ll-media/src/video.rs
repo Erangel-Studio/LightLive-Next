@@ -39,6 +39,13 @@ pub struct VideoTapStatistics {
     pub accepted_frames: u64,
     pub keyframes: u64,
     pub frames_dispatched_to_callback: u64,
+    /// Native passthrough decoder counters. These distinguish RTP/codec
+    /// negotiation failure (zero Decode calls) from tap routing/render issues.
+    pub native_decode_invocations: u64,
+    pub native_decode_keyframes: u64,
+    pub native_keyframe_requests: u64,
+    pub native_keyframe_request_successes: u64,
+    pub native_configured_decoders: u64,
 }
 
 #[derive(Default)]
@@ -94,6 +101,15 @@ impl TapRate {
             accepted_frames: self.accepted,
             keyframes: self.keyframes,
             frames_dispatched_to_callback: self.dispatched,
+            native_decode_invocations:
+                webrtc_sys::encoded_decoder_tap::ffi::tap_decode_invocations(),
+            native_decode_keyframes: webrtc_sys::encoded_decoder_tap::ffi::tap_decode_keyframes(),
+            native_keyframe_requests:
+                webrtc_sys::encoded_decoder_tap::ffi::tap_keyframe_requests(),
+            native_keyframe_request_successes:
+                webrtc_sys::encoded_decoder_tap::ffi::tap_keyframe_request_successes(),
+            native_configured_decoders:
+                webrtc_sys::encoded_decoder_tap::ffi::tap_configured_decoders(),
         }
     }
 }

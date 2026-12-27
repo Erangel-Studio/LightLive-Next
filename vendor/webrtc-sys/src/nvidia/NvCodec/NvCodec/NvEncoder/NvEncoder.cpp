@@ -553,7 +553,8 @@ void NvEncoder::EncodeRegisteredResource(
 
   const uint32_t buffer_index = m_iToSend % m_nEncoderBuffer;
   NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
-  if (forceKeyFrame) params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
+  if (forceKeyFrame)
+    params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
   if (stage) *stage = 3;
   const NVENCSTATUS status =
       DoEncode(map.mappedResource, m_vBitstreamOutputBuffer[buffer_index],
@@ -584,7 +585,8 @@ void NvEncoder::EncodeMappedRegisteredResource(
   if (stage) *stage = 2;
   NVENC_API_CALL(m_nvenc.nvEncMapInputResource(m_hEncoder, &map));
   NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
-  if (forceKeyFrame) params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
+  if (forceKeyFrame)
+    params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
   params.bufferFmt = map.mappedBufferFmt;
   const uint32_t buffer_index = m_iToSend % m_nEncoderBuffer;
   if (stage) *stage = 3;

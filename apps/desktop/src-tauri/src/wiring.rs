@@ -3238,6 +3238,20 @@ impl AppRuntime {
             });
         }
         raw["reconnect"] = self.reconnect_diagnostics();
+        if let Some(media) = self.real_media.as_ref() {
+            let tap = media.video_tap_statistics();
+            raw["videoTap"] = json!({
+                "decodeInvocations": tap.native_decode_invocations,
+                "decodeKeyframes": tap.native_decode_keyframes,
+                "keyframeRequests": tap.native_keyframe_requests,
+                "keyframeRequestSuccesses": tap.native_keyframe_request_successes,
+                "configuredDecoders": tap.native_configured_decoders,
+                "acceptedFrames": tap.accepted_frames,
+                "dispatchedFrames": tap.frames_dispatched_to_callback,
+                "keyframes": tap.keyframes,
+                "note": "decodeInvocations=0 means RTP/H264 negotiation or decoder factory selection failed before tap; configuredDecoders=0 means tap decoder was not created"
+            });
+        }
         if let Some(d) = self.real_capture.as_ref().and_then(|capture| capture.native_capture_diagnostics()) {
             raw["nativeCapture"] = json!({
                 "active": d.active,

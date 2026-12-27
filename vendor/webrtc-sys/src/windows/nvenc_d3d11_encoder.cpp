@@ -59,6 +59,7 @@ extern "C" NvencD3D11Encoder* nvenc_d3d11_encoder_create(
     init.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
     config.gopLength = NVENC_INFINITE_GOPLENGTH;
     config.frameIntervalP = 1;
+    config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
     config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     config.rcParams.averageBitRate = bitrate_bps;
     config.rcParams.maxBitRate = bitrate_bps;

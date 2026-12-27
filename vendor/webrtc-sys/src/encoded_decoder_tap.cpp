@@ -39,6 +39,11 @@ std::optional<BoundTapCallback> g_bound_cb;
 std::set<uint64_t> g_pending_keyframes;
 std::map<uint64_t, webrtc::scoped_refptr<webrtc::RtpSenderInterface>> g_video_senders;
 thread_local uint64_t g_next_source = 0;
+std::atomic<uint64_t> g_decode_invocations{0};
+std::atomic<uint64_t> g_decode_keyframes{0};
+std::atomic<uint64_t> g_keyframe_requests{0};
+std::atomic<uint64_t> g_keyframe_request_successes{0};
+std::atomic<uint64_t> g_configured_decoders{0};
 
 uint8_t CodecByteFromName(const std::string& name) {
   if (absl::EqualsIgnoreCase(name, webrtc::kH264CodecName)) {
@@ -57,6 +62,7 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
       : codec_byte_(codec_byte), source_(source) {}
 
   bool Configure(const Settings& settings) override {
+    g_configured_decoders.fetch_add(1, std::memory_order_relaxed);
     settings_ = settings;
     last_width_ = 0;
     last_height_ = 0;
@@ -77,6 +83,8 @@ class PassthroughTapVideoDecoder : public webrtc::VideoDecoder {
 
     const bool is_keyframe =
         input_image._frameType == webrtc::VideoFrameType::kVideoFrameKey;
+    g_decode_invocations.fetch_add(1, std::memory_order_relaxed);
+    if (is_keyframe) g_decode_keyframes.fetch_add(1, std::memory_order_relaxed);
     // WebRTC H.264 depacketizer typically sets _encodedWidth/_encodedHeight only on
     // keyframes (from SPS) and leaves them 0 on delta frames. Cache the last known
     // coded dimensions so delta frames do not flip back to stale max_render_resolution().
@@ -224,21 +232,36 @@ void request_decoder_keyframe(uint64_t source) {
 void register_tap_video_sender(uint64_t source, webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender) {
   if (source == 0) return;
   webrtc::scoped_refptr<webrtc::RtpSenderInterface> previous;
+  webrtc::scoped_refptr<webrtc::RtpSenderInterface> pending_sender;
   {
     std::lock_guard<std::mutex> lock(g_tap_mutex);
     auto it = g_video_senders.find(source);
     if (it != g_video_senders.end()) { previous = std::move(it->second); g_video_senders.erase(it); }
-    if (sender) g_video_senders.emplace(source, std::move(sender));
+    if (sender) {
+      const bool had_pending_request = g_pending_keyframes.erase(source) != 0;
+      g_video_senders.emplace(source, sender);
+      if (had_pending_request) pending_sender = sender;
+    }
+  }
+  // Generate outside the mutex. A route/decoder can request an IDR before
+  // the RtpSender is registered; replay that request as soon as registration
+  // completes instead of dropping it during peer setup.
+  if (pending_sender && pending_sender->GenerateKeyFrame({}).ok()) {
+    g_keyframe_request_successes.fetch_add(1, std::memory_order_relaxed);
   }
 }
 bool generate_tap_sender_keyframe(uint64_t source) {
+  g_keyframe_requests.fetch_add(1, std::memory_order_relaxed);
   webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender;
   {
     std::lock_guard<std::mutex> lock(g_tap_mutex);
     auto it = g_video_senders.find(source);
     if (it != g_video_senders.end()) sender = it->second;
+    else if (source != 0) g_pending_keyframes.insert(source);
   }
-  return sender && sender->GenerateKeyFrame({}).ok();
+  const bool ok = sender && sender->GenerateKeyFrame({}).ok();
+  if (ok) g_keyframe_request_successes.fetch_add(1, std::memory_order_relaxed);
+  return ok;
 }
 void forget_decoder_source(uint64_t source) {
   {
@@ -263,6 +286,12 @@ void clear_encoded_video_tap() {
 bool is_encoded_video_tap_enabled() {
   return g_tap_enabled.load(std::memory_order_acquire);
 }
+
+uint64_t tap_decode_invocations() { return g_decode_invocations.load(std::memory_order_relaxed); }
+uint64_t tap_decode_keyframes() { return g_decode_keyframes.load(std::memory_order_relaxed); }
+uint64_t tap_keyframe_requests() { return g_keyframe_requests.load(std::memory_order_relaxed); }
+uint64_t tap_keyframe_request_successes() { return g_keyframe_request_successes.load(std::memory_order_relaxed); }
+uint64_t tap_configured_decoders() { return g_configured_decoders.load(std::memory_order_relaxed); }
 
 std::vector<webrtc::SdpVideoFormat> get_encoded_tap_supported_formats() {
   return {

@@ -16,5 +16,10 @@ pub mod ffi {
         fn generate_tap_sender_keyframe(source: u64) -> bool;
         fn clear_encoded_video_tap();
         fn is_encoded_video_tap_enabled() -> bool;
+        fn tap_decode_invocations() -> u64;
+        fn tap_decode_keyframes() -> u64;
+        fn tap_keyframe_requests() -> u64;
+        fn tap_keyframe_request_successes() -> u64;
+        fn tap_configured_decoders() -> u64;
     }
 }
