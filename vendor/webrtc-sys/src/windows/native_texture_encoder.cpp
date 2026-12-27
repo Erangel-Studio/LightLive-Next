@@ -157,9 +157,6 @@ struct NativeTextureEncoderImpl {
         width < 2 || height < 2 || (input_width & 1) || (input_height & 1) ||
         (width & 1) || (height & 1))
       return false;
-    nvenc = nvenc_d3d11_encoder_create(raw_device, width, height, fps, bitrate,
-                                       callback, user_data);
-    if (nvenc) return true;
     if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) return false;
     mf_started = true;
     device = static_cast<ID3D11Device*>(raw_device);
@@ -204,6 +201,13 @@ struct NativeTextureEncoderImpl {
             nv12_texture.Get(), processor_enum.Get(), &output_desc,
             &output_view)))
       return false;
+
+    // Prefer direct NVENC once the shared D3D11 BGRA->NV12 conversion surface
+    // is ready. MF remains the fallback when the NVIDIA driver/session is not
+    // available.
+    nvenc = nvenc_d3d11_encoder_create(raw_device, width, height, fps, bitrate,
+                                       callback, user_data);
+    if (nvenc) return true;
 
     MFT_REGISTER_TYPE_INFO input_info{MFMediaType_Video, kNv12};
     MFT_REGISTER_TYPE_INFO output_registration{MFMediaType_Video, kH264};
@@ -296,7 +300,27 @@ struct NativeTextureEncoderImpl {
   bool submit(void* raw_texture, uint64_t timestamp_us, bool force,
               uint32_t bitrate_bps) {
     if (nvenc) {
-      if (nvenc_d3d11_encoder_submit(nvenc, raw_texture, timestamp_us, force,
+      auto* texture = static_cast<ID3D11Texture2D*>(raw_texture);
+      D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
+      input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+      const HRESULT input_view_hr = video_device->CreateVideoProcessorInputView(
+          texture, processor_enum.Get(), &input_desc, &input_view);
+      if (FAILED(input_view_hr)) {
+        last_error = input_view_hr;
+        return false;
+      }
+      D3D11_VIDEO_PROCESSOR_STREAM stream{};
+      stream.Enable = TRUE;
+      stream.pInputSurface = input_view.Get();
+      video_context->VideoProcessorSetStreamFrameFormat(
+          processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+      const HRESULT blt_hr = video_context->VideoProcessorBlt(
+          processor.Get(), output_view.Get(), 0, 1, &stream);
+      if (FAILED(blt_hr)) {
+        last_error = blt_hr;
+        return false;
+      }
+      if (nvenc_d3d11_encoder_submit(nvenc, nv12_texture.Get(), timestamp_us, force,
                                      bitrate_bps)) {
         return true;
       }
