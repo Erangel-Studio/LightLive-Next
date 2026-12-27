@@ -411,12 +411,23 @@ extern "C" bool native_texture_encoder_submit(NativeTextureEncoder* encoder, voi
 // Submit only feeds the GPU-backed MFT. Poll drains completed access units so
 // WGC capture does not synchronously wait for MF ProcessOutput on every frame.
 extern "C" bool native_texture_encoder_poll(NativeTextureEncoder* encoder) {
-  if (!encoder || encoder->impl.pending_samples.empty()) return false;
-  const auto pending = encoder->impl.pending_samples.front();
-  if (!encoder->impl.drain(pending.first, pending.second)) return false;
-  if (!encoder->impl.last_poll_produced) return false;
-  encoder->impl.pending_samples.pop_front();
-  return true;
+  if (!encoder) return false;
+  bool produced_any = false;
+  // Drain all access units already available from this bounded queue. Limiting
+  // one output per poll would artificially cap the stream when MF finishes
+  // several queued frames between WGC iterations.
+  for (size_t drained = 0;
+       drained < kMaxPendingSamples && !encoder->impl.pending_samples.empty();
+       ++drained) {
+    const auto pending = encoder->impl.pending_samples.front();
+    if (!encoder->impl.drain(pending.first, pending.second) ||
+        !encoder->impl.last_poll_produced) {
+      break;
+    }
+    encoder->impl.pending_samples.pop_front();
+    produced_any = true;
+  }
+  return produced_any;
 }
 
 extern "C" int32_t native_texture_encoder_error(NativeTextureEncoder* encoder) {
