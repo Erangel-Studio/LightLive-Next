@@ -80,11 +80,11 @@ fn configure_windows_encoder(
     preference: VideoEncoderPreference,
 ) {
     let backend = match preference {
-        // Keep the normal hardware selector until the first native encoded
-        // access unit arrives. This preserves the raw-frame test/software
-        // path; the capture callback switches the live sender to PreEncoded
-        // immediately before injecting the first GPU-produced H.264 frame.
-        VideoEncoderPreference::Hardware => libwebrtc::rtp_sender::VideoEncoderBackend::Hardware,
+        // Native Windows capture produces Annex-B H.264 before this sender sees a
+        // raw frame. Select the pass-through encoder before SetTrack/offer creation;
+        // selecting Hardware here races the first raw keepalive frame and leaves
+        // the sender on a raw MFT even after the first native callback switches it.
+        VideoEncoderPreference::Hardware => libwebrtc::rtp_sender::VideoEncoderBackend::PreEncoded,
         VideoEncoderPreference::Software => libwebrtc::rtp_sender::VideoEncoderBackend::Software,
     };
     if matches!(preference, VideoEncoderPreference::Software) {

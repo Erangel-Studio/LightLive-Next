@@ -532,7 +532,6 @@ impl MediaEngine {
                 "invalid screen video dimensions",
             ));
         }
-        let source = NativeVideoSource::new(VideoResolution { width, height }, true);
         let (old_source, old_preset, auth, encoder_preference) = {
             let rt = self
                 .runtime
@@ -544,6 +543,17 @@ impl MediaEngine {
                 rt.auth.clone(),
                 rt.video_encoder_preference,
             )
+        };
+        // Hardware Windows capture injects pre-encoded H.264 access units.
+        // Do not start the raw I420 keepalive source first: that can create
+        // libwebrtc's normal hardware encoder before the first NVENC callback
+        // and leave the sender on the wrong path.
+        let source = if cfg!(target_os = "windows")
+            && encoder_preference == VideoEncoderPreference::Hardware
+        {
+            NativeVideoSource::new_encoded(VideoResolution { width, height })
+        } else {
+            NativeVideoSource::new(VideoResolution { width, height }, true)
         };
         #[cfg(target_os = "windows")]
         if encoder_preference == VideoEncoderPreference::Hardware
