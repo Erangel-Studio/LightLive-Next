@@ -1982,6 +1982,26 @@ async fn share_start_locked(
     if snapshot.phase == RoomPhase::Reconnecting {
         return Err(LlError::new(ErrorCode::SignalingTimeout));
     }
+    // Idempotence guard: reconnect/source-change retries can replay the same
+    // start command after the authoritative snapshot is already active. Do
+    // not tear down the capture, peer mesh, or renderer channel for an
+    // identical (epoch, source, preset, audio) request.
+    if snapshot
+        .coord
+        .as_ref()
+        .is_some_and(|coord| {
+            coord.share.status == ShareCoordStatus::Active
+                && coord.share.sharer_peer_id == snapshot.self_peer_id
+                && coord.share.preset_id == preset_id
+                && coord.share.source_kind == Some(source_kind)
+                && coord.share.source_display_id.as_deref()
+                    == (source_kind == ShareSourceKind::Display).then_some(source_id.as_str())
+                && coord.share.has_audio == with_audio
+                && expected_generation.is_none()
+        })
+    {
+        return Ok(snapshot);
+    }
     if expected_generation.is_some_and(|generation| generation != *runtime.room_generation.borrow())
         || snapshot.phase != RoomPhase::Active
         || snapshot
@@ -3094,6 +3114,7 @@ const VIDEO_IPC_STUCK_MS: u64 = 500;
 #[derive(Default)]
 pub struct VideoIpcFlow {
     subscription: u32,
+    room_generation: u64,
     pending: std::collections::VecDeque<(std::time::Instant, usize)>,
     pending_bytes: usize,
     sent: u64,
@@ -3114,9 +3135,10 @@ pub struct VideoIpcFlow {
 }
 
 impl VideoIpcFlow {
-    fn new(subscription: u32) -> Self {
+    fn new(subscription: u32, room_generation: u64) -> Self {
         Self {
             subscription,
+            room_generation,
             awaiting_keyframe: true,
             ..Self::default()
         }
@@ -3217,7 +3239,12 @@ impl VideoIpcFlow {
     }
 
     fn diagnostics(&self, now: std::time::Instant) -> serde_json::Value {
+        self.diagnostics_for_generation(now, self.room_generation)
+    }
+
+    fn diagnostics_for_generation(&self, now: std::time::Instant, current_room_generation: u64) -> serde_json::Value {
         let age = self.oldest_pending_ms(now);
+        let stale_room_generation = self.room_generation != current_room_generation;
         let renderer_sample_age_ms = self
             .renderer_at
             .map(|at| now.saturating_duration_since(at).as_millis() as u64);
@@ -3239,7 +3266,9 @@ impl VideoIpcFlow {
             "rendererSampleAgeMs":renderer_sample_age_ms,
             "renderer":self.renderer.as_ref().filter(|_| renderer_sample_age_ms.is_some_and(|age| age < 1_000)),
             "awaitingKeyframe":self.awaiting_keyframe,
-            "needsReattach":self.poisoned || age.is_some_and(|age| age >= VIDEO_IPC_STUCK_MS),
+            "roomGeneration":self.room_generation,
+            "staleRoomGeneration":stale_room_generation,
+            "needsReattach":stale_room_generation || self.poisoned || age.is_some_and(|age| age >= VIDEO_IPC_STUCK_MS),
         })
     }
 }
@@ -3252,7 +3281,7 @@ pub fn video_ipc_diagnostics(runtime: &AppRuntime) -> serde_json::Value {
         .filter(|flow| {
             flow.subscription == runtime.video_channel_generation.load(Ordering::Acquire)
         })
-        .map(|flow| flow.diagnostics(std::time::Instant::now()))
+        .map(|flow| flow.diagnostics_for_generation(std::time::Instant::now(), *runtime.room_generation.borrow()))
         .unwrap_or(serde_json::Value::Null)
 }
 
@@ -3275,6 +3304,9 @@ pub fn video_ack_channel(
         return Err(LlError::new(ErrorCode::InvalidState));
     }
     let now = std::time::Instant::now();
+    if flow.room_generation != *runtime.room_generation.borrow() {
+        return Ok(flow.diagnostics_for_generation(now, *runtime.room_generation.borrow()));
+    }
     flow.acknowledge(consumed, now)?;
     if let Some(renderer) = renderer {
         flow.renderer = Some(renderer);
@@ -3303,7 +3335,7 @@ fn video_attach_channel_impl(
     *runtime
         .video_ipc_flow
         .lock()
-        .map_err(|_| LlError::new(ErrorCode::Internal))? = VideoIpcFlow::new(subscription);
+        .map_err(|_| LlError::new(ErrorCode::Internal))? = VideoIpcFlow::new(subscription, room_generation);
     let weak = Arc::downgrade(runtime);
     // Never call WebView eval synchronously on the native WebRTC decoder
     // thread. This queue shares the existing flow window: admission reserves
@@ -5461,7 +5493,7 @@ mod tests {
     #[test]
     fn video_ipc_window_ack_is_bounded_and_recovers_only_on_keyframe() {
         use std::time::{Duration, Instant};
-        let mut flow = VideoIpcFlow::new(1);
+        let mut flow = VideoIpcFlow::new(1, 0);
         let now = Instant::now();
         assert!(!flow.admit(false, 100, now)); // No GOP base on new subscriber.
         assert!(flow.admit(true, 100, now));
@@ -5505,7 +5537,7 @@ mod tests {
     fn video_ipc_slow_ack_keeps_60fps_bounded_and_queued_frames_unacknowledgeable() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
-        let mut flow = VideoIpcFlow::new(1);
+        let mut flow = VideoIpcFlow::new(1, 0);
         for i in 0..8 {
             let at = now + Duration::from_millis(i * 16);
             assert!(flow.admit(i == 0, 1000, at));
@@ -5533,7 +5565,7 @@ mod tests {
     #[test]
     fn video_ipc_stale_queued_discard_preserves_dispatched_ack_indices() {
         let now = std::time::Instant::now();
-        let mut flow = VideoIpcFlow::new(1);
+        let mut flow = VideoIpcFlow::new(1, 0);
         for i in 0..4 {
             assert!(flow.admit(i == 0, 100, now));
             flow.mark_enqueued(now, i == 0, 100);
