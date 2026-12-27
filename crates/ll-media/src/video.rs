@@ -363,6 +363,7 @@ impl VideoTapHandle {
 
     pub(crate) fn register_source(&self, peer_id: &str) -> u64 {
         let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+        let mut request_keyframe = None;
         if let Ok(mut route) = self.subscriber.routing.lock() {
             let previous = route.current_source();
             let old = route.sources.insert(peer_id.to_owned(), tag);
@@ -372,11 +373,19 @@ impl VideoTapHandle {
                 if let Ok(mut cached) = self.subscriber.last_keyframe.lock() {
                     *cached = None;
                 }
+                // Room reconciliation may set the owner before this peer's
+                // source is registered. Once registration makes the route
+                // authoritative, request an IDR immediately so a receiver
+                // cannot remain blocked on a keyframe that already passed.
+                request_keyframe = route.current_source();
             }
             drop(route);
             if let Some(old) = old {
                 webrtc_sys::encoded_decoder_tap::ffi::forget_decoder_source(old);
             }
+        }
+        if let Some(source) = request_keyframe {
+            let _ = webrtc_sys::encoded_decoder_tap::ffi::generate_tap_sender_keyframe(source);
         }
         tag
     }
