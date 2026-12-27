@@ -2092,7 +2092,7 @@ impl AppRuntime {
             if let Some(engine) = self.real_media.as_ref().map(Arc::clone) {
                 let expected_epoch = epoch;
                 tauri::async_runtime::spawn(async move {
-                    for delay in [0_u64, 250, 750] {
+                    for delay in [0_u64, 100, 300, 750, 1_500] {
                         if delay != 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                         }
