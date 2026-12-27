@@ -1110,11 +1110,18 @@ impl PeerSession {
     /// transceiver, and applies the preset bitrate/framerate/degradation parameters.
     pub fn attach_video_track(
         &mut self,
-        factory: &PeerConnectionFactory,
+        _factory: &PeerConnectionFactory,
         source: &NativeVideoSource,
         share_preset: QualityPresetId,
         encoder_preference: VideoEncoderPreference,
     ) -> Result<(), LlError> {
+        // A PeerConnection must receive tracks created by the same factory
+        // that created the connection. The engine also owns a bootstrap
+        // factory for audio/initialization, but using it here after a peer
+        // reconnect can create a track outside the peer's decoder/encoder
+        // factory and leave the video m-line absent while capture/NVENC keeps
+        // running. Always use the factory retained by this PeerSession.
+        let factory = &self._factory;
         if let Ok(mut rate) = self.sent_video_rate.lock() {
             rate.reset();
         }
