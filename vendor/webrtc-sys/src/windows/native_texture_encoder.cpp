@@ -205,17 +205,21 @@ struct NativeTextureEncoderImpl {
       // supposedly zero-copy path fail on every frame and silently fall back
       // to CPU readback.
       UINT32 asynchronous = FALSE;
-      if (SUCCEEDED(attributes->GetUINT32(MF_TRANSFORM_ASYNC,
-                                          &asynchronous)) && asynchronous) {
-        const HRESULT unlock_hr =
-            attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-        if (FAILED(unlock_hr)) {
-          last_error = unlock_hr;
-          return false;
-        }
-        RTC_LOG(LS_INFO)
-            << "Native texture H264 MFT async mode unlocked for GPU input";
+      const HRESULT async_attr_hr =
+          attributes->GetUINT32(MF_TRANSFORM_ASYNC, &asynchronous);
+      // A few vendor MFTs return the async-lock error but omit
+      // MF_TRANSFORM_ASYNC from their attribute store. Set the unlock flag
+      // unconditionally; it is harmless for a synchronous transform and
+      // allows those hardware MFTs to run outside the MF pipeline.
+      const HRESULT unlock_hr =
+          attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+      if (FAILED(unlock_hr)) {
+        last_error = unlock_hr;
+        return false;
       }
+      RTC_LOG(LS_INFO) << "Native texture H264 MFT async=" << asynchronous
+                       << " attr_hr=0x" << std::hex << async_attr_hr
+                       << " unlocked for GPU input";
     }
     if (FAILED(transform->ProcessMessage(
             MFT_MESSAGE_SET_D3D_MANAGER,
