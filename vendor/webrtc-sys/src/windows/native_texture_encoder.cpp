@@ -17,6 +17,7 @@
 
 #include "api/video_codecs/h264_profile_level_id.h"
 #include "rtc_base/logging.h"
+#include "livekit/nvenc_d3d11_encoder.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -112,6 +113,7 @@ struct NativeTextureEncoderImpl {
   ComPtr<IMFDXGIDeviceManager> dxgi_manager;
   UINT dxgi_reset_token = 0;
   ComPtr<IMFTransform> transform;
+  NvencD3D11Encoder* nvenc = nullptr;
   ComPtr<IMFMediaEventGenerator> event_generator;
   ComPtr<IMFActivate> activation;
   DWORD input_id = 0;
@@ -140,6 +142,7 @@ struct NativeTextureEncoderImpl {
   }
 
   ~NativeTextureEncoderImpl() {
+    if (nvenc) nvenc_d3d11_encoder_destroy(nvenc);
     if (transform) {
       transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
       transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -154,6 +157,9 @@ struct NativeTextureEncoderImpl {
         width < 2 || height < 2 || (input_width & 1) || (input_height & 1) ||
         (width & 1) || (height & 1))
       return false;
+    nvenc = nvenc_d3d11_encoder_create(raw_device, width, height, fps, bitrate,
+                                       callback, user_data);
+    if (nvenc) return true;
     if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) return false;
     mf_started = true;
     device = static_cast<ID3D11Device*>(raw_device);
@@ -289,6 +295,14 @@ struct NativeTextureEncoderImpl {
 
   bool submit(void* raw_texture, uint64_t timestamp_us, bool force,
               uint32_t bitrate_bps) {
+    if (nvenc) {
+      if (nvenc_d3d11_encoder_submit(nvenc, raw_texture, timestamp_us, force,
+                                     bitrate_bps)) {
+        return true;
+      }
+      last_error = nvenc_d3d11_encoder_error(nvenc);
+      return false;
+    }
     if (!transform || !raw_texture) {
       last_error = E_INVALIDARG;
       return false;
@@ -473,7 +487,7 @@ extern "C" NativeTextureEncoder* native_texture_encoder_create(
   auto* encoder = new NativeTextureEncoder(
       d3d11_device, input_width, input_height, width, height, fps, bitrate_bps,
       callback, user_data);
-  if (!encoder->impl.transform) {
+  if (!encoder->impl.transform && !encoder->impl.nvenc) {
     delete encoder;
     return nullptr;
   }

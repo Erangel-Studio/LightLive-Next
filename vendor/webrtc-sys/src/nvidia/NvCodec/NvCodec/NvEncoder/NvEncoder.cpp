@@ -527,6 +527,49 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
   }
 }
 
+void NvEncoder::EncodeRegisteredResource(
+    std::vector<std::vector<uint8_t>>& vPacket,
+    void* resource,
+    NV_ENC_INPUT_RESOURCE_TYPE resourceType,
+    int width,
+    int height,
+    int pitch,
+    NV_ENC_BUFFER_FORMAT bufferFormat,
+    bool forceKeyFrame) {
+  vPacket.clear();
+  if (!IsHWEncoderInitialized() || !resource) {
+    NVENC_THROW_ERROR("Invalid registered input resource",
+                      NV_ENC_ERR_INVALID_PARAM);
+  }
+  const auto registered = RegisterResource(resource, resourceType, width,
+                                           height, pitch, bufferFormat,
+                                           NV_ENC_INPUT_IMAGE);
+  NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+  map.registeredResource = registered;
+  NVENC_API_CALL(m_nvenc.nvEncMapInputResource(m_hEncoder, &map));
+
+  const uint32_t buffer_index = m_iToSend % m_nEncoderBuffer;
+  NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
+  params.inputBuffer = map.mappedResource;
+  params.bufferFmt = bufferFormat;
+  params.inputWidth = width;
+  params.inputHeight = height;
+  params.outputBitstream = m_vBitstreamOutputBuffer[buffer_index];
+  params.completionEvent = GetCompletionEvent(buffer_index);
+  if (forceKeyFrame) params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
+  const NVENCSTATUS status = m_nvenc.nvEncEncodePicture(m_hEncoder, &params);
+  if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
+    ++m_iToSend;
+    GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
+  } else {
+    m_nvenc.nvEncUnmapInputResource(m_hEncoder, map.mappedResource);
+    m_nvenc.nvEncUnregisterResource(m_hEncoder, registered);
+    NVENC_THROW_ERROR("nvEncEncodePicture API failed", status);
+  }
+  NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(m_hEncoder, map.mappedResource));
+  NVENC_API_CALL(m_nvenc.nvEncUnregisterResource(m_hEncoder, registered));
+}
+
 void NvEncoder::RunMotionEstimation(std::vector<uint8_t>& mvData) {
   if (!m_hEncoder) {
     NVENC_THROW_ERROR("Encoder Initialization failed",

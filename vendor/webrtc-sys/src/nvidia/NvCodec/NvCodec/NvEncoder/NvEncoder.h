@@ -138,6 +138,19 @@ class NvEncoder {
   virtual void EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
                            NV_ENC_PIC_PARAMS* pPicParams = nullptr);
 
+  // Encodes an already GPU-resident resource registered with NVENC. This is
+  // used by the Windows D3D11 capture path and avoids staging through host
+  // memory. The resource is registered/mapped for this call and unregistered
+  // after EncodePicture returns.
+  void EncodeRegisteredResource(std::vector<std::vector<uint8_t>>& vPacket,
+                                void* resource,
+                                NV_ENC_INPUT_RESOURCE_TYPE resourceType,
+                                int width,
+                                int height,
+                                int pitch,
+                                NV_ENC_BUFFER_FORMAT bufferFormat,
+                                bool forceKeyFrame = false);
+
   /**
    *  @brief  This function to flush the encoder queue.
    *  The encoder might be queuing frames for B picture encoding or lookahead;

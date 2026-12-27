@@ -180,6 +180,16 @@ fn main() {
                 &mut rerun_files,
                 "src/windows/native_texture_encoder.cpp",
             );
+            // NVIDIA's NVENC API is loaded from nvEncodeAPI64.dll at runtime;
+            // no CUDA Toolkit is required for the D3D11 resource path.
+            builder
+                .include("src/nvidia/NvCodec/include")
+                .include("src/nvidia/NvCodec/NvCodec")
+                .include("src/nvidia/NvCodec/NvCodec/NvEncoder")
+                .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoder.cpp")
+                .file("src/windows/nvenc_d3d11_encoder.cpp");
+            println!("cargo:rerun-if-changed=src/windows/nvenc_d3d11_encoder.cpp");
+            println!("cargo:rerun-if-changed=include/livekit/nvenc_d3d11_encoder.h");
             builder
                 //.include("./vaapi-windows/DirectX-Headers-1.0/include")
                 //.include(path::PathBuf::from("./vaapi-windows/x64/include"))
