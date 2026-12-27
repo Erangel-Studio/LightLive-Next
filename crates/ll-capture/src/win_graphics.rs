@@ -620,7 +620,9 @@ impl WgcCapture {
                 d.nvenc_stage = encoder.nvenc_stage();
                 d.cpu_fallback_active = true;
             }
-            if self.native_encoder_failures == 1 || self.native_encoder_failures % 30 == 0 {
+            if self.native_encoder_failures == 1
+                || self.native_encoder_failures.is_multiple_of(30)
+            {
                 warn!(
                     failures = self.native_encoder_failures,
                     hresult = encoder.error(),

@@ -858,6 +858,7 @@ mod tests {
             schema_version: 1,
             generated_at_utc: "2026-12-25T12:00:00Z".into(),
             app_version: "1.0.0-rc1".into(),
+            commit_id: "test-commit".into(),
             os: "macos".into(),
             os_version: "15.2".into(),
             arch: "aarch64".into(),

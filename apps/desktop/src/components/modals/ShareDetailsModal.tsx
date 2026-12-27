@@ -167,10 +167,10 @@ export function ShareDetailsModal() {
                   <Metric label="IPC in flight" value={optionalNumber(renderer?.ipcInFlight, "frames")} />
                   <Metric label="IPC oldest pending" value={optionalNumber(renderer?.ipcOldestPendingMs, "ms")} />
                   <Metric label="IPC max ack age" value={optionalNumber(renderer?.ipcMaxAckAgeMs, "ms")} />
-                  <Metric label="decode drops" value={renderer?.decodeDrops?.toString() ?? "--"} />
-                  <Metric label="decoder resets" value={renderer?.decoderResets?.toString() ?? "--"} />
-                  <Metric label="decode P95" value={optionalNumber(renderer?.decodeToOutputP95Ms, "ms", 1)} />
-                  <Metric label="draw P95" value={optionalNumber(renderer?.canvasDrawP95Ms, "ms", 1)} />
+                  <Metric label="解码丢帧" value={renderer?.decodeDrops?.toString() ?? "--"} />
+                  <Metric label="解码器重置" value={renderer?.decoderResets?.toString() ?? "--"} />
+                  <Metric label="解码 P95" value={optionalNumber(renderer?.decodeToOutputP95Ms, "ms", 1)} />
+                  <Metric label="绘制 P95" value={optionalNumber(renderer?.canvasDrawP95Ms, "ms", 1)} />
                 </>}
                 <Metric label="视频码率" value={formatRate(mediaStats?.bitrateKbps)} />
                 <Metric label="当前状态" value={qualityLabel} />
@@ -193,7 +193,7 @@ export function ShareDetailsModal() {
                 <Metric label="编码输入路径" value={encoder?.inputPath === "d3d11_nv12" ? "D3D11 → NV12（主路径）" : encoder?.inputPath === "cpu_i420" ? "CPU 回读 → I420（兼容路径）" : "--"} />
                 <Metric label="4K60 回退状态" value={encoder?.fallbackActive ? `是 · ${encoder.fallbackReason ?? "未说明原因"}` : encoder?.fallbackActive === false ? "否 · 主路径" : "--"} />
               </div>
-              {encoder?.fallbackActive && <p role="alert" className="ll-diagnostic-note" style={{ color: "var(--ll-danger, #b42318)" }}>当前没有走 4K60 GPU 原生输入主路径。{encoder.fallbackReason === "gpu_texture_input_unavailable" ? "采集纹理仍经过 CPU 回读和 I420 转换，这会显著影响 4K60 稳定性。" : "当前编码器处于兼容回退状态，可能导致 4K60 掉帧。"}请导出诊断信息。</p>}
+              {encoder?.fallbackActive && <p role="alert" className="ll-diagnostic-note" style={{ color: "var(--ll-danger)" }}>当前没有走 4K60 GPU 原生输入主路径。{encoder.fallbackReason === "gpu_texture_input_unavailable" ? "采集纹理仍经过 CPU 回读和 I420 转换，这会显著影响 4K60 稳定性。" : "当前编码器处于兼容回退状态，可能导致 4K60 掉帧。"}请导出诊断信息。</p>}
               <p className="ll-diagnostic-note">静止画面可能自然减少帧数；对照采集、编码与目标帧率可判断是否掉帧。接收端不显示无法获取的远端编码器信息。编码输入路径和回退状态用于确认是否走到 4K60 兼容方案。</p>
             </section>}
 
