@@ -16,6 +16,7 @@ use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::{
     Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
@@ -504,6 +505,23 @@ impl WgcCapture {
             unsafe { accessor.GetInterface() }.map_err(|e| error("texture", e))?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
+        if let Ok(mut d) = self.diagnostics.lock() {
+            d.source_format = Some(desc.Format.0 as u32);
+        }
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            warn!(
+                texture_format = desc.Format.0,
+                "WGC desktop frame format is not BGRA8; refusing implicit HDR/format conversion"
+            );
+            let _ = frame.Close();
+            return Err(LlError::with_detail(
+                ErrorCode::InvalidState,
+                format!(
+                    "unsupported WGC desktop texture format 0x{:08x}; expected BGRA8",
+                    desc.Format.0
+                ),
+            ));
+        }
         let (sw, sh) = (size.Width as u32, size.Height as u32);
         if desc.Width < sw || desc.Height < sh || desc.Width > 8192 || desc.Height > 8192 {
             return Err(LlError::with_detail(

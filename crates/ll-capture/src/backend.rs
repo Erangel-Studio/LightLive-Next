@@ -71,6 +71,7 @@ pub struct NativeCaptureDiagnostics {
     pub encoder_backend: Option<String>,
     pub source_width: Option<u32>,
     pub source_height: Option<u32>,
+    pub source_format: Option<u32>,
     pub target_width: Option<u32>,
     pub target_height: Option<u32>,
     pub pending_frames: u32,

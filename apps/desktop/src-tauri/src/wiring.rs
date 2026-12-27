@@ -3259,6 +3259,7 @@ impl AppRuntime {
                 "encoderBackend": d.encoder_backend,
                 "sourceWidth": d.source_width,
                 "sourceHeight": d.source_height,
+                "sourceFormat": d.source_format,
                 "targetWidth": d.target_width,
                 "targetHeight": d.target_height,
                 "pendingFrames": d.pending_frames,
