@@ -520,6 +520,8 @@ impl MediaEngine {
         height: u32,
         preset: QualityPresetId,
     ) -> Result<NativeVideoSource, LlError> {
+        #[cfg(target_os = "windows")]
+        self.native_encoded_backend_active.store(false, Ordering::Release);
         if width < 2
             || height < 2
             || width > 8192
@@ -774,6 +776,12 @@ impl MediaEngine {
     /// remains on the normal encoder selector until this evidence arrives.
     #[cfg(target_os = "windows")]
     pub fn activate_native_encoded_video_backend(&self) {
+        if self
+            .native_encoded_backend_active
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
         if let Ok(mut peers) = self.peers.try_lock() {
             for peer in peers.values_mut() {
                 peer.activate_native_encoded_video_backend();
@@ -850,6 +858,8 @@ impl MediaEngine {
 
     /// Stops screen video capture and detaches the video sender from connected peers.
     pub async fn stop_screen_video(&self) -> Result<(), LlError> {
+        #[cfg(target_os = "windows")]
+        self.native_encoded_backend_active.store(false, Ordering::Release);
         self.set_local_share_allowed(false);
         self.set_share_audio_active(false);
         if let Ok(mut rt) = self.runtime.write() {
