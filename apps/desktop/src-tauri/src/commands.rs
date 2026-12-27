@@ -3428,6 +3428,13 @@ fn video_attach_channel_impl(
             }
         })));
     live_only.store(true, Ordering::Release);
+    // The callback intentionally drops any cached IDR replayed before
+    // `live_only` became true. Request a fresh IDR now, otherwise the receiver
+    // can see only dependent deltas and remain permanently awaitingKeyframe.
+    let media_for_keyframe = Arc::clone(&runtime.media);
+    tauri::async_runtime::spawn(async move {
+        let _ = media_for_keyframe.request_keyframe().await;
+    });
     Ok(subscription)
 }
 
