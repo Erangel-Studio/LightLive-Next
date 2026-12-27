@@ -440,7 +440,14 @@ impl CaptureOsBackend for WinWgcBackend {
             let mut next_liveness_check = next;
             while !loop_stop.load(Ordering::Acquire) {
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
-                next = Instant::now() + frame_interval;
+                // Keep an absolute frame cadence instead of adding a fresh
+                // interval after every capture/encode pass. The old
+                // now+interval form double-counted encoder time: a 29 ms
+                // native encode incurred another 16.7 ms sleep, collapsing a
+                // 60 fps stream toward 20-30 fps. If a pass overruns, the
+                // next deadline stays in the past and the loop catches up
+                // without manufacturing extra idle time.
+                next += frame_interval;
                 if loop_stop.load(Ordering::Acquire) {
                     break;
                 }
