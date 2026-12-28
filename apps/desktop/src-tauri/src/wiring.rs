@@ -709,7 +709,7 @@ impl AppRuntime {
                     );
                 }
             })));
-            let engine_for_encoded = Arc::clone(&engine);
+            let engine_for_encoded = Arc::clone(engine);
             cap_mgr.set_encoded_frame_callback(Some(Arc::new(move |frame| {
                 // Windows selects the PreEncoded sender before SetTrack/offer
                 // creation. Do not reattach the track for every encoded frame:
